@@ -252,15 +252,47 @@ func (i *instance) openProjectSend(identity canbus.InterfaceIdentity, recv recei
 	if err != nil {
 		return nil, false, err
 	}
-	path, err := NewPath(i.config, identity, sender, clock)
+	gate := &submitGate{inner: sender}
+	path, err := NewPath(i.config, identity, gate, clock)
 	if err != nil {
 		releaseWriter(sender)
 		return nil, false, err
 	}
 	if c, ok := sender.(interface{ Close() error }); ok {
-		i.closeSend = c.Close
+		i.closeSend = func() error {
+			gate.finish()
+			return c.Close()
+		}
 	}
 	return path, true, nil
+}
+
+// submitGate counts submissions on a writer this instance owns. Stop finishes
+// the ones already inside Submit before it closes that writer.
+type submitGate struct {
+	inner periodic.Sender
+	mu    sync.Mutex
+	live  sync.WaitGroup
+	shut  bool
+}
+
+func (g *submitGate) Submit(frame canbus.Frame) (periodic.Submission, error) {
+	g.mu.Lock()
+	if g.shut {
+		g.mu.Unlock()
+		return periodic.Submission{}, periodic.ErrSuperseded
+	}
+	g.live.Add(1)
+	g.mu.Unlock()
+	defer g.live.Done()
+	return g.inner.Submit(frame)
+}
+
+func (g *submitGate) finish() {
+	g.mu.Lock()
+	g.shut = true
+	g.mu.Unlock()
+	g.live.Wait()
 }
 
 func releaseWriter(sender periodic.Sender) {
@@ -339,20 +371,21 @@ func (i *instance) Stop(ctx context.Context) semdriver.CloseReport {
 	if owns && path != nil {
 		path.Stop()
 	}
+	var err error
 	if closeSend != nil {
-		_ = closeSend()
+		err = closeSend()
 	}
 	if recv == nil {
-		return semdriver.CloseReport{Confirmed: true}
+		return semdriver.CloseReport{Confirmed: err == nil, Err: err}
 	}
 	cancel()
-	closeErr := recv.Close()
+	err = errors.Join(err, recv.Close())
 	select {
 	case <-done:
 	case <-ctx.Done():
-		return semdriver.CloseReport{Err: ctx.Err()}
+		return semdriver.CloseReport{Err: errors.Join(err, ctx.Err())}
 	}
-	return semdriver.CloseReport{Confirmed: closeErr == nil, Err: closeErr}
+	return semdriver.CloseReport{Confirmed: err == nil, Err: err}
 }
 
 func (b *nsBook) invoke(ctx context.Context, name string, arg []byte) ([]byte, error) {
@@ -420,8 +453,10 @@ func (p *Path) invokeNamed(ctx context.Context, name string, raw []byte) ([]byte
 }
 
 // extendedContract is the legacy extended command contract of a resolved
-// pcs-extended19 selection. Flavor alone is not that contract: a release the
-// selection leaves unknown, including QAAA/0011, admits no extended command.
+// pcs-extended19 selection that also carries a configured route. Flavor alone
+// is not that contract. A release the selection leaves unknown, including
+// QAAA/0011, has an empty group. A recognized release such as QAAA/0006 still
+// has no route on this selection, so it admits no extended command.
 func (p *Path) extendedContract() (pcs.ExtendedContract, bool) {
 	if p == nil || p.config.Options.PCS == nil || p.config.Options.PCS.Flavor != "pcs-extended19" {
 		return "", false
@@ -431,7 +466,7 @@ func (p *Path) extendedContract() (pcs.ExtendedContract, bool) {
 		return "", false
 	}
 	sel, err := NewPCSSelection(id, *p.config.Options.PCS)
-	if err != nil || sel.SelectionGroup() == "" {
+	if err != nil || sel.SelectionGroup() == "" || !sel.SelectionSpecValue().RouteSet {
 		return "", false
 	}
 	return pcs.ContractLegacyExtended19, true

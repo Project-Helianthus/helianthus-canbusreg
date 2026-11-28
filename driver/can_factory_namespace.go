@@ -387,7 +387,7 @@ func rawAdmission(profile Profile, e canbusreg.Evidence, decoded bool) (bool, st
 			return false, "rejected"
 		}
 		return true, "decoded"
-	case ProfileCommon:
+	case ProfileCommon, ProfilePCS, ProfileLINK:
 		if !decoded {
 			return true, "raw"
 		}
@@ -696,7 +696,7 @@ func (b *nsBook) memberKey(node semdriver.NodeRef, local string) semdriver.Membe
 func rawFieldNames(profile Profile) []string {
 	fields := []string{"interface", "sequence", "monotonic_nanos", "identifier", "extended", "rtr", "dlc", "raw_dlc", "data"}
 	switch profile {
-	case ProfileV104:
+	case ProfileV104, ProfilePCS, ProfileLINK:
 		return fields
 	case ProfileCommon:
 		return append(append([]string{}, fields...), "source")

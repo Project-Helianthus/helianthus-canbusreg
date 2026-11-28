@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Project-Helianthus/helianthus-canbus"
+	"github.com/Project-Helianthus/helianthus-canbus/periodic"
 	"github.com/Project-Helianthus/helianthus-canbus/receiver"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 
@@ -50,6 +51,38 @@ func (r *fakeReceiver) Close() error {
 	r.closed++
 	r.mu.Unlock()
 	return nil
+}
+
+// gatedWriter blocks inside Submit until release is closed, and reports whether
+// Close ran while that submission was still inside the writer.
+type gatedWriter struct {
+	mu         sync.Mutex
+	entered    chan struct{}
+	release    chan struct{}
+	closeErr   error
+	busy       bool
+	closed     bool
+	closedBusy bool
+}
+
+func (w *gatedWriter) Submit(canbus.Frame) (periodic.Submission, error) {
+	w.mu.Lock()
+	w.busy = true
+	w.mu.Unlock()
+	close(w.entered)
+	<-w.release
+	w.mu.Lock()
+	w.busy = false
+	w.mu.Unlock()
+	return periodic.Submission{Accepted: true, Monotonic: time.Millisecond}, nil
+}
+
+func (w *gatedWriter) Close() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.closed = true
+	w.closedBusy = w.busy
+	return w.closeErr
 }
 
 func (r *fakeReceiver) closes() int {

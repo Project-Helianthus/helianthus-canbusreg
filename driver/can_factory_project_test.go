@@ -197,7 +197,7 @@ func TestPCSPublishesBoundElementsAndRows(t *testing.T) {
 	got := map[string]bool{}
 	for _, member := range reg.members {
 		local := string(member.spec.Local)
-		if strings.HasPrefix(local, "diagnostic.") {
+		if strings.HasPrefix(local, "diagnostic.") || strings.HasPrefix(local, "raw.") {
 			continue
 		}
 		got[local] = true
@@ -379,6 +379,116 @@ func TestPCSNativeFamiliesReceiveValues(t *testing.T) {
 	assertNative(t, reg, "growatt.bms.pcs.standard.319.maximum_cell", pcsNative(t, sel, 0x319, extrema))
 	assertNative(t, reg, "growatt.bms.pcs.standard.320.hardware", pcsNative(t, sel, 0x320, identity))
 	assertNative(t, reg, "growatt.bms.pcs.standard.315.capacity", pcsNative(t, sel, 0x315, gauge))
+}
+
+func TestLinkTemperatureFrameStaysReadable(t *testing.T) {
+	// QAAA/0011 is group L8. The factory leaves the measurement gates unset, so
+	// the 1862 words stay raw and the frame identifier and payload stay readable.
+	entry := moduleEntry(2, "02", "QAAA", "0011", "")
+	payload := mustHex(t, "300208021c020000")
+	raw, err := json.Marshal(Options{Profile: ProfileLINK, CacheAge: time.Second, Sources: []LINKSourceSelection{entry}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const id = 0x1862F402
+	script := replay.Script{Name: "can0", Interface: "can0", Index: 1, Frames: []replay.Frame{
+		{ID: id, Extended: true, Data: payload, Monotonic: time.Millisecond},
+	}}
+	inst, reg := runRecorded(t, "link-fine-raw", "can0", string(raw), script, &recordingPublisher{})
+	waitReceived(t, inst, 1)
+	want := make([]int, len(payload))
+	for i, b := range payload {
+		want[i] = int(b)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	var ids []uint32
+	var data [][]int
+	for {
+		readJSON(t, reg, "raw.identifier", &ids)
+		readJSON(t, reg, "raw.data", &data)
+		if len(ids) == 1 && ids[0] == id && len(data) == 1 && reflect.DeepEqual(data[0], want) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("identifier %v payload %v", ids, data)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestStopDrainsWriterSubmit(t *testing.T) {
+	sentinel := errors.New("writer close sentinel")
+	writer := &gatedWriter{entered: make(chan struct{}), release: make(chan struct{}), closeErr: sentinel}
+	factory, err := NewFactoryWithSource(func(name string) (receiver.Receiver, error) {
+		if name != "can0" {
+			return nil, fmt.Errorf("no recorded frames for %s", name)
+		}
+		return replay.Open(replay.Script{Name: "can0", Interface: "can0", Index: 1})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	factory.write = func(string) (periodic.Sender, error) { return writer, nil }
+	sel := standardPCS()
+	body, err := json.Marshal(Options{Profile: ProfilePCS, CacheAge: time.Second, PCS: &sel})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plans, err := factory.Plan(config("pcs-stop-writer", `{"interface":"can0"}`, string(body)))
+	if err != nil || len(plans) != 1 {
+		t.Fatalf("plan: %v %v", plans, err)
+	}
+	built, err := factory.Construct(context.Background(), plans[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst := built.(*instance)
+	reg := &memRegistry{}
+	if err := inst.Start(context.Background(), nativeSession{feedSession: feedSession{}, reg: reg}); err != nil {
+		t.Fatal(err)
+	}
+	called := make(chan error, 1)
+	go func() {
+		_, err := reg.call(pcs.Commands()[0].ID, []byte(`{"year":26,"month":11,"day":26,"hour":13,"minute":45,"second":30}`))
+		called <- err
+	}()
+	select {
+	case <-writer.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("submit did not start")
+	}
+	stopped := make(chan semdriver.CloseReport, 1)
+	go func() { stopped <- inst.Stop(context.Background()) }()
+	select {
+	case rep := <-stopped:
+		t.Fatalf("stop returned while submit was in flight: %+v", rep)
+	case <-time.After(150 * time.Millisecond):
+	}
+	writer.mu.Lock()
+	closedEarly := writer.closed
+	writer.mu.Unlock()
+	if closedEarly {
+		t.Fatal("writer closed during submit")
+	}
+	close(writer.release)
+	var rep semdriver.CloseReport
+	select {
+	case rep = <-stopped:
+	case <-time.After(2 * time.Second):
+		t.Fatal("stop did not return after submit")
+	}
+	if rep.Confirmed || !errors.Is(rep.Err, sentinel) {
+		t.Fatalf("report %+v", rep)
+	}
+	writer.mu.Lock()
+	closedBusy := writer.closedBusy
+	writer.mu.Unlock()
+	if closedBusy {
+		t.Fatal("writer close overlapped submit")
+	}
+	if err := <-called; err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestLinkFineCapacityPublishesCharge(t *testing.T) {
@@ -583,19 +693,25 @@ func TestRejectedFieldKeepsLastReceipt(t *testing.T) {
 }
 
 func TestUnknownExtendedSelectionSubmitsNothing(t *testing.T) {
-	sel := standardPCS()
-	sel.Flavor = "pcs-extended19"
-	sel.Release = "0011"
-	_, reg, rec := startRecordingPCS(t, "pcs-unknown-extended", sel)
-	extended := pcs.ExtendedCommands()[0].ID
-	if !reg.hasMethod(extended) {
-		t.Fatal("extended command is not registered")
-	}
-	if _, err := reg.call(extended, []byte(`{"contract":"legacy-extended-19","year":26,"month":11,"day":26,"hour":13,"minute":45,"second":30}`)); err == nil {
-		t.Fatal("unknown contract accepted an extended command")
-	}
-	if len(rec.sent()) != 0 {
-		t.Fatalf("unknown contract submitted %#v", rec.sent())
+	// 0011 leaves the group empty. 0006 is a recognized group and still has no
+	// route on the PCS selection, so neither release may submit.
+	for _, release := range []string{"0011", "0006"} {
+		t.Run(release, func(t *testing.T) {
+			sel := standardPCS()
+			sel.Flavor = "pcs-extended19"
+			sel.Release = release
+			_, reg, rec := startRecordingPCS(t, "pcs-unknown-extended-"+release, sel)
+			extended := pcs.ExtendedCommands()[0].ID
+			if !reg.hasMethod(extended) {
+				t.Fatal("extended command is not registered")
+			}
+			if _, err := reg.call(extended, []byte(`{"contract":"legacy-extended-19","year":26,"month":11,"day":26,"hour":13,"minute":45,"second":30}`)); err == nil {
+				t.Fatal("unconfigured extended selection accepted an extended command")
+			}
+			if len(rec.sent()) != 0 {
+				t.Fatalf("unconfigured extended selection submitted %#v", rec.sent())
+			}
+		})
 	}
 }
 

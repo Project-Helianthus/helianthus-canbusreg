@@ -137,6 +137,9 @@ func (i *instance) retainGree(evidence canbusreg.Evidence) {
 		return
 	}
 	fresh := h.noteFragment(anchor, evidence, image, bits)
+	if id.Type == 0x1f {
+		fresh = h.includeRetainedMode(anchor, id.Family, evidence, fresh)
+	}
 	if id.Type == 0x10 {
 		if class := image.DeviceIdentity().Class; class != 0 {
 			if h.classes[anchor] == 0 {
@@ -169,6 +172,9 @@ func (h *greeHold) noteFragment(anchor string, evidence canbusreg.Evidence, imag
 	return fresh
 }
 
+// greeTouchesFor returns one anchor's retained points, oldest receipt first.
+// Learning the class replays every family under one candidate, so the later
+// observation has to be the one that remains.
 func greeTouchesFor(seen map[string]greeTouch, anchor string) []greeTouch {
 	fresh := make([]greeTouch, 0, len(seen))
 	for _, item := range seen {
@@ -176,7 +182,15 @@ func greeTouchesFor(seen map[string]greeTouch, anchor string) []greeTouch {
 			fresh = append(fresh, item)
 		}
 	}
-	sort.Slice(fresh, func(a, b int) bool { return fresh[a].key < fresh[b].key })
+	sort.Slice(fresh, func(a, b int) bool {
+		if fresh[a].evidence.Monotonic != fresh[b].evidence.Monotonic {
+			return fresh[a].evidence.Monotonic < fresh[b].evidence.Monotonic
+		}
+		if fresh[a].evidence.Sequence != fresh[b].evidence.Sequence {
+			return fresh[a].evidence.Sequence < fresh[b].evidence.Sequence
+		}
+		return fresh[a].key < fresh[b].key
+	})
 	return fresh
 }
 
@@ -184,9 +198,10 @@ func greeTouchKey(anchor string, point canbusreg.GreeVRFTypedPoint) string {
 	return fmt.Sprintf("%s/%d/%s", anchor, point.Key.Family, greePointLabel(point))
 }
 
-// greeFragmentCovers reports whether this frame's span includes the point.
-// The span is the register image's: the first byte is the start coordinate
-// and a bit image counts eight coordinates per payload byte.
+// greeFragmentCovers reports whether this frame's span includes the point's
+// whole width. The first byte is the start coordinate and a bit image counts
+// eight coordinates per payload byte. Covering only the first coordinate of a
+// wider point does not observe that point.
 func greeFragmentCovers(evidence canbusreg.Evidence, point canbusreg.GreeVRFTypedPoint, bits bool) bool {
 	data := evidence.Frame.Data()
 	if len(data) < 2 {
@@ -198,7 +213,39 @@ func greeFragmentCovers(evidence canbusreg.Evidence, point canbusreg.GreeVRFType
 		width *= 8
 	}
 	coord := int(point.Row.Coordinate)
-	return coord >= start && coord < start+width
+	need := point.Row.Width
+	if need < 1 {
+		need = 1
+	}
+	return coord >= start && coord+need <= start+width
+}
+
+// includeRetainedMode adds the retained indoor mode when this fragment covers
+// its power bit. The mode keeps the evidence of the frame that observed it.
+func (h *greeHold) includeRetainedMode(anchor string, family canbusreg.GreeVRFIdentifierFamily, evidence canbusreg.Evidence, fresh []greeTouch) []greeTouch {
+	power := canbusreg.GreeVRFTypedPoint{Row: canbusreg.GreeVRFDictionaryRow{Coordinate: 0, Width: 1, Kind: canbusreg.GreeVRFDictionaryBit}}
+	if !greeFragmentCovers(evidence, power, true) {
+		return fresh
+	}
+	var mode greeTouch
+	found := false
+	for _, item := range h.seen {
+		point := item.point
+		if item.anchor != anchor || point.Key.Family != family || point.Key.Type != 0x21 || point.Row.Coordinate != 0 || point.Row.Kind != canbusreg.GreeVRFDictionaryByte || !point.Present {
+			continue
+		}
+		mode, found = item, true
+		break
+	}
+	if !found {
+		return fresh
+	}
+	for _, item := range fresh {
+		if item.key == mode.key {
+			return fresh
+		}
+	}
+	return append(fresh, mode)
 }
 
 func (h *greeHold) image(key canbusreg.GreeVRFRegisterKey) *canbusreg.GreeVRFRegisterImage {
@@ -641,9 +688,9 @@ func (p *Path) unitConfigured(unit uint8) bool {
 	return false
 }
 
-// offerGreeReports forwards decoded setting reports from the receive loop
-// to the setting queue. The queue is installed before send, so a report that
-// arrives while submit is still returning is not dropped.
+// offerGreeReports forwards decoded setting reports from the receive loop.
+// The queue keeps a report only while a setting call is waiting, so a report
+// that arrives during submit is kept and an idle report is not.
 func (i *instance) offerGreeReports(evidence canbusreg.Evidence) {
 	if i == nil || i.config.Options.Profile != ProfileGree {
 		return

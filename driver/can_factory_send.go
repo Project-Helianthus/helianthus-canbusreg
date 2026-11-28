@@ -439,6 +439,13 @@ func (p *Path) SendSetTemperature(zone semdriver.NodeRef, argument semreg.Quanti
 	if !ok {
 		return errors.New("no unique declared setting owner")
 	}
+	for _, target := range targets {
+		if target.Equipment.Anchor == owner {
+			if err := p.greeUnitAdmitted(target.Equipment.Key.Unit); err != nil {
+				return err
+			}
+		}
+	}
 	return gree.SendTemperature(zone, owner, targets, argument, limits, p.sendGree)
 }
 
@@ -450,8 +457,10 @@ func (p *Path) ExecuteGreeSetting(ctx context.Context, deadline time.Time, class
 	if err := p.greeSettingRefused(unit); err != nil {
 		return canbusreg.GreeVRFWriteOutcome{}, err
 	}
+	reports := p.reports.subscribe()
+	defer p.reports.unsubscribe(reports)
 	call := gree.SettingCall{Setting: p.settingFrom(class, unit, typ, coordinate, raw), Deadline: deadline}
-	return call.Execute(ctx, p.reports.out, p.submitSetting, receiver.MonotonicAt)
+	return call.Execute(ctx, reports, p.submitSetting, receiver.MonotonicAt)
 }
 func (p *Path) settingFrom(class canbusreg.GreeVRFDeviceClass, unit, typ uint8, coordinate, raw uint16) canbusreg.GreeVRFAddressedSetting {
 	return canbusreg.GreeVRFAddressedSetting{
@@ -484,9 +493,9 @@ func publicationFrame(cmd canbusreg.GreeVRFCommand) (canbus.Frame, error) {
 	return canbus.NewFrame(id, cmd.Data)
 }
 
-// OfferGreeReport queues one decoded setting report. The queue is installed
-// before any send and does not drop a report offered while a submit callback
-// is still running.
+// OfferGreeReport queues one decoded setting report for each setting call
+// already waiting. A report offered while that call's submit is still
+// returning is kept. A report with no waiter is discarded.
 func (p *Path) OfferGreeReport(report canbusreg.GreeVRFSettingReport) {
 	if p == nil || p.reports == nil {
 		return
@@ -923,75 +932,4 @@ func (p *Path) RegisterSetTemperature(reg settingRegistrar, route semdriver.Sett
 		return nil, errors.New("route owner is not a configured unit of the zone")
 	}
 	return reg.RegisterExecutor(route, temperatureExec{path: p, zone: route.For.Subject, owner: owner, limits: route.Limits})
-}
-
-type reportQueue struct {
-	mu      sync.Mutex
-	pending []canbusreg.GreeVRFSettingReport
-	wake    chan struct{}
-	stopc   chan struct{}
-	out     chan canbusreg.GreeVRFSettingReport
-	done    chan struct{}
-	closed  bool
-}
-
-func newReportQueue() *reportQueue {
-	q := &reportQueue{
-		wake:  make(chan struct{}),
-		stopc: make(chan struct{}),
-		out:   make(chan canbusreg.GreeVRFSettingReport),
-		done:  make(chan struct{}),
-	}
-	go q.loop()
-	return q
-}
-func (q *reportQueue) offer(report canbusreg.GreeVRFSettingReport) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if q.closed {
-		return
-	}
-	q.pending = append(q.pending, report)
-	close(q.wake)
-	q.wake = make(chan struct{})
-}
-func (q *reportQueue) stop() {
-	q.mu.Lock()
-	if !q.closed {
-		q.closed = true
-		close(q.stopc)
-	}
-	q.mu.Unlock()
-	<-q.done
-}
-func (q *reportQueue) loop() {
-	defer close(q.done)
-	for {
-		q.mu.Lock()
-		var report canbusreg.GreeVRFSettingReport
-		has := len(q.pending) > 0
-		if has {
-			report = q.pending[0]
-		}
-		wake := q.wake
-		q.mu.Unlock()
-		if has {
-			select {
-			case q.out <- report:
-				q.mu.Lock()
-				if len(q.pending) > 0 {
-					q.pending = q.pending[1:]
-				}
-				q.mu.Unlock()
-			case <-q.stopc:
-				return
-			}
-			continue
-		}
-		select {
-		case <-wake:
-		case <-q.stopc:
-			return
-		}
-	}
 }

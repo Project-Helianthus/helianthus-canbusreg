@@ -3,6 +3,7 @@ package driver
 import (
 	"crypto/sha256"
 	"fmt"
+	"sync"
 
 	"github.com/Project-Helianthus/helianthus-canbus"
 
@@ -182,4 +183,142 @@ func (u GreeUnits) Priority(anchor, zone string) (*int32, bool) {
 		}
 	}
 	return nil, false
+}
+
+// reportSub is one setting call's copy of the readback stream.
+type reportSub struct {
+	ch     chan canbusreg.GreeVRFSettingReport
+	gone   chan struct{}
+	closed bool
+}
+
+// reportQueue keeps setting reports only while at least one setting call is
+// waiting. Each waiter has its own channel, so one call cannot consume a
+// report that belongs to another.
+type reportQueue struct {
+	mu      sync.Mutex
+	pending []canbusreg.GreeVRFSettingReport
+	subs    []*reportSub
+	wake    chan struct{}
+	stopc   chan struct{}
+	done    chan struct{}
+	closed  bool
+}
+
+func newReportQueue() *reportQueue {
+	q := &reportQueue{
+		wake:  make(chan struct{}),
+		stopc: make(chan struct{}),
+		done:  make(chan struct{}),
+	}
+	go q.loop()
+	return q
+}
+
+func (q *reportQueue) subscribe() chan canbusreg.GreeVRFSettingReport {
+	sub := &reportSub{ch: make(chan canbusreg.GreeVRFSettingReport), gone: make(chan struct{})}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.closed {
+		q.closeGone(sub)
+		close(sub.ch)
+		return sub.ch
+	}
+	q.subs = append(q.subs, sub)
+	return sub.ch
+}
+
+func (q *reportQueue) unsubscribe(ch chan canbusreg.GreeVRFSettingReport) {
+	if q == nil || ch == nil {
+		return
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for i, sub := range q.subs {
+		if sub.ch != ch {
+			continue
+		}
+		q.subs = append(q.subs[:i], q.subs[i+1:]...)
+		q.closeGone(sub)
+		return
+	}
+}
+
+func (q *reportQueue) offer(report canbusreg.GreeVRFSettingReport) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.closed || len(q.subs) == 0 {
+		return
+	}
+	q.pending = append(q.pending, report)
+	close(q.wake)
+	q.wake = make(chan struct{})
+}
+
+func (q *reportQueue) stop() {
+	if q == nil {
+		return
+	}
+	q.mu.Lock()
+	if q.closed {
+		q.mu.Unlock()
+		return
+	}
+	q.closed = true
+	close(q.stopc)
+	subs := q.subs
+	q.subs = nil
+	for _, sub := range subs {
+		q.closeGone(sub)
+	}
+	q.mu.Unlock()
+	<-q.done
+}
+
+func (q *reportQueue) closeGone(sub *reportSub) {
+	if sub == nil || sub.closed {
+		return
+	}
+	sub.closed = true
+	close(sub.gone)
+}
+
+func (q *reportQueue) loop() {
+	defer close(q.done)
+	for {
+		q.mu.Lock()
+		var report canbusreg.GreeVRFSettingReport
+		has := len(q.pending) > 0
+		if has {
+			report = q.pending[0]
+		}
+		subs := append([]*reportSub(nil), q.subs...)
+		wake := q.wake
+		q.mu.Unlock()
+		if !has {
+			select {
+			case <-wake:
+			case <-q.stopc:
+				return
+			}
+			continue
+		}
+		stopped := false
+		for _, sub := range subs {
+			select {
+			case <-sub.gone:
+			case <-q.stopc:
+				stopped = true
+			case sub.ch <- report:
+			}
+			if stopped {
+				return
+			}
+		}
+		q.mu.Lock()
+		if len(q.pending) > 0 {
+			q.pending = q.pending[1:]
+		}
+		q.mu.Unlock()
+	}
 }

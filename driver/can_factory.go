@@ -43,7 +43,7 @@ type Factory struct {
 }
 
 // NewFactory returns the CAN driver factory. Instances open their interface
-// through receiver.Open and, for a PCS or LINK profile, the transport writer.
+// through receiver.Open and, for a PCS, LINK or Gree profile, the transport writer.
 func NewFactory() *Factory {
 	return &Factory{planned: map[semdriver.InstanceKey]InstanceConfig{}, open: receiver.Open, write: socketCANWriter}
 }
@@ -174,7 +174,7 @@ func (i *instance) newDecoder(identity canbus.InterfaceIdentity) (decoder, error
 			return nil, errors.New("invalid interface for the monitor profile")
 		}
 		return func(e canbusreg.Evidence) (any, bool) { return monitor.Apply(e) }, nil
-	case ProfilePCS, ProfileLINK:
+	case ProfilePCS, ProfileLINK, ProfileGree:
 		return i.projectDecoder(identity)
 	}
 	return nil, fmt.Errorf("unsupported profile %q", i.config.Options.Profile)
@@ -224,17 +224,21 @@ func (i *instance) Start(ctx context.Context, session semdriver.Session) error {
 	loopCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	i.started, i.cancel, i.recv, i.done, i.session = true, cancel, recv, make(chan struct{}), session
 	i.send, i.ownsSend, i.suppressRaw = path, owns, !i.rawDocumentsBound()
+	if i.config.Options.Profile == ProfileGree {
+		i.noteBridge(session)
+		i.rebindGreePath(path)
+	}
 	go i.run(loopCtx, recv, decode, i.done)
 	return nil
 }
 
-// openProjectSend opens a command path for a PCS or LINK instance. The pinned
+// openProjectSend opens a command path for a PCS, LINK or Gree instance. The pinned
 // receiver exposes no Submit method, so the default factory opens the
 // transport writer. A source that already submits keeps that sender. A
 // receive-only source with no writer leaves the command rows unbound.
 func (i *instance) openProjectSend(identity canbus.InterfaceIdentity, recv receiver.Receiver) (*Path, bool, error) {
 	profile := i.config.Options.Profile
-	if profile != ProfilePCS && profile != ProfileLINK {
+	if profile != ProfilePCS && profile != ProfileLINK && profile != ProfileGree {
 		return nil, false, nil
 	}
 	clock := Clock{Now: func() time.Duration { return receiver.MonotonicAt(time.Now()) }}
@@ -346,6 +350,7 @@ func (i *instance) run(ctx context.Context, recv receiver.Receiver, decode decod
 		}
 		session := i.session
 		i.mu.Unlock()
+		i.retainGree(evidence)
 		i.observeNamespace(evidence)
 		i.publishReceived(ctx, session, evidence)
 	}
@@ -360,7 +365,10 @@ func (i *instance) FenceWithdrawal() {
 
 // Stop ends the receive loop, closes the interface and reports the close.
 func (i *instance) Stop(ctx context.Context) semdriver.CloseReport {
-	defer namespaceBooks.Delete(i)
+	defer func() {
+		namespaceBooks.Delete(i)
+		greeHolds.Delete(i)
+	}()
 	i.mu.Lock()
 	cancel, recv, done, path, owns, closeSend := i.cancel, i.recv, i.done, i.send, i.ownsSend, i.closeSend
 	i.cancel, i.recv, i.closeSend = nil, nil, nil
@@ -448,6 +456,8 @@ func (p *Path) invokeNamed(ctx context.Context, name string, raw []byte) ([]byte
 			out, err := p.dispatch(ctx, kindLINKClock, row, raw)
 			return out, err, true
 		}
+	case ProfileGree:
+		return p.invokeGreeNamed(ctx, name, raw)
 	}
 	return nil, nil, false
 }

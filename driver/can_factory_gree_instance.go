@@ -1,0 +1,596 @@
+package driver
+
+import (
+	"context"
+	"fmt"
+	"maps"
+	"sort"
+	"sync"
+
+	"github.com/Project-Helianthus/helianthus-canbus"
+
+	canbusreg "github.com/Project-Helianthus/helianthus-canbusreg"
+	"github.com/Project-Helianthus/helianthus-canbusreg/driver/rows/gree"
+	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
+	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
+	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/roweval"
+)
+
+const greeThermalPack = "helianthus.pack.thermal"
+
+func finishGree(iface string, o Options) (InstanceConfig, error) {
+	if o.CacheAge != 0 {
+		return InstanceConfig{}, fmt.Errorf("options: cache_age applies only to the PCS and LINK profiles")
+	}
+	if o.PCS != nil {
+		return InstanceConfig{}, fmt.Errorf("options: pcs applies only to the PCS profile")
+	}
+	if len(o.Sources) != 0 {
+		return InstanceConfig{}, fmt.Errorf("options: sources applies only to the LINK profile")
+	}
+	if err := o.Units.Validate(); err != nil {
+		return InstanceConfig{}, fmt.Errorf("options: %w", err)
+	}
+	return InstanceConfig{Interface: iface, Options: o}, nil
+}
+
+// greeHold keeps one instance's register images apart from the instance
+// struct. The host stamps each batch's sequence, so this record has no
+// semantic-revision counter.
+type greeHold struct {
+	mu       sync.Mutex
+	images   map[string]*canbusreg.GreeVRFRegisterImage
+	classes  map[string]canbusreg.GreeVRFDeviceClass
+	bridge   semdriver.BridgeID
+	touched  []canbusreg.GreeVRFTypedPoint
+	bindings map[semreg.NativeBindingID]semreg.ResourceID
+}
+
+var greeHolds sync.Map
+
+func greeHoldOf(i *instance) *greeHold {
+	if v, ok := greeHolds.Load(i); ok {
+		return v.(*greeHold)
+	}
+	h := &greeHold{
+		images:   map[string]*canbusreg.GreeVRFRegisterImage{},
+		classes:  map[string]canbusreg.GreeVRFDeviceClass{},
+		bindings: map[semreg.NativeBindingID]semreg.ResourceID{},
+	}
+	actual, _ := greeHolds.LoadOrStore(i, h)
+	return actual.(*greeHold)
+}
+
+func (i *instance) noteBridge(session semdriver.Session) {
+	if session == nil || session.Native() == nil {
+		return
+	}
+	h := greeHoldOf(i)
+	h.mu.Lock()
+	h.bridge = session.Native().Root().Bridge
+	h.mu.Unlock()
+}
+
+func (i *instance) rebindGreePath(path *Path) {
+	if path == nil {
+		return
+	}
+	h := greeHoldOf(i)
+	h.mu.Lock()
+	bridge := h.bridge
+	classes := maps.Clone(h.classes)
+	h.mu.Unlock()
+	if bridge == "" {
+		return
+	}
+	_ = path.BindGree(bridge, i.key, i.config.Options.Units, classes)
+}
+
+func (i *instance) rebindGree() {
+	i.mu.Lock()
+	path := i.send
+	i.mu.Unlock()
+	i.rebindGreePath(path)
+}
+
+func (i *instance) greeDecoder(identity canbus.InterfaceIdentity) (decoder, error) {
+	return func(e canbusreg.Evidence) (any, bool) {
+		if e.Interface != identity {
+			return nil, false
+		}
+		id, ok := canbusreg.ClassifyGreeVRFIdentifier(e.Frame.ID())
+		if !ok || !greeDataFamily(id.Family) || !i.unitConfigured(id.Unit) {
+			return nil, false
+		}
+		return id, true
+	}, nil
+}
+
+func (i *instance) retainGree(evidence canbusreg.Evidence) {
+	if i.config.Options.Profile != ProfileGree {
+		return
+	}
+	h := greeHoldOf(i)
+	h.mu.Lock()
+	h.touched = nil
+	id, ok := canbusreg.ClassifyGreeVRFIdentifier(evidence.Frame.ID())
+	anchor, configured := i.anchorOf(id.Unit)
+	if !ok || !configured || !greeDataFamily(id.Family) {
+		h.mu.Unlock()
+		return
+	}
+	key := canbusreg.GreeVRFRegisterKey{Interface: evidence.Interface, Family: id.Family, Unit: id.Unit, Type: id.Type}
+	image := h.image(key)
+	if !image.Apply(evidence, greeImageBits(key)) {
+		h.mu.Unlock()
+		return
+	}
+	if id.Type == 0x10 {
+		if class := image.DeviceIdentity().Class; class != 0 {
+			h.classes[anchor] = class
+		}
+	}
+	var present []canbusreg.GreeVRFTypedPoint
+	for _, point := range image.TypedPoints() {
+		if point.Present {
+			present = append(present, point)
+		}
+	}
+	h.touched = present
+	class := h.classes[anchor]
+	h.mu.Unlock()
+	for _, point := range present {
+		_ = i.noteTypedPoint(typedPointNote{Class: class, Point: point})
+	}
+	i.rebindGree()
+}
+
+func (h *greeHold) image(key canbusreg.GreeVRFRegisterKey) *canbusreg.GreeVRFRegisterImage {
+	id := greeImageKey(key)
+	image := h.images[id]
+	if image == nil {
+		image = canbusreg.NewGreeVRFRegisterImage(key)
+		h.images[id] = image
+	}
+	return image
+}
+
+func greeImageKey(key canbusreg.GreeVRFRegisterKey) string {
+	return fmt.Sprintf("%s/%d/%d/%d/%d", key.Interface.Name(), key.Interface.Index(), key.Family, key.Unit, key.Type)
+}
+
+func greeImageBits(key canbusreg.GreeVRFRegisterKey) bool {
+	rows := canbusreg.NewGreeVRFRegisterImage(key).TypedPoints()
+	return len(rows) != 0 && rows[0].Row.Kind != canbusreg.GreeVRFDictionaryByte
+}
+
+func greeDataFamily(family canbusreg.GreeVRFIdentifierFamily) bool {
+	return family == canbusreg.GreeVRFData || family == canbusreg.GreeVRFAddressedData
+}
+
+func (i *instance) anchorOf(unit uint8) (string, bool) {
+	for _, one := range i.config.Options.Units {
+		if one.Unit == unit {
+			return one.Anchor, true
+		}
+	}
+	return "", false
+}
+
+func (i *instance) unitConfigured(unit uint8) bool {
+	_, ok := i.anchorOf(unit)
+	return ok
+}
+
+func (i *instance) otherProfileEvaluation(e canbusreg.Evidence) (map[string]roweval.Evaluation, roweval.Reason, error) {
+	if i.config.Options.Profile != ProfileGree {
+		return i.projectProfileEvaluation(e)
+	}
+	if !i.greeFrameConfigured(e) {
+		return nil, "", nil
+	}
+	return map[string]roweval.Evaluation{"admitted": {}}, "", nil
+}
+
+func (i *instance) greeFrameConfigured(e canbusreg.Evidence) bool {
+	id, ok := canbusreg.ClassifyGreeVRFIdentifier(e.Frame.ID())
+	return ok && greeDataFamily(id.Family) && i.unitConfigured(id.Unit)
+}
+
+func (i *instance) profileFacts(evidence canbusreg.Evidence) (map[string]roweval.Evaluation, error) {
+	if i.config.Options.Profile == ProfileGree {
+		return i.greeEvaluations(evidence)
+	}
+	return i.projectEvaluations(evidence)
+}
+
+func (i *instance) greeEvaluations(evidence canbusreg.Evidence) (map[string]roweval.Evaluation, error) {
+	h := greeHoldOf(i)
+	h.mu.Lock()
+	h.bindings = map[semreg.NativeBindingID]semreg.ResourceID{}
+	touched := append([]canbusreg.GreeVRFTypedPoint(nil), h.touched...)
+	bridge := h.bridge
+	classes := maps.Clone(h.classes)
+	h.mu.Unlock()
+	out := map[string]roweval.Evaluation{}
+	if bridge == "" {
+		return out, nil
+	}
+	for _, point := range touched {
+		anchor, ok := i.anchorOf(point.Key.Unit)
+		row, bound := greeReadBinding(point)
+		if !ok || !bound || !greeSubject(row.Subject) {
+			continue
+		}
+		i.evaluateGreePoint(out, evidence, point, row, anchor, classes[anchor], bridge)
+	}
+	return out, nil
+}
+
+func greeSubject(subject string) bool {
+	return subject == "terminal_unit" || subject == "zone"
+}
+
+func greeReadBinding(point canbusreg.GreeVRFTypedPoint) (gree.ReadBinding, bool) {
+	want := gree.Coordinate{Type: point.Row.Type, Start: point.Row.Coordinate, Kind: point.Row.Kind}
+	for _, row := range gree.ReadRows() {
+		if row.Point == want {
+			return row, true
+		}
+	}
+	return gree.ReadBinding{}, false
+}
+
+func (i *instance) evaluateGreePoint(out map[string]roweval.Evaluation, evidence canbusreg.Evidence, point canbusreg.GreeVRFTypedPoint, row gree.ReadBinding, anchor string, class canbusreg.GreeVRFDeviceClass, bridge semdriver.BridgeID) {
+	eq, err := i.config.Options.Units.Equipment(bridge, i.key, evidence.Interface, anchor, class)
+	if err != nil {
+		return
+	}
+	power := i.greePower(evidence, point.Key.Family, point.Key.Unit)
+	if row.Subject == "terminal_unit" {
+		priority := greeDeclaredPriority(i.config.Options.Units, anchor)
+		i.admitGree(out, evidence, point, gree.ReadInput{
+			Equipment: eq, Subject: eq.Producer, Dimension: string(eq.Producer.ID),
+			Priority: priority, Power: power,
+		}, greeBindingID(string(i.key), anchor, "", false), eq.Producer.ID, row.Subject, "")
+		return
+	}
+	unit, _ := i.config.Options.Units.find(anchor)
+	for _, zone := range unit.Zones {
+		priority, ok := i.config.Options.Units.Priority(anchor, zone.Zone)
+		ref, err := ZoneKey(bridge, i.key, zone.Zone).Ref()
+		if !ok || err != nil {
+			continue
+		}
+		i.admitGree(out, evidence, point, gree.ReadInput{
+			Equipment: eq, Subject: ref, Dimension: string(ref.ID),
+			ZoneBasis: relationBasis(unit, zone), Priority: priority, Power: power,
+		}, greeBindingID(string(i.key), anchor, zone.Zone, true), ref.ID, row.Subject, zone.Zone)
+	}
+}
+
+func (i *instance) admitGree(out map[string]roweval.Evaluation, evidence canbusreg.Evidence, point canbusreg.GreeVRFTypedPoint, in gree.ReadInput, binding semreg.NativeBindingID, resource semreg.ResourceID, subject, zone string) {
+	in.Roles = greeRoles(string(i.key), subject)
+	in.Template = i.greeTemplate(evidence, binding, greeCandidateID(string(i.key), in.Equipment.Anchor.Slot, subject, zone, point))
+	result, err := gree.Evaluate(point, in)
+	if err != nil || result.Evaluation.Candidate == nil {
+		return
+	}
+	out[string(result.Evaluation.Candidate.CandidateID)] = result.Evaluation
+	h := greeHoldOf(i)
+	h.mu.Lock()
+	h.bindings[binding] = resource
+	h.mu.Unlock()
+}
+
+func (i *instance) greeTemplate(evidence canbusreg.Evidence, binding semreg.NativeBindingID, id semreg.CandidateID) semreg.FactCandidate {
+	tpl := i.template(evidence)
+	tpl.CandidateID = id
+	tpl.BindingID = &binding
+	tpl.Origin.BindingID = &binding
+	return tpl
+}
+
+func (i *instance) greePower(evidence canbusreg.Evidence, family canbusreg.GreeVRFIdentifierFamily, unit uint8) *canbusreg.GreeVRFTypedPoint {
+	h := greeHoldOf(i)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	key := canbusreg.GreeVRFRegisterKey{Interface: evidence.Interface, Family: family, Unit: unit, Type: 0x1f}
+	image := h.images[greeImageKey(key)]
+	if image == nil {
+		return nil
+	}
+	for _, point := range image.TypedPoints() {
+		if point.Present && point.Row.Kind == canbusreg.GreeVRFDictionaryBit && point.Row.Coordinate == 0 {
+			copy := point
+			return &copy
+		}
+	}
+	return nil
+}
+
+func greeDeclaredPriority(units GreeUnits, anchor string) *int32 {
+	unit, ok := units.find(anchor)
+	if !ok {
+		return nil
+	}
+	var value *int32
+	for _, zone := range unit.Zones {
+		if zone.Priority == nil {
+			continue
+		}
+		if value != nil && *value != *zone.Priority {
+			return nil
+		}
+		if value == nil {
+			copied := *zone.Priority
+			value = &copied
+		}
+	}
+	return value
+}
+
+func greeBindingID(instance, anchor, zone string, zoneSubject bool) semreg.NativeBindingID {
+	if zoneSubject {
+		return semreg.NativeBindingID("binding." + instance + ".zone." + zone)
+	}
+	return semreg.NativeBindingID("binding." + instance + "." + anchor)
+}
+
+func greeCandidateID(instance, anchor, subject, zone string, point canbusreg.GreeVRFTypedPoint) semreg.CandidateID {
+	return semreg.CandidateID("candidate." + instance + "." + anchor + "." + subject + "." + zone + "." + greePointLabel(point))
+}
+
+func greePointLabel(point canbusreg.GreeVRFTypedPoint) string {
+	return fmt.Sprintf("%02x.%04x.%s", point.Row.Type, point.Row.Coordinate, kindLabel(point.Row.Kind))
+}
+
+var (
+	greeCatalogOnce sync.Once
+	greeCatalog     []semreg.DefinitionIndex
+)
+
+// greeRoles lists the thermal definitions the read rows already name. The
+// driver does not import the pack implementation; resolve only needs those
+// names to be present.
+func greeRoles(instance, role string) roweval.Roles {
+	greeCatalogOnce.Do(func() { greeCatalog = []semreg.DefinitionIndex{greeRoleIndex()} })
+	return roweval.Roles{
+		Subjects: map[string]roweval.RoleBinding{
+			role: {ServiceInstance: semreg.ServiceInstanceID("service." + instance + "." + role)},
+		},
+		Catalog: append([]semreg.DefinitionIndex(nil), greeCatalog...),
+	}
+}
+
+func greeRoleIndex() semreg.DefinitionIndex {
+	pack := semreg.PackRef{ID: greeThermalPack, Version: "1.0.0"}
+	ref := func(id semreg.DefinitionID) semreg.DefinitionRef {
+		return semreg.DefinitionRef{Pack: pack, ID: id, Version: pack.Version}
+	}
+	idx := semreg.DefinitionIndex{
+		Pack: pack, Fields: []semreg.DefinitionRef{}, Services: []semreg.DefinitionRef{},
+		Capabilities: []semreg.DefinitionRef{}, Operations: []semreg.DefinitionRef{},
+	}
+	seen := map[semreg.DefinitionID]bool{}
+	for _, row := range gree.ReadRows() {
+		if !greeSubject(row.Subject) || seen[row.Field] {
+			continue
+		}
+		seen[row.Field] = true
+		idx.Fields = append(idx.Fields, ref(row.Field))
+	}
+	for _, role := range []string{"terminal_unit", "zone"} {
+		idx.Services = append(idx.Services, ref(semreg.DefinitionID("thermal.service."+role)))
+		idx.Capabilities = append(idx.Capabilities, ref(semreg.DefinitionID("thermal.capability.read."+role)))
+	}
+	return idx
+}
+
+func (i *instance) greeStructureReady() bool {
+	if i == nil || i.config.Options.Profile != ProfileGree {
+		return false
+	}
+	v, ok := greeHolds.Load(i)
+	if !ok {
+		return false
+	}
+	h := v.(*greeHold)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.bridge == "" {
+		return false
+	}
+	for _, class := range h.classes {
+		if class == canbusreg.GreeVRFIndoorUnit {
+			return true
+		}
+	}
+	return false
+}
+
+func (i *instance) greeRecords() ([]semreg.Resource, []semreg.RelationInstance) {
+	h := greeHoldOf(i)
+	h.mu.Lock()
+	bridge := h.bridge
+	classes := maps.Clone(h.classes)
+	h.mu.Unlock()
+	if bridge == "" {
+		return nil, nil
+	}
+	var resources []semreg.Resource
+	var relations []semreg.RelationInstance
+	seenZone := map[string]semreg.ResourceID{}
+	for _, unit := range i.config.Options.Units {
+		if classes[unit.Anchor] != canbusreg.GreeVRFIndoorUnit {
+			continue
+		}
+		from, err := GreeEquipmentKey(bridge, i.key, unit.Anchor).Ref()
+		if err != nil {
+			continue
+		}
+		resources = append(resources, greeEquipmentResource(string(i.key), unit.Anchor, from.ID))
+		for _, zone := range unit.Zones {
+			to, err := ZoneKey(bridge, i.key, zone.Zone).Ref()
+			if err != nil {
+				continue
+			}
+			if _, ok := seenZone[zone.Zone]; !ok {
+				resources = append(resources, greeZoneResource(string(i.key), zone.Zone, to.ID))
+				seenZone[zone.Zone] = to.ID
+			}
+			relations = append(relations, greeAirSupply(string(i.key), unit, zone, from.ID, to.ID))
+		}
+	}
+	sort.Slice(resources, func(a, b int) bool { return resources[a].ResourceID < resources[b].ResourceID })
+	sort.Slice(relations, func(a, b int) bool {
+		if relations[a].From != relations[b].From {
+			return relations[a].From < relations[b].From
+		}
+		return relations[a].To < relations[b].To
+	})
+	if len(resources) == 0 {
+		return nil, nil
+	}
+	if len(relations) == 0 {
+		return resources, nil
+	}
+	return resources, relations
+}
+
+func greeEquipmentResource(instance, anchor string, id semreg.ResourceID) semreg.Resource {
+	evidence := greeConfigEvidence("gree-equipment." + instance + "." + anchor)
+	return semreg.Resource{
+		ResourceID: id, Kind: "resource.terminal_unit",
+		Anchor: semreg.ResourceAnchor{
+			Class: semreg.AnchorEquipment, Basis: semreg.AnchorOperatorSlot,
+			Slot: textPtr(anchor), Evidence: []semreg.EvidenceRef{evidence},
+		},
+		State: semreg.ResourceCurrent, Revision: "1",
+		Origin: greeOperatorOrigin("equipment."+instance+"."+anchor, evidence),
+	}
+}
+
+func greeZoneResource(instance, zone string, id semreg.ResourceID) semreg.Resource {
+	evidence := greeConfigEvidence("gree-zone." + instance + "." + zone)
+	return semreg.Resource{
+		ResourceID: id, Kind: "resource.zone",
+		Anchor: semreg.ResourceAnchor{
+			Class: semreg.AnchorFunction, Basis: semreg.AnchorOperatorSlot,
+			Slot: textPtr(zone), Evidence: []semreg.EvidenceRef{evidence},
+		},
+		State: semreg.ResourceCurrent, Revision: "1",
+		Origin: greeOperatorOrigin("zone."+instance+"."+zone, evidence),
+	}
+}
+
+func greeAirSupply(instance string, unit GreeUnit, zone GreeZoneRelation, from, to semreg.ResourceID) semreg.RelationInstance {
+	basis := relationBasis(unit, zone)
+	return semreg.RelationInstance{
+		Definition: semreg.DefinitionRef{
+			Pack: semreg.PackRef{ID: greeThermalPack, Version: "1.0.0"},
+			ID:   "thermal.relation.air_supply", Version: "1.0.0",
+		},
+		From: from, To: to, State: semreg.LinkQualified,
+		BasisClass: semreg.RelationConfiguration, Basis: basis, Revision: "1",
+		Origin: greeOperatorOrigin("relation."+instance+"."+unit.Anchor+"."+zone.Zone, basis[0]),
+	}
+}
+
+func greeOperatorOrigin(label string, evidence semreg.EvidenceRef) semreg.OriginRef {
+	return semreg.OriginRef{
+		OriginID: semreg.OriginID("origin.operator." + label),
+		Kind:     semreg.OriginOperator,
+		Evidence: []semreg.EvidenceRef{evidence},
+	}
+}
+
+func greeConfigEvidence(label string) semreg.EvidenceRef {
+	return frameEvidence([]byte(label))
+}
+
+func textPtr(value string) *string { return &value }
+
+func (i *instance) greeIdentityLinks(asset semreg.AssetID, facts []semreg.FactCandidate) []semreg.IdentityLink {
+	h := greeHoldOf(i)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	seen := map[semreg.NativeBindingID]bool{}
+	links := []semreg.IdentityLink{}
+	for _, fact := range facts {
+		if fact.BindingID == nil || seen[*fact.BindingID] {
+			continue
+		}
+		resource, ok := h.bindings[*fact.BindingID]
+		if !ok {
+			continue
+		}
+		seen[*fact.BindingID] = true
+		links = append(links, semreg.IdentityLink{
+			AssetID: asset, BindingID: *fact.BindingID, State: semreg.LinkQualified,
+			Basis:    []semreg.EvidenceRef{greeConfigEvidence("gree-link." + string(i.key) + "." + string(resource))},
+			Revision: "1", Resource: textResource(resource),
+		})
+	}
+	sort.Slice(links, func(a, b int) bool { return links[a].BindingID < links[b].BindingID })
+	return links
+}
+
+func textResource(id semreg.ResourceID) *semreg.ResourceID { return &id }
+
+func (i *instance) publicationBatchFor(evidence canbusreg.Evidence, facts []semreg.FactCandidate) (semreg.PublicationBatch, error) {
+	batch, err := publicationBatch(i.key, i.config.Options.Profile, evidence, facts)
+	if err != nil || i.config.Options.Profile != ProfileGree {
+		return batch, err
+	}
+	batch.ResourceUpserts, batch.RelationUpserts = i.greeRecords()
+	batch.IdentityLinkUpserts = i.greeIdentityLinks(batch.AssetID, facts)
+	digest, err := batch.ComputedDigest()
+	if err != nil {
+		return semreg.PublicationBatch{}, err
+	}
+	batch.BatchDigest = digest
+	return batch, nil
+}
+
+func (p *Path) greeUnitAdmitted(unit byte) error {
+	if p == nil || p.config.Options.Profile != ProfileGree {
+		return nil
+	}
+	if p.unitConfigured(unit) {
+		return nil
+	}
+	return fmt.Errorf("gree unit coordinate %d is not configured", unit)
+}
+
+func (p *Path) unitConfigured(unit uint8) bool {
+	for _, one := range p.config.Options.Units {
+		if one.Unit == unit {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *Path) invokeGreeNamed(ctx context.Context, name string, raw []byte) ([]byte, error, bool) {
+	if p == nil {
+		return nil, nil, false
+	}
+	for _, row := range gree.CommandRows() {
+		if row.Name != name {
+			continue
+		}
+		kind := kindGreeClock
+		switch {
+		case row.Setting != nil && row.SynchronousReadback:
+			kind = kindGreeSetting
+		case row.Setting != nil:
+			kind = kindGreeOnce
+		case row.Property != nil:
+			kind = kindGreeProperty
+		}
+		out, err := p.dispatch(ctx, kind, row, raw)
+		return out, err, true
+	}
+	return nil, nil, false
+}

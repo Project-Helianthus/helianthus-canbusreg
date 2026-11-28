@@ -48,7 +48,7 @@ func (i *instance) publishReceived(ctx context.Context, session semdriver.Sessio
 		return
 	}
 	facts, err := i.boundFacts(evidence)
-	if err != nil || len(facts) == 0 {
+	if err != nil || len(facts) == 0 && !i.greeStructureReady() {
 		return
 	}
 	i.stage(ctx, session, evidence, facts)
@@ -113,7 +113,7 @@ func (i *instance) boundFacts(evidence canbusreg.Evidence) ([]semreg.FactCandida
 		table := bms.MonitorTable(frame.ID().Value())
 		evals, _, err = bms.EvaluateMonitorFrame(frame, i.acquired(evidence, table.Bindings))
 	default:
-		evals, err = i.projectEvaluations(evidence)
+		evals, err = i.profileFacts(evidence)
 	}
 	if err != nil {
 		return nil, err
@@ -264,7 +264,7 @@ func packSubject(instance semdriver.InstanceKey) string {
 
 func (i *instance) stage(ctx context.Context, session semdriver.Session, evidence canbusreg.Evidence, facts []semreg.FactCandidate) {
 	facts = qualifyProjectPacks(string(i.key), i.config.Options.Profile, facts)
-	batch, err := publicationBatch(i.key, i.config.Options.Profile, evidence, facts)
+	batch, err := i.publicationBatchFor(evidence, facts)
 	if err != nil {
 		return
 	}

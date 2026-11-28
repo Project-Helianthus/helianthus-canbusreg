@@ -377,7 +377,7 @@ func (i *instance) profileEvaluation(e canbusreg.Evidence) (map[string]roweval.E
 		table := bms.MonitorTable(frame.ID().Value())
 		return bms.EvaluateMonitorFrame(frame, i.acquired(e, table.Bindings))
 	default:
-		return i.projectProfileEvaluation(e)
+		return i.otherProfileEvaluation(e)
 	}
 }
 func rawAdmission(profile Profile, e canbusreg.Evidence, decoded bool) (bool, string) {

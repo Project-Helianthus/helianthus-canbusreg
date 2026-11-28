@@ -690,6 +690,9 @@ func (p *Path) invokeGreeSetting(ctx context.Context, row gree.CommandRow, args 
 	if row.Setting == nil {
 		return nil, errors.New("setting row has no coordinate")
 	}
+	if err := p.greeUnitAdmitted(byteOf(args.Unit)); err != nil {
+		return nil, err
+	}
 	var deadline time.Time
 	if args.Deadline != nil {
 		deadline = *args.Deadline
@@ -715,6 +718,9 @@ func (p *Path) invokeGreeSetting(ctx context.Context, row gree.CommandRow, args 
 func (p *Path) invokeGreeProperty(row gree.CommandRow, args commandArguments) ([]byte, error) {
 	if row.Property == nil {
 		return nil, errors.New("property row has no property")
+	}
+	if err := p.greeUnitAdmitted(byteOf(args.Unit)); err != nil {
+		return nil, err
 	}
 	if args.Property != nil && *args.Property != *row.Property {
 		return nil, errors.New("property does not match the registered row")

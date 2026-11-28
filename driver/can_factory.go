@@ -351,6 +351,7 @@ func (i *instance) run(ctx context.Context, recv receiver.Receiver, decode decod
 		session := i.session
 		i.mu.Unlock()
 		i.retainGree(evidence)
+		i.offerGreeReports(evidence)
 		i.observeNamespace(evidence)
 		i.publishReceived(ctx, session, evidence)
 	}

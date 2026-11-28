@@ -37,12 +37,21 @@ func finishGree(iface string, o Options) (InstanceConfig, error) {
 // greeHold keeps one instance's register images apart from the instance
 // struct. The host stamps each batch's sequence, so this record has no
 // semantic-revision counter.
+// greeTouch is one point as observed by the fragment that covered it.
+// A later fragment must not give that point its own receipt or digest.
+type greeTouch struct {
+	key, anchor string
+	evidence    canbusreg.Evidence
+	point       canbusreg.GreeVRFTypedPoint
+}
+
 type greeHold struct {
 	mu       sync.Mutex
 	images   map[string]*canbusreg.GreeVRFRegisterImage
 	classes  map[string]canbusreg.GreeVRFDeviceClass
 	bridge   semdriver.BridgeID
-	touched  []canbusreg.GreeVRFTypedPoint
+	touched  []greeTouch
+	seen     map[string]greeTouch
 	bindings map[semreg.NativeBindingID]semreg.ResourceID
 }
 
@@ -55,6 +64,7 @@ func greeHoldOf(i *instance) *greeHold {
 	h := &greeHold{
 		images:   map[string]*canbusreg.GreeVRFRegisterImage{},
 		classes:  map[string]canbusreg.GreeVRFDeviceClass{},
+		seen:     map[string]greeTouch{},
 		bindings: map[semreg.NativeBindingID]semreg.ResourceID{},
 	}
 	actual, _ := greeHolds.LoadOrStore(i, h)
@@ -121,28 +131,74 @@ func (i *instance) retainGree(evidence canbusreg.Evidence) {
 	}
 	key := canbusreg.GreeVRFRegisterKey{Interface: evidence.Interface, Family: id.Family, Unit: id.Unit, Type: id.Type}
 	image := h.image(key)
-	if !image.Apply(evidence, greeImageBits(key)) {
+	bits := greeImageBits(key)
+	if !image.Apply(evidence, bits) {
 		h.mu.Unlock()
 		return
 	}
+	fresh := h.noteFragment(anchor, evidence, image, bits)
 	if id.Type == 0x10 {
 		if class := image.DeviceIdentity().Class; class != 0 {
+			if h.classes[anchor] == 0 {
+				fresh = greeTouchesFor(h.seen, anchor)
+			}
 			h.classes[anchor] = class
 		}
 	}
-	var present []canbusreg.GreeVRFTypedPoint
-	for _, point := range image.TypedPoints() {
-		if point.Present {
-			present = append(present, point)
-		}
-	}
-	h.touched = present
+	h.touched = fresh
 	class := h.classes[anchor]
 	h.mu.Unlock()
-	for _, point := range present {
-		_ = i.noteTypedPoint(typedPointNote{Class: class, Point: point})
+	for _, item := range fresh {
+		_ = i.noteTypedPoint(typedPointNote{Class: class, Point: item.point})
 	}
 	i.rebindGree()
+}
+
+// noteFragment records points this fragment covers. A point retained from an
+// earlier span stays with that span's evidence.
+func (h *greeHold) noteFragment(anchor string, evidence canbusreg.Evidence, image *canbusreg.GreeVRFRegisterImage, bits bool) []greeTouch {
+	var fresh []greeTouch
+	for _, point := range image.TypedPoints() {
+		if !point.Present || !greeFragmentCovers(evidence, point, bits) {
+			continue
+		}
+		item := greeTouch{key: greeTouchKey(anchor, point), anchor: anchor, evidence: evidence, point: point}
+		h.seen[item.key] = item
+		fresh = append(fresh, item)
+	}
+	return fresh
+}
+
+func greeTouchesFor(seen map[string]greeTouch, anchor string) []greeTouch {
+	fresh := make([]greeTouch, 0, len(seen))
+	for _, item := range seen {
+		if item.anchor == anchor {
+			fresh = append(fresh, item)
+		}
+	}
+	sort.Slice(fresh, func(a, b int) bool { return fresh[a].key < fresh[b].key })
+	return fresh
+}
+
+func greeTouchKey(anchor string, point canbusreg.GreeVRFTypedPoint) string {
+	return fmt.Sprintf("%s/%d/%s", anchor, point.Key.Family, greePointLabel(point))
+}
+
+// greeFragmentCovers reports whether this frame's span includes the point.
+// The span is the register image's: the first byte is the start coordinate
+// and a bit image counts eight coordinates per payload byte.
+func greeFragmentCovers(evidence canbusreg.Evidence, point canbusreg.GreeVRFTypedPoint, bits bool) bool {
+	data := evidence.Frame.Data()
+	if len(data) < 2 {
+		return false
+	}
+	start := int(data[0])
+	width := len(data) - 1
+	if bits {
+		width *= 8
+	}
+	coord := int(point.Row.Coordinate)
+	return coord >= start && coord < start+width
 }
 
 func (h *greeHold) image(key canbusreg.GreeVRFRegisterKey) *canbusreg.GreeVRFRegisterImage {
@@ -199,16 +255,16 @@ func (i *instance) greeFrameConfigured(e canbusreg.Evidence) bool {
 
 func (i *instance) profileFacts(evidence canbusreg.Evidence) (map[string]roweval.Evaluation, error) {
 	if i.config.Options.Profile == ProfileGree {
-		return i.greeEvaluations(evidence)
+		return i.greeEvaluations()
 	}
 	return i.projectEvaluations(evidence)
 }
 
-func (i *instance) greeEvaluations(evidence canbusreg.Evidence) (map[string]roweval.Evaluation, error) {
+func (i *instance) greeEvaluations() (map[string]roweval.Evaluation, error) {
 	h := greeHoldOf(i)
 	h.mu.Lock()
 	h.bindings = map[semreg.NativeBindingID]semreg.ResourceID{}
-	touched := append([]canbusreg.GreeVRFTypedPoint(nil), h.touched...)
+	touched := append([]greeTouch(nil), h.touched...)
 	bridge := h.bridge
 	classes := maps.Clone(h.classes)
 	h.mu.Unlock()
@@ -216,13 +272,13 @@ func (i *instance) greeEvaluations(evidence canbusreg.Evidence) (map[string]rowe
 	if bridge == "" {
 		return out, nil
 	}
-	for _, point := range touched {
-		anchor, ok := i.anchorOf(point.Key.Unit)
-		row, bound := greeReadBinding(point)
+	for _, item := range touched {
+		anchor, ok := i.anchorOf(item.point.Key.Unit)
+		row, bound := greeReadBinding(item.point)
 		if !ok || !bound || !greeSubject(row.Subject) {
 			continue
 		}
-		i.evaluateGreePoint(out, evidence, point, row, anchor, classes[anchor], bridge)
+		i.evaluateGreePoint(out, item.evidence, item.point, row, anchor, classes[anchor], bridge)
 	}
 	return out, nil
 }
@@ -309,32 +365,31 @@ func (i *instance) greePower(evidence canbusreg.Evidence, family canbusreg.GreeV
 	return nil
 }
 
+// greeDeclaredPriority is the one priority declared for every zone of the unit.
+// A missing priority, or two different priorities, withholds terminal-unit facts.
 func greeDeclaredPriority(units GreeUnits, anchor string) *int32 {
 	unit, ok := units.find(anchor)
-	if !ok {
+	if !ok || len(unit.Zones) == 0 {
 		return nil
 	}
-	var value *int32
-	for _, zone := range unit.Zones {
-		if zone.Priority == nil {
-			continue
-		}
-		if value != nil && *value != *zone.Priority {
+	first := unit.Zones[0].Priority
+	if first == nil {
+		return nil
+	}
+	for _, zone := range unit.Zones[1:] {
+		if zone.Priority == nil || *zone.Priority != *first {
 			return nil
 		}
-		if value == nil {
-			copied := *zone.Priority
-			value = &copied
-		}
 	}
-	return value
+	copied := *first
+	return &copied
 }
 
 func greeBindingID(instance, anchor, zone string, zoneSubject bool) semreg.NativeBindingID {
 	if zoneSubject {
 		return semreg.NativeBindingID("binding." + instance + ".zone." + zone)
 	}
-	return semreg.NativeBindingID("binding." + instance + "." + anchor)
+	return semreg.NativeBindingID("binding." + instance + ".equipment." + anchor)
 }
 
 func greeCandidateID(instance, anchor, subject, zone string, point canbusreg.GreeVRFTypedPoint) semreg.CandidateID {
@@ -563,6 +618,20 @@ func (p *Path) greeUnitAdmitted(unit byte) error {
 	return fmt.Errorf("gree unit coordinate %d is not configured", unit)
 }
 
+func (p *Path) greeSettingRefused(unit byte) error {
+	if err := p.callerRefused(); err != nil {
+		return err
+	}
+	return p.greeUnitAdmitted(unit)
+}
+
+func (p *Path) sendConfiguredProperty(property uint8, seed uint32, unit uint8, value uint16) error {
+	if err := p.greeUnitAdmitted(unit); err != nil {
+		return err
+	}
+	return gree.SendProperty(property, seed, unit, value, p.sendGree)
+}
+
 func (p *Path) unitConfigured(unit uint8) bool {
 	for _, one := range p.config.Options.Units {
 		if one.Unit == unit {
@@ -570,6 +639,29 @@ func (p *Path) unitConfigured(unit uint8) bool {
 		}
 	}
 	return false
+}
+
+// offerGreeReports forwards decoded setting reports from the receive loop
+// to the setting queue. The queue is installed before send, so a report that
+// arrives while submit is still returning is not dropped.
+func (i *instance) offerGreeReports(evidence canbusreg.Evidence) {
+	if i == nil || i.config.Options.Profile != ProfileGree {
+		return
+	}
+	reports := canbusreg.DecodeGreeVRFSettingReports(canbusreg.GreeVRFObservation{
+		Generation: sendGeneration, Evidence: evidence,
+	})
+	if len(reports) == 0 {
+		return
+	}
+	i.mu.Lock()
+	path := i.send
+	i.mu.Unlock()
+	for _, report := range reports {
+		if path != nil {
+			path.OfferGreeReport(report)
+		}
+	}
 }
 
 func (p *Path) invokeGreeNamed(ctx context.Context, name string, raw []byte) ([]byte, error, bool) {

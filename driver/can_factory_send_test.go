@@ -838,3 +838,35 @@ func TestDeniedInvocationSendsNothing(t *testing.T) {
 		t.Fatal("stopped path sent a frame")
 	}
 }
+
+func TestGreeExportedSendRejectsUnconfiguredCoordinate(t *testing.T) {
+	sim := periodic.NewSimulated(liveClock().Now)
+	sender := &scriptedSender{inner: sim}
+	id, err := canbus.NewInterfaceIdentity("can0", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path, err := NewPath(InstanceConfig{Interface: "can0", Options: Options{
+		Profile: ProfileGree, Units: GreeUnits{{Anchor: "equip-one", Unit: 32}},
+	}}, id, sender, liveClock())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(path.Stop)
+	if err := path.SendGreeProperty(0x0b, 0x1C800000, 33, 162); err == nil || len(sim.Frames()) != 0 {
+		t.Fatalf("unconfigured property err=%v frames=%d", err, len(sim.Frames()))
+	}
+	if err := path.SendGreeProperty(0x0b, 0x1C800000, 32, 162); err != nil || len(sim.Frames()) != 1 {
+		t.Fatalf("configured property err=%v frames=%d", err, len(sim.Frames()))
+	}
+	if _, err := path.ExecuteGreeSetting(context.Background(), time.Now().Add(time.Second), canbusreg.GreeVRFIndoorUnit, 33, 0x73, 0, 230); err == nil || len(sim.Frames()) != 1 {
+		t.Fatalf("unconfigured setting err=%v frames=%d", err, len(sim.Frames()))
+	}
+	sender.after = func(sub periodic.Submission) {
+		path.OfferGreeReport(settingReport(t, path.identity, greeDataID(32, 0x73), []byte{0, 0xe6, 0}, sendGeneration, sub.Monotonic+1))
+	}
+	out, err := path.ExecuteGreeSetting(context.Background(), time.Now().Add(time.Second), canbusreg.GreeVRFIndoorUnit, 32, 0x73, 0, 230)
+	if err != nil || out.Status != canbusreg.GreeVRFReported || len(sim.Frames()) != 2 {
+		t.Fatalf("configured setting %+v err=%v frames=%d", out, err, len(sim.Frames()))
+	}
+}

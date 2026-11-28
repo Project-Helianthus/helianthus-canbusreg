@@ -412,7 +412,7 @@ func (p *Path) sendGree(cmd canbusreg.GreeVRFCommand) error {
 
 // SendGreeProperty encodes one Gree property row and submits it once.
 func (p *Path) SendGreeProperty(property uint8, seed uint32, unit uint8, value uint16) error {
-	return gree.SendProperty(property, seed, unit, value, p.sendGree)
+	return p.sendConfiguredProperty(property, seed, unit, value)
 }
 
 // SendGreeClock encodes one Gree time or clock row and submits it once.
@@ -447,7 +447,7 @@ func (p *Path) SendSetTemperature(zone semdriver.NodeRef, argument semreg.Quanti
 // converted with the transport receive clock. A missing or expired deadline
 // sends nothing.
 func (p *Path) ExecuteGreeSetting(ctx context.Context, deadline time.Time, class canbusreg.GreeVRFDeviceClass, unit, typ uint8, coordinate, raw uint16) (canbusreg.GreeVRFWriteOutcome, error) {
-	if err := p.callerRefused(); err != nil {
+	if err := p.greeSettingRefused(unit); err != nil {
 		return canbusreg.GreeVRFWriteOutcome{}, err
 	}
 	call := gree.SettingCall{Setting: p.settingFrom(class, unit, typ, coordinate, raw), Deadline: deadline}

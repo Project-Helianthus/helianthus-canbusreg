@@ -582,6 +582,76 @@ func TestRejectedFieldKeepsLastReceipt(t *testing.T) {
 	}
 }
 
+func TestUnknownExtendedSelectionSubmitsNothing(t *testing.T) {
+	sel := standardPCS()
+	sel.Flavor = "pcs-extended19"
+	sel.Release = "0011"
+	_, reg, rec := startRecordingPCS(t, "pcs-unknown-extended", sel)
+	extended := pcs.ExtendedCommands()[0].ID
+	if !reg.hasMethod(extended) {
+		t.Fatal("extended command is not registered")
+	}
+	if _, err := reg.call(extended, []byte(`{"contract":"legacy-extended-19","year":26,"month":11,"day":26,"hour":13,"minute":45,"second":30}`)); err == nil {
+		t.Fatal("unknown contract accepted an extended command")
+	}
+	if len(rec.sent()) != 0 {
+		t.Fatalf("unknown contract submitted %#v", rec.sent())
+	}
+}
+
+func TestFencedClockSubmitsNothing(t *testing.T) {
+	inst, reg, rec := startRecordingPCS(t, "pcs-fenced-clock", standardPCS())
+	clock := pcs.Commands()[0].ID
+	if !reg.hasMethod(clock) {
+		t.Fatal("clock command was not registered")
+	}
+	inst.FenceWithdrawal()
+	if _, err := reg.call(clock, []byte(`{"year":26,"month":11,"day":26,"hour":13,"minute":45,"second":30}`)); err == nil {
+		t.Fatal("fenced clock accepted")
+	}
+	if len(rec.sent()) != 0 {
+		t.Fatalf("fenced clock submitted %#v", rec.sent())
+	}
+}
+
+func startRecordingPCS(t *testing.T, key string, sel PCSSelection) (*instance, *memRegistry, *recordingSource) {
+	t.Helper()
+	body, err := json.Marshal(Options{Profile: ProfilePCS, CacheAge: time.Second, PCS: &sel})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := &recordingSource{}
+	factory, err := NewFactoryWithSource(func(name string) (receiver.Receiver, error) {
+		if name != "can0" {
+			return nil, fmt.Errorf("no recorded frames for %s", name)
+		}
+		src, err := replay.Open(replay.Script{Name: "can0", Interface: "can0", Index: 1})
+		if err != nil {
+			return nil, err
+		}
+		rec.Receiver = src
+		return rec, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plans, err := factory.Plan(config(key, `{"interface":"can0"}`, string(body)))
+	if err != nil || len(plans) != 1 {
+		t.Fatalf("plan: %v %v", plans, err)
+	}
+	built, err := factory.Construct(context.Background(), plans[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst := built.(*instance)
+	reg := &memRegistry{}
+	if err := inst.Start(context.Background(), nativeSession{feedSession: feedSession{}, reg: reg}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { inst.Stop(context.Background()) })
+	return inst, reg, rec
+}
+
 func TestStandardPCSExtendedCommandSubmitsNothing(t *testing.T) {
 	sel := standardPCS()
 	body, err := json.Marshal(Options{Profile: ProfilePCS, CacheAge: time.Second, PCS: &sel})

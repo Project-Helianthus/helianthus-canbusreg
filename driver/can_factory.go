@@ -132,12 +132,17 @@ type instance struct {
 	send      *Path
 	ownsSend  bool
 	closeSend func() error
-	// suppressRaw drops raw retention while the receive loop is running. A
-	// direct observation before Start still keeps the history a reader holds.
+	// suppressRaw drops raw retention while the receive loop is running and
+	// raw.documents has no reader. A registered reader keeps every admitted
+	// record, including a frame that decodes to no row. A direct observation
+	// before Start still keeps the history a reader holds.
 	suppressRaw bool
 }
 
-var errExtendedSelection = errors.New("extended command is not the configured selection")
+var (
+	errExtendedSelection = errors.New("extended command is not the configured selection")
+	errInstanceWithdrawn = errors.New("instance withdrawn")
+)
 
 func (i *instance) newDecoder(identity canbus.InterfaceIdentity) (decoder, error) {
 	switch i.config.Options.Profile {
@@ -184,7 +189,7 @@ func (i *instance) Start(ctx context.Context, session semdriver.Session) error {
 		return errors.New("instance already started")
 	}
 	if i.fenced {
-		return errors.New("instance withdrawn")
+		return errInstanceWithdrawn
 	}
 	recv, err := i.open(i.config.Interface)
 	if err != nil {
@@ -218,7 +223,7 @@ func (i *instance) Start(ctx context.Context, session semdriver.Session) error {
 	}
 	loopCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	i.started, i.cancel, i.recv, i.done, i.session = true, cancel, recv, make(chan struct{}), session
-	i.send, i.ownsSend, i.suppressRaw = path, owns, true
+	i.send, i.ownsSend, i.suppressRaw = path, owns, !i.rawDocumentsBound()
 	go i.run(loopCtx, recv, decode, i.done)
 	return nil
 }
@@ -351,8 +356,12 @@ func (i *instance) Stop(ctx context.Context) semdriver.CloseReport {
 }
 
 func (b *nsBook) invoke(ctx context.Context, name string, arg []byte) ([]byte, error) {
-	if closed, _, _, _ := b.inst.namespaceState(); closed {
+	closed, _, _, withdrawn := b.inst.namespaceState()
+	if closed {
 		return nil, errNamespaceStopped
+	}
+	if withdrawn {
+		return nil, errInstanceWithdrawn
 	}
 	b.inst.mu.Lock()
 	path := b.inst.send
@@ -410,13 +419,34 @@ func (p *Path) invokeNamed(ctx context.Context, name string, raw []byte) ([]byte
 	return nil, nil, false
 }
 
-// extendedContract is the legacy extended contract of a PCS selection whose
-// flavor is pcs-extended19. Any other selection admits no extended command.
+// extendedContract is the legacy extended command contract of a resolved
+// pcs-extended19 selection. Flavor alone is not that contract: a release the
+// selection leaves unknown, including QAAA/0011, admits no extended command.
 func (p *Path) extendedContract() (pcs.ExtendedContract, bool) {
 	if p == nil || p.config.Options.PCS == nil || p.config.Options.PCS.Flavor != "pcs-extended19" {
 		return "", false
 	}
+	id, err := probeIdentity(p.config.Interface)
+	if err != nil {
+		return "", false
+	}
+	sel, err := NewPCSSelection(id, *p.config.Options.PCS)
+	if err != nil || sel.SelectionGroup() == "" {
+		return "", false
+	}
 	return pcs.ContractLegacyExtended19, true
+}
+
+// rawDocumentsBound reports whether this instance registered raw.documents.
+func (i *instance) rawDocumentsBound() bool {
+	v, ok := namespaceBooks.Load(i)
+	if !ok {
+		return false
+	}
+	b := v.(*nsBook)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.bound["raw.documents"]
 }
 
 // keepKnown retains a field's last value and receipt when the new evaluation

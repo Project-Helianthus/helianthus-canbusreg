@@ -691,12 +691,15 @@ func (p *Path) invokeNamed(ctx context.Context, name string, raw []byte) ([]byte
 }
 
 // extendedContract admits the extended time method of a resolved
-// pcs-extended19 selection. Flavor alone is not that selection. A release
-// the selection leaves unknown, including QAAA/0011, has an empty group and
-// admits no extended command. This selection carries no route, and a route
-// is not required. The registered admission is that time method only.
+// pcs-extended19 selection whose route DecodePCSExtended accepts as a
+// write route. Flavor alone is not that selection. A release the selection
+// leaves unknown, including QAAA/0011, has an empty group and admits no
+// extended command. A selection without its route admits none. A route the
+// decoder rejects for every frame admits none. A raw-only gateway record
+// is not that route, and the clock submits nothing. The registered
+// admission is that time method only.
 func (p *Path) extendedContract() (pcs.ExtendedContract, bool) {
-	if p == nil || p.config.Options.PCS == nil || p.config.Options.PCS.Flavor != "pcs-extended19" {
+	if p == nil || p.config.Options.PCS == nil || p.config.Options.PCS.Flavor != "pcs-extended19" || !p.config.Options.PCS.RouteSet {
 		return "", false
 	}
 	id, err := p.config.receiverIdentity()
@@ -704,7 +707,7 @@ func (p *Path) extendedContract() (pcs.ExtendedContract, bool) {
 		return "", false
 	}
 	sel, err := NewPCSSelection(id, *p.config.Options.PCS)
-	if err != nil || sel.SelectionGroup() == "" {
+	if err != nil || sel.SelectionGroup() == "" || !extendedRouteDecodes(sel) {
 		return "", false
 	}
 	return pcs.ContractLegacyExtended19, true

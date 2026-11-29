@@ -18,7 +18,9 @@ const (
 )
 
 // PCSSelection is the caller's explicit PCS selection of one instance. Flavor
-// is the PCS flavor; the interface is the instance's own.
+// is the PCS flavor; the interface is the instance's own. Source, destination
+// and route_set are the caller's route, under the same names as a LINK source.
+// A missing route is not filled in.
 type PCSSelection struct {
 	Flavor      string `json:"flavor"`
 	ProjectCode string `json:"project_code"`
@@ -30,6 +32,9 @@ type PCSSelection struct {
 	Endpoint    string `json:"endpoint"`
 	Group       string `json:"group,omitempty"`
 	Slot        string `json:"slot,omitempty"`
+	RouteSet    bool   `json:"route_set"`
+	Destination uint8  `json:"destination"`
+	Source      uint8  `json:"source"`
 	Epoch       uint64 `json:"epoch"`
 }
 
@@ -86,7 +91,8 @@ func NewPCSSelection(identity canbus.InterfaceIdentity, s PCSSelection) (canbusr
 	return canbusreg.NewSelection(canbusreg.SelectionSpec{
 		Interface: identity, Flavor: s.Flavor, ProjectCode: s.ProjectCode, Release: s.Release,
 		Choice: s.Choice, Direction: s.Direction, Scope: s.Scope, Bank: s.Bank,
-		Endpoint: s.Endpoint, Group: s.Group, Slot: s.Slot, Epoch: s.Epoch,
+		Endpoint: s.Endpoint, Group: s.Group, Slot: s.Slot, RouteSet: s.RouteSet,
+		Destination: s.Destination, Source: s.Source, Epoch: s.Epoch,
 	})
 }
 

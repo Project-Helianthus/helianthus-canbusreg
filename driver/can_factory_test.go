@@ -694,21 +694,25 @@ func TestEmptyLinkClockSubmitsNothing(t *testing.T) {
 
 func TestRegisteredExtendedTimeFollowsTheStatedContract(t *testing.T) {
 	// Selection fields are flavor pcs-extended19, project QAAA and release
-	// 0006: the group is resolved and the route is unset. Request fields are
+	// 0006: the group is resolved and the route is set. Request fields are
 	// contract, year, month, day, hour, minute and second. The first call is
 	// the stated contract and date. The second date uses a distinct byte for
-	// each of those six fields, so swapping two payload bytes fails. A route
-	// requirement rejects the call. Release 0011 still submits nothing.
+	// each of those six fields, so swapping two payload bytes fails. Release
+	// 0011 still submits nothing.
 	sel := standardPCS()
 	sel.Flavor = "pcs-extended19"
 	sel.Release = "0006"
+	sel.RouteSet = true
+	sel.Destination = 0xF2
+	sel.Source = 2
 	identity, err := canbus.NewInterfaceIdentity("can0", 1)
 	if err != nil {
 		t.Fatal(err)
 	}
 	parsed, err := NewPCSSelection(identity, sel)
-	if err != nil || parsed.SelectionGroup() == "" || parsed.SelectionSpecValue().RouteSet {
-		t.Fatalf("selection group %q route %v err %v", parsed.SelectionGroup(), parsed.SelectionSpecValue().RouteSet, err)
+	spec := parsed.SelectionSpecValue()
+	if err != nil || parsed.SelectionGroup() == "" || !spec.RouteSet || spec.Destination != sel.Destination || spec.Source != sel.Source {
+		t.Fatalf("selection group %q route %v destination %d source %d err %v", parsed.SelectionGroup(), spec.RouteSet, spec.Destination, spec.Source, err)
 	}
 	_, reg, rec := startRecordingPCS(t, "pcs-registered-extended-time", sel)
 	method := pcs.ExtendedCommands()[0].ID
@@ -788,5 +792,18 @@ func TestRegisteredExtendedTimeFollowsTheStatedContract(t *testing.T) {
 		if _, err := reg.call(method, raw); err == nil || len(rec.sent()) != before {
 			t.Fatalf("omitted %s err=%v sent=%d", omit, err, len(rec.sent()))
 		}
+	}
+	// The same local QAAA/0006 selection on the gateway-state route FF/F4 is
+	// not the write contract. The state probe accepts that record and leaves
+	// it raw, so the clock call is refused and submits nothing.
+	gateway := sel
+	gateway.Destination = 0xFF
+	gateway.Source = 0xF4
+	if gateway.ProjectCode != "QAAA" || gateway.Release != "0006" || gateway.Scope != "local" || !gateway.RouteSet || gateway.Destination != 0xFF || gateway.Source != 0xF4 {
+		t.Fatalf("gateway route %+v", gateway)
+	}
+	_, gwReg, gwRec := startRecordingPCS(t, "pcs-gateway-state-clock", gateway)
+	if _, err := gwReg.call(method, stated); !errors.Is(err, errExtendedSelection) || len(gwRec.sent()) != 0 {
+		t.Fatalf("gateway-state route err=%v sent=%d", err, len(gwRec.sent()))
 	}
 }

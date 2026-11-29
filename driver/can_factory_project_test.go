@@ -755,10 +755,13 @@ func TestRejectedFieldKeepsLastReceipt(t *testing.T) {
 
 func TestUnknownExtendedSelectionSubmitsNothing(t *testing.T) {
 	// 0011 leaves the group empty, so the extended command submits nothing.
-	// 0006 resolves a group and carries no route; that release still submits.
+	// The route is set; an empty group still submits nothing.
 	sel := standardPCS()
 	sel.Flavor = "pcs-extended19"
 	sel.Release = "0011"
+	sel.RouteSet = true
+	sel.Destination = 0xF2
+	sel.Source = 2
 	_, reg, rec := startRecordingPCS(t, "pcs-unknown-extended-0011", sel)
 	extended := pcs.ExtendedCommands()[0].ID
 	if !reg.hasMethod(extended) {
@@ -1168,6 +1171,9 @@ func TestLegacyIdentitiesRefuseTheOtherExtendedWrites(t *testing.T) {
 		sel := standardPCS()
 		sel.Flavor = "pcs-extended19"
 		sel.ProjectCode, sel.Release, sel.Choice = id.project, id.release, id.choice
+		sel.RouteSet = true
+		sel.Destination = 0xF2
+		sel.Source = 2
 		_, reg, rec := startRecordingPCS(t, id.key, sel)
 		if _, err := reg.call(update, []byte(`{"contract":"legacy-extended-19"}`)); err == nil || len(rec.sent()) != 0 {
 			t.Fatalf("%s omitted parameter err=%v sent=%d", id.key, err, len(rec.sent()))
@@ -1181,6 +1187,9 @@ func TestLegacyIdentitiesRefuseTheOtherExtendedWrites(t *testing.T) {
 	sel := standardPCS()
 	sel.Flavor = "pcs-extended19"
 	sel.ProjectCode, sel.Release = "QAAa", "4010"
+	sel.RouteSet = true
+	sel.Destination = 0xF2
+	sel.Source = 2
 	_, reg, rec := startRecordingPCS(t, "pcs-legacy-write-clock", sel)
 	stated := []byte(`{"contract":"legacy-extended-19","year":26,"month":11,"day":26,"hour":13,"minute":45,"second":30}`)
 	if _, err := reg.call(clock, stated); err != nil || len(rec.sent()) != 1 {
@@ -1190,6 +1199,9 @@ func TestLegacyIdentitiesRefuseTheOtherExtendedWrites(t *testing.T) {
 	refused := standardPCS()
 	refused.Flavor = "pcs-extended19"
 	refused.ProjectCode, refused.Release, refused.Choice = "QAAa", "9011", "release11"
+	refused.RouteSet = true
+	refused.Destination = 0xF2
+	refused.Source = 2
 	_, reg, rec = startRecordingPCS(t, "pcs-legacy-write-release", refused)
 	if _, err := reg.call(update, []byte(`{"contract":"legacy-extended-19","parameter":0}`)); !errors.Is(err, errExtendedSelection) || len(rec.sent()) != 0 {
 		t.Fatalf("release contract err=%v sent=%d", err, len(rec.sent()))

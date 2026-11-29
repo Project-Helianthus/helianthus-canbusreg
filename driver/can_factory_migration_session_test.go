@@ -87,13 +87,10 @@ func destinationSessions(t *testing.T, oldTree, instances, fixtures, results str
 	for _, c := range sessionCases {
 		t.Run(c.name, func(t *testing.T) {
 			oldStatus, old := runSessionDonor(t, oldTree, instances, fixtures, c)
-			var current [2]sessionObservation
-			ok := t.Run("destination", func(t *testing.T) {
-				current = replaySessionTwice(t, c, configs[c.name])
-			})
-			if oldStatus != 0 || !ok {
-				t.Fatalf("donor status %d, destination passed %t: %s", oldStatus, ok, old)
+			if oldStatus != 0 {
+				t.Fatalf("donor status %d: %s", oldStatus, old)
 			}
+			current := replaySessionTwice(t, c, configs[c.name])
 			receipt := compareSession(t, c, old, current, donorSHA, destSHA)
 			receipts[c.row+".whole-session."+c.name+".json"] = receipt
 		})
@@ -191,7 +188,7 @@ func replaySessionTwice(t *testing.T, c sessionCase, config semhost.InstanceConf
 		}
 	}
 	if !reflect.DeepEqual(runs[0], runs[1]) {
-		t.Fatalf("destination lifecycles differ in %v", sessionDifferences(runs[0], runs[1]))
+		t.Fatalf("destination lifecycles differ in %v", sessionDifferences(t, runs[0], runs[1]))
 	}
 	return runs
 }
@@ -311,8 +308,10 @@ func replayProjectSession(t *testing.T, name string, config semhost.InstanceConf
 	if name == "link-two-sources" {
 		checkSessionLINK(t, native, &out)
 	} else {
-		checkSessionPCS(t, site, native, recv, &out)
+		checkSessionReading(t, native, &out, packVoltageRow, "466")
+		checkSessionReading(t, native, &out, "growatt.bms.pcs.extended19.1907.current_fault_bit_0", "1")
 	}
+	out.Outcomes["receive"] = migrationRowJSON(t, "accepted")
 	out.Public["raw.documents"] = native.read(t, "raw.documents").Encoded
 	out.Publications = sessionGraph(t, site, false)
 	if err := site.Close(context.Background()); err != nil {
@@ -360,7 +359,6 @@ func checkSessionLINK(t *testing.T, native sessionNative, out *sessionObservatio
 	if _, found := native.members[sessionClockMethod]; found {
 		t.Fatal("LINK exposes the extended PCS clock method")
 	}
-	out.Outcomes["receive"] = migrationRowJSON(t, "accepted")
 }
 
 func checkSessionReading(t *testing.T, native sessionNative, out *sessionObservation, name, want string) {
@@ -372,34 +370,6 @@ func checkSessionReading(t *testing.T, native sessionNative, out *sessionObserva
 		t.Fatalf("%s = %s, want %s", name, raw, want)
 	}
 	out.Public[name] = raw
-}
-
-func checkSessionPCS(t *testing.T, site *semhost.Site, native sessionNative, recv *sessionSource, out *sessionObservation) {
-	t.Helper()
-	checkSessionReading(t, native, out, packVoltageRow, "466")
-	checkSessionReading(t, native, out, "growatt.bms.pcs.extended19.1907.current_fault_bit_0", "1")
-	ctx := context.Background()
-	call, err := site.Tree().Prepare(ctx, native.cut.ID(), native.members[sessionClockMethod], tree.Input{
-		Encoded: sessionRead(t, filepath.Join(sessionFixtures, "command.json")),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	receipt, err := site.Tree().Call(ctx, call, tree.CallOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	outcome, err := site.WaitOutcome(ctx, receipt.ID)
-	if err != nil || outcome.Error != "" {
-		t.Fatalf("clock: %v, %s", err, outcome.Error)
-	}
-	out.Outcomes["clock"] = outcome.Native
-	sent := recv.Frames()
-	if len(sent) != 1 {
-		t.Fatalf("clock sent %d frames, want 1", len(sent))
-	}
-	assertFrame(t, sent[0].Frame, true, 0x190bdff2, "1a0b1a0d2d1e0000")
-	out.Sends = append(out.Sends, captureSessionFrame(recv.Identity(), sent[0].Frame, 1, sent[0].Monotonic))
 }
 
 type sessionNative struct {
@@ -508,9 +478,53 @@ func TestCANSessionFactoryReplaysBothLifecycles(t *testing.T) {
 	configs := sessionInstances(t, filepath.Join(sessionFixtures, "instances.json"))
 	for _, c := range sessionCases {
 		t.Run(c.name, func(t *testing.T) {
-			replaySessionTwice(t, c, configs[c.name])
+			runs := replaySessionTwice(t, c, configs[c.name])
+			if c.name != "gree-candidate" {
+				count := len(projectSessionScript(t, c.name).Frames)
+				for _, out := range runs {
+					if len(out.Sends) != 0 || len(out.Acquisitions) != count {
+						t.Fatalf("acquisitions %v, sends %v", out.Acquisitions, out.Sends)
+					}
+				}
+			}
 		})
 	}
+}
+
+func TestCANSessionFactoryRepairs(t *testing.T) {
+	configs := sessionInstances(t, filepath.Join(sessionFixtures, "instances.json"))
+	at := time.Unix(100, 0)
+	t.Run("LINK per-source endpoints", func(t *testing.T) {
+		config := configs["link-two-sources"]
+		site, tracked, _ := openProjectSession(t, config, projectSessionScript(t, "link-two-sources"), at)
+		out := newSessionObservation()
+		checkSessionLINK(t, captureSessionNative(t, site, bookFor(tracked.take(string(config.Instance)))), &out)
+	})
+	t.Run("PCS clock submit", func(t *testing.T) {
+		config := configs["pcs-extended"]
+		site, tracked, recv := openProjectSession(t, config, projectSessionScript(t, "pcs-extended"), at)
+		native := captureSessionNative(t, site, bookFor(tracked.take(string(config.Instance))))
+		ctx := context.Background()
+		call, err := site.Tree().Prepare(ctx, native.cut.ID(), native.members[sessionClockMethod], tree.Input{
+			Encoded: sessionRead(t, filepath.Join(sessionFixtures, "command.json")),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		receipt, err := site.Tree().Call(ctx, call, tree.CallOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		outcome, err := site.WaitOutcome(ctx, receipt.ID)
+		if err != nil || outcome.Error != "" {
+			t.Fatalf("clock: %v, %s", err, outcome.Error)
+		}
+		sent := recv.Frames()
+		if len(sent) != 1 {
+			t.Fatalf("clock sent %d frames, want 1", len(sent))
+		}
+		assertFrame(t, sent[0].Frame, true, 0x190bdff2, "1a0b1a0d2d1e0000")
+	})
 }
 
 func TestCANSessionRefusesInconsistentLINKSelection(t *testing.T) {
@@ -570,12 +584,28 @@ func installSessionProbes(t *testing.T, donor, fixtures string) {
 	}
 }
 
-func runSessionDonor(t *testing.T, donor, instances, fixtures string, c sessionCase) (int, json.RawMessage) {
-	t.Helper()
-	pkg, selector := "./cmd/gateway", "^TestCANWholeSessionOldPath$"
-	if c.name == "gree-candidate" {
-		pkg, selector = "./mcp", "^TestMigrationGreeCandidate$"
+func TestGatewayCANRepairBefore(t *testing.T) {
+	donor := os.Getenv("CAN_DONOR")
+	if donor == "" {
+		t.Skip("CAN_DONOR is required for the gateway CAN repair prerequisites")
 	}
+	instances := sessionOperand(t, "CAN_HOST_INSTANCES")
+	fixtures, err := filepath.Abs(sessionFixtures)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldTree := exportMigrationDonor(t, donor, migrationRowRevision(t, donor))
+	installSessionProbes(t, oldTree, fixtures)
+	cmd := sessionDonorCommand(t, oldTree, instances, fixtures, "", "./cmd/gateway", "^TestCANWholeSessionDonorRepairs$")
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("donor repairs: %v\n%s", err, output)
+	} else {
+		t.Logf("%s", output)
+	}
+}
+
+func sessionDonorCommand(t *testing.T, donor, instances, fixtures, name, pkg, selector string) *exec.Cmd {
+	t.Helper()
 	rowStimuli, err := filepath.Abs("testdata/gateway-can/row/stimuli.json")
 	if err != nil {
 		t.Fatal(err)
@@ -583,7 +613,17 @@ func runSessionDonor(t *testing.T, donor, instances, fixtures string, c sessionC
 	cmd := exec.Command("go", "test", "-timeout=2m", "-count=1", "-v", "-run", selector, pkg)
 	cmd.Dir = donor
 	cmd.Env = append(os.Environ(), "GOWORK=off", "GOPROXY=off", "GOSUMDB=off", "CGO_ENABLED=0",
-		"CAN_ROW_STIMULUS="+rowStimuli, "CAN_HOST_INSTANCES="+instances, "CAN_SESSION_FIXTURES="+fixtures, "CAN_SESSION_CASE="+c.name)
+		"CAN_ROW_STIMULUS="+rowStimuli, "CAN_HOST_INSTANCES="+instances, "CAN_SESSION_FIXTURES="+fixtures, "CAN_SESSION_CASE="+name)
+	return cmd
+}
+
+func runSessionDonor(t *testing.T, donor, instances, fixtures string, c sessionCase) (int, json.RawMessage) {
+	t.Helper()
+	pkg, selector := "./cmd/gateway", "^TestCANWholeSessionOldPath$"
+	if c.name == "gree-candidate" {
+		pkg, selector = "./mcp", "^TestMigrationGreeCandidate$"
+	}
+	cmd := sessionDonorCommand(t, donor, instances, fixtures, c.name, pkg, selector)
 	status, result := runSessionProbe(t, cmd)
 	if status != 0 || c.name != "gree-candidate" {
 		return status, result
@@ -649,13 +689,17 @@ func compareSession(t *testing.T, c sessionCase, old json.RawMessage, current [2
 	t.Helper()
 	var oldRuns [2]sessionObservation
 	sessionDecode(t, old, &oldRuns)
-	if differences := sessionDifferences(oldRuns[0], oldRuns[1]); len(differences) != 0 {
-		t.Errorf("donor lifecycles differ in %v", differences)
+	if differences := sessionDifferences(t, oldRuns[0], oldRuns[1]); len(differences) != 0 {
+		t.Errorf("%s donor lifecycles differ:\n%s", c.name, strings.Join(differences, "\n"))
 	}
 	for i, replay := range current {
-		if differences := pairedSessionDifferences(t, c, oldRuns[i], replay); len(differences) != 0 {
-			t.Errorf("lifecycle %d has unapproved differences in %v; donor and destination receive outcomes %s / %s",
-				i+1, differences, oldRuns[i].Outcomes["receive"], replay.Outcomes["receive"])
+		for _, difference := range sessionDifferences(t, oldRuns[i], replay) {
+			t.Errorf("%s lifecycle %d %s", c.name, i+1, difference)
+		}
+		if c.name != "gree-candidate" {
+			for _, difference := range selectedSessionDifferences(t, c, oldRuns[i], replay) {
+				t.Errorf("%s lifecycle %d selected/%s", c.name, i+1, difference)
+			}
 		}
 	}
 	return migrationRowReceipt{
@@ -668,13 +712,10 @@ func compareSession(t *testing.T, c sessionCase, old json.RawMessage, current [2
 
 var sessionClasses = []string{"acquisitions", "sends", "publications", "withdrawals", "outcomes", "public_outputs"}
 
-func pairedSessionDifferences(t *testing.T, c sessionCase, old, current sessionObservation) []string {
+func selectedSessionDifferences(t *testing.T, c sessionCase, old, current sessionObservation) []string {
 	t.Helper()
-	if c.name == "gree-candidate" {
-		return sessionDifferences(old, current)
-	}
-	// Compare the native rows this session reads and their live withdrawal.
-	// The receipt and each adapter's lifecycle check keep the full observations.
+	// The old provider and the namespace encode selected native readings
+	// differently. Compare their interpreted readings and withdrawal as well.
 	oldPublic, currentPublic := old.Public, current.Public
 	oldWithdrawals, currentWithdrawals := old.Withdrawals, current.Withdrawals
 	old.Public, current.Public = make(map[string]json.RawMessage), make(map[string]json.RawMessage)
@@ -715,7 +756,10 @@ func pairedSessionDifferences(t *testing.T, c sessionCase, old, current sessionO
 	for source, withdrawn := range withdrawnBySource {
 		current.Withdrawals[source] = migrationRowJSON(t, withdrawn)
 	}
-	return sessionDifferences(old, current)
+	var differences []string
+	diffSessionValue("public_outputs", sessionJSONValue(t, old.Public), sessionJSONValue(t, current.Public), &differences)
+	diffSessionValue("withdrawals", sessionJSONValue(t, old.Withdrawals), sessionJSONValue(t, current.Withdrawals), &differences)
+	return differences
 }
 
 func sessionDonorField(c sessionCase, member string) (source, key string) {
@@ -790,8 +834,14 @@ func TestCANSessionComparesEquivalentProjectReadingsAndWithdrawals(t *testing.T)
 			c := sessionCase{name: tc.name}
 			check := func(want ...string) {
 				t.Helper()
-				if got := pairedSessionDifferences(t, c, old, current); !slices.Equal(got, want) {
-					t.Fatalf("differences %v, want %v", got, want)
+				var classes []string
+				got := selectedSessionDifferences(t, c, old, current)
+				for _, difference := range got {
+					class, _, _ := strings.Cut(difference, "/")
+					classes = append(classes, class)
+				}
+				if !slices.Equal(classes, want) {
+					t.Fatalf("differences %v, want classes %v", got, want)
 				}
 			}
 			check()
@@ -816,15 +866,87 @@ func TestCANSessionComparesEquivalentProjectReadingsAndWithdrawals(t *testing.T)
 	}
 }
 
-func sessionDifferences(old, current sessionObservation) []string {
+func sessionDifferences(t *testing.T, old, current sessionObservation) []string {
+	t.Helper()
 	before, after := old.fields(), current.fields()
-	differences := []string{}
+	var differences []string
 	for i, class := range sessionClasses {
-		if !reflect.DeepEqual(before[i], after[i]) {
-			differences = append(differences, class)
-		}
+		diffSessionValue(class, sessionJSONValue(t, before[i]), sessionJSONValue(t, after[i]), &differences)
 	}
 	return differences
+}
+
+func sessionJSONValue(t *testing.T, value any) any {
+	t.Helper()
+	var decoded any
+	decoder := json.NewDecoder(bytes.NewReader(migrationRowJSON(t, value)))
+	decoder.UseNumber()
+	if err := decoder.Decode(&decoded); err != nil {
+		t.Fatal(err)
+	}
+	return decoded
+}
+
+type missingSessionValue struct{}
+
+var sessionPathEscapes = strings.NewReplacer("~", "~0", "/", "~1")
+
+func diffSessionValue(path string, donor, destination any, differences *[]string) {
+	if reflect.DeepEqual(donor, destination) {
+		return
+	}
+	switch before := donor.(type) {
+	case map[string]any:
+		if after, ok := destination.(map[string]any); ok {
+			keys := make([]string, 0, len(before)+len(after))
+			for key := range before {
+				keys = append(keys, key)
+			}
+			for key := range after {
+				if _, ok := before[key]; !ok {
+					keys = append(keys, key)
+				}
+			}
+			slices.Sort(keys)
+			for _, key := range keys {
+				left, ok := before[key]
+				if !ok {
+					left = missingSessionValue{}
+				}
+				right, ok := after[key]
+				if !ok {
+					right = missingSessionValue{}
+				}
+				diffSessionValue(path+"/"+sessionPathEscapes.Replace(key), left, right, differences)
+			}
+			return
+		}
+	case []any:
+		if after, ok := destination.([]any); ok {
+			for i := range max(len(before), len(after)) {
+				var left, right any = missingSessionValue{}, missingSessionValue{}
+				if i < len(before) {
+					left = before[i]
+				}
+				if i < len(after) {
+					right = after[i]
+				}
+				diffSessionValue(path+"/"+strconv.Itoa(i), left, right, differences)
+			}
+			return
+		}
+	}
+	*differences = append(*differences, fmt.Sprintf("%s: donor=%s destination=%s",
+		path, sessionValueText(donor), sessionValueText(destination)))
+}
+
+func sessionValueText(value any) string {
+	if _, missing := value.(missingSessionValue); missing {
+		return "<missing>"
+	}
+	// These values already came from the JSON decoder.
+	raw, _ := json.Marshal(value)
+	return string(raw)
 }
 
 func (s sessionObservation) fields() []any {
@@ -851,4 +973,35 @@ func sessionBinding(snap semreg.Snapshot, id semreg.NativeBindingID) string {
 		}
 	}
 	return string(id)
+}
+
+func TestCANSessionComparesFieldsInEveryClass(t *testing.T) {
+	before, after := newSessionObservation(), newSessionObservation()
+	frame := sessionFrame{ID: 1}
+	before.Acquisitions = append(before.Acquisitions, frame)
+	frame.ID = 2
+	after.Acquisitions = append(after.Acquisitions, frame)
+	after.Sends = append(after.Sends, frame)
+	for _, pair := range [][2]map[string]json.RawMessage{
+		{before.Publications, after.Publications},
+		{before.Withdrawals, after.Withdrawals},
+		{before.Outcomes, after.Outcomes},
+		{before.Public, after.Public},
+	} {
+		pair[0]["extra"] = json.RawMessage(`{"value":1}`)
+		pair[1]["extra"] = json.RawMessage(`{"value":2}`)
+	}
+	got := sessionDifferences(t, before, after)
+	for _, want := range []string{
+		"acquisitions/0/identifier: donor=1 destination=2",
+		"sends/0: donor=<missing> destination=",
+		"publications/extra/value: donor=1 destination=2",
+		"withdrawals/extra/value: donor=1 destination=2",
+		"outcomes/extra/value: donor=1 destination=2",
+		"public_outputs/extra/value: donor=1 destination=2",
+	} {
+		if !strings.Contains(strings.Join(got, "\n"), want) {
+			t.Errorf("missing difference %q in %v", want, got)
+		}
+	}
 }

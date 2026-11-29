@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"testing"
 	"time"
@@ -39,6 +40,24 @@ type wholeSessionRecord struct {
 
 func TestCANWholeSessionOldPath(t *testing.T) {
 	name := os.Getenv("CAN_SESSION_CASE")
+	isLink := name == "link-two-sources"
+	cfg := wholeSessionConfig(t, name)
+	if isLink {
+		cfg = wholeSessionLINKConfig(t, cfg, false)
+	}
+	var runs [2]wholeSessionRecord
+	for i := range runs {
+		runs[i] = replayWholeSession(t, name, cfg, isLink)
+	}
+	a, err := json.Marshal(runs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fmt.Printf("migration-result=%s\n", a)
+}
+
+func wholeSessionConfig(t *testing.T, name string) gateway.GrowattProjectCANConfig {
+	t.Helper()
 	operands := readWholeSessionOperands(t, name)
 	var configs gateway.Config
 	flags := flag.NewFlagSet("project", flag.ContinueOnError)
@@ -64,21 +83,49 @@ func TestCANWholeSessionOldPath(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	isLink := name == "link-two-sources"
 	cfg := configs.GrowattPCSCANConfig
-	if isLink {
+	if name == "link-two-sources" {
 		cfg = configs.GrowattLINKCANConfig
 	}
 	cfg.ListenOnlyConfirmed = true
-	var runs [2]wholeSessionRecord
-	for i := range runs {
-		runs[i] = replayWholeSession(t, name, cfg, isLink)
-	}
-	a, err := json.Marshal(runs)
+	return cfg
+}
+
+func wholeSessionLINKConfig(t *testing.T, cfg gateway.GrowattProjectCANConfig, perSourceEndpoints bool) gateway.GrowattProjectCANConfig {
+	t.Helper()
+	contexts, err := parseGrowattProjectContexts(cfg.Context)
 	if err != nil {
 		t.Fatal(err)
 	}
-	fmt.Printf("migration-result=%s\n", a)
+	// The donor's frozen heterogeneous selection fixture has one endpoint,
+	// group and slot for both sources. Retain the replay interface and route.
+	common := cx21Context(1)
+	for i := range contexts {
+		contexts[i].Endpoint, contexts[i].Group, contexts[i].Slot = common.Endpoint, common.Group, common.Slot
+		if perSourceEndpoints {
+			contexts[i].Endpoint = fmt.Sprintf("%02X", contexts[i].Source)
+		}
+	}
+	cfg.Context = cx21JSON(t, contexts)
+	return cfg
+}
+
+func TestCANWholeSessionDonorRepairs(t *testing.T) {
+	t.Run("LINK refuses per-source endpoints", func(t *testing.T) {
+		cfg := wholeSessionLINKConfig(t, wholeSessionConfig(t, "link-two-sources"), true)
+		_, err := admitGrowattProject(cfg, true)
+		if err == nil || err.Error() != "LINK selections require one common route and association identity" {
+			t.Fatalf("per-source endpoint admission: %v", err)
+		}
+	})
+	t.Run("PCS receiver has no submit surface", func(t *testing.T) {
+		receiver := reflect.TypeOf((*growattPCSReceiver)(nil))
+		for _, name := range []string{"Send", "Submit"} {
+			if _, ok := receiver.MethodByName(name); ok {
+				t.Fatalf("donor PCS receiver exposes %s", name)
+			}
+		}
+	})
 }
 
 func readWholeSessionOperands(t *testing.T, name string) map[string]json.RawMessage {
@@ -117,8 +164,10 @@ func replayWholeSession(t *testing.T, name string, cfg gateway.GrowattProjectCAN
 	}
 	admission, err := admitGrowattProject(cfg, isLink)
 	if err != nil {
-		out.Outcomes["receive"] = err.Error()
-		return out
+		t.Fatalf("admit %s: %v", name, err)
+	}
+	if isLink {
+		assertWholeSessionLINKSources(t, admission.selections)
 	}
 	identity := admission.selections[0].SelectionSpecValue().Interface
 	recv := &cx22Receiver{id: identity, records: make(chan growattProjectRecord), fail: make(chan error)}
@@ -166,6 +215,24 @@ func replayWholeSession(t *testing.T, name string, cfg gateway.GrowattProjectCAN
 	return out
 }
 
+func assertWholeSessionLINKSources(t *testing.T, selected []canbusreg.Selection) {
+	t.Helper()
+	want := []struct {
+		source                   uint8
+		project, release, choice string
+	}{{1, "QAAA", "0005", "legacy19"}, {2, "QAAa", "9011", "release11"}}
+	if len(selected) != len(want) {
+		t.Fatalf("LINK selected %d sources, want %d", len(selected), len(want))
+	}
+	for i, selection := range selected {
+		spec := selection.SelectionSpecValue()
+		w := want[i]
+		if spec.Source != w.source || spec.ProjectCode != w.project || spec.Release != w.release || spec.Choice != w.choice {
+			t.Fatalf("LINK selection %d: %v, want %+v", i, spec, w)
+		}
+	}
+}
+
 func wholeSessionProviderKey(selection canbusreg.Selection) string {
 	spec := selection.SelectionSpecValue()
 	if spec.Flavor == "link" {
@@ -210,6 +277,22 @@ func feedWholeSession(t *testing.T, name string, recv *cx22Receiver, provider *g
 			recv.put(t, r)
 			cx22Wait(t, func() bool {
 				s := provider.Snapshot(r.Monotonic)
+				// An unselected LINK source reaches diagnostic retention only.
+				selected := false
+				for _, selection := range provider.selections {
+					spec := selection.SelectionSpecValue()
+					if spec.Flavor != "link" || (f.Extended && uint8(id) == spec.Source) {
+						selected = true
+						break
+					}
+				}
+				if !selected {
+					for _, raw := range s.Raw {
+						if raw.Record.Sequence == seq {
+							return true
+						}
+					}
+				}
 				for _, p := range s.Providers {
 					for _, raw := range p.Raw {
 						if raw.Input.Evidence.Sequence == seq {

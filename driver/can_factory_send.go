@@ -449,10 +449,16 @@ func (p *Path) SendSetTemperature(zone semdriver.NodeRef, argument semreg.Quanti
 	return gree.SendTemperature(zone, owner, targets, argument, limits, p.sendGree)
 }
 
+// errGreeSettingObserved marks a submit that already observed the readback.
+// The executor scans len(channel) once when submit returns after the deadline,
+// so the call observes the unbounded waiter instead of that channel.
+var errGreeSettingObserved = errors.New("gree setting readback observed")
+
 // ExecuteGreeSetting submits one addressed setting with the caller's deadline
 // and waits on the report queue installed before any send. The deadline is
 // converted with the transport receive clock. A missing or expired deadline
-// sends nothing.
+// sends nothing. A matching report offered before submit returns is observed
+// even when it did not fit in the waiter channel.
 func (p *Path) ExecuteGreeSetting(ctx context.Context, deadline time.Time, class canbusreg.GreeVRFDeviceClass, unit, typ uint8, coordinate, raw uint16) (canbusreg.GreeVRFWriteOutcome, error) {
 	if err := p.greeSettingRefused(unit); err != nil {
 		return canbusreg.GreeVRFWriteOutcome{}, err
@@ -460,7 +466,24 @@ func (p *Path) ExecuteGreeSetting(ctx context.Context, deadline time.Time, class
 	reports := p.reports.subscribe()
 	defer p.reports.unsubscribe(reports)
 	call := gree.SettingCall{Setting: p.settingFrom(class, unit, typ, coordinate, raw), Deadline: deadline}
-	return call.Execute(ctx, reports, p.submitSetting, receiver.MonotonicAt)
+	var observed canbusreg.GreeVRFWriteOutcome
+	submit := func(callCtx context.Context, cmd canbusreg.GreeVRFCommand) (canbusreg.GreeVRFSubmission, error) {
+		submission, err := p.submitSetting(callCtx, cmd)
+		if err != nil || !submission.Accepted {
+			return submission, err
+		}
+		var waitErr error
+		observed, waitErr = p.reports.await(ctx, callCtx, reports, call.Setting, submission, receiver.MonotonicAt(deadline))
+		if waitErr != nil {
+			return submission, waitErr
+		}
+		return submission, errGreeSettingObserved
+	}
+	out, err := call.Execute(ctx, make(chan canbusreg.GreeVRFSettingReport), submit, receiver.MonotonicAt)
+	if errors.Is(err, errGreeSettingObserved) {
+		return observed, nil
+	}
+	return out, err
 }
 func (p *Path) settingFrom(class canbusreg.GreeVRFDeviceClass, unit, typ uint8, coordinate, raw uint16) canbusreg.GreeVRFAddressedSetting {
 	return canbusreg.GreeVRFAddressedSetting{

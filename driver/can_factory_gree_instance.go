@@ -234,7 +234,9 @@ func greeFragmentCovers(evidence canbusreg.Evidence, point canbusreg.GreeVRFType
 // its power bit. The mode keeps the evidence of the frame that observed it.
 // The power frame is what makes that retained mode publishable, so the
 // candidate also cites this frame, whether the bit is on or clear. The
-// retained mode record itself stays unchanged.
+// mode's own evidence stays the mode frame. The power citation is stored on
+// the retained record: a later identity replay reads h.seen, and a citation
+// kept only on the fresh copy would be dropped.
 func (h *greeHold) includeRetainedMode(anchor string, family canbusreg.GreeVRFIdentifierFamily, evidence canbusreg.Evidence, fresh []greeTouch) []greeTouch {
 	power := canbusreg.GreeVRFTypedPoint{Row: canbusreg.GreeVRFDictionaryRow{Coordinate: 0, Width: 1, Kind: canbusreg.GreeVRFDictionaryBit}}
 	if !greeFragmentCovers(evidence, power, true) {
@@ -261,6 +263,7 @@ func (h *greeHold) includeRetainedMode(anchor string, family canbusreg.GreeVRFId
 	if cause, ok := powerFrameCause(fresh, evidence); ok {
 		mode.hasCause = true
 		mode.cause = cause
+		h.seen[mode.key] = mode
 	}
 	return append(fresh, mode)
 }

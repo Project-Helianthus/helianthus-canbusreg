@@ -702,6 +702,47 @@ func TestGreePowerReevaluatesRetainedMode(t *testing.T) {
 	if cool == nil || greeSymbol(cool) != "thermal.mode.terminal_unit.cool" || string(cool.Times.ReceiptMonotonic.Nanoseconds) != strconv.FormatInt(modeAt.Nanoseconds(), 10) || !citesMode || !citesOn || !citesModeOrigin || !citesOnOrigin || !ordered || !originOrdered {
 		t.Fatalf("powered mode %+v symbol %s", cool, greeSymbol(cool))
 	}
+	replayed := greeReady(t, GreeUnits{{
+		Anchor: "equip-one", Unit: 32,
+		Zones: []GreeZoneRelation{{Zone: "zone-main", Basis: "supply-main", Priority: &priority}},
+	}})
+	replayedMode := greeFrame(t, 2, modeAt, greeDataID(32, 0x21), []byte{0, 1})
+	replayedOn := greeFrame(t, 3, 3*time.Millisecond, greeDataID(32, 0x1f), []byte{0, 1})
+	replayed.retainGree(replayedMode)
+	replayed.retainGree(replayedOn)
+	beforeIdentity, err := replayed.greeEvaluations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := greeFact(beforeIdentity, "thermal.mode.terminal_unit"); got != nil {
+		t.Fatalf("mode published before identity: %s", greeSymbol(got))
+	}
+	replayed.retainGree(greeFrame(t, 4, 4*time.Millisecond, greeDataID(32, 0x10), []byte{0, 1, 0, 1, 0, 0x40, 0x60}))
+	afterIdentity, err := replayed.greeEvaluations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	replayedCool := greeFact(afterIdentity, "thermal.mode.terminal_unit")
+	replayedModeDigest := frameEvidence(replayedMode.RawRecord[:]).Digest
+	replayedOnDigest := frameEvidence(replayedOn.RawRecord[:]).Digest
+	citesMode, citesOn = false, false
+	citesModeOrigin, citesOnOrigin = false, false
+	ordered, originOrdered = false, false
+	if replayedCool != nil {
+		for _, ref := range replayedCool.Evidence {
+			citesMode = citesMode || ref.Digest == replayedModeDigest
+			citesOn = citesOn || ref.Digest == replayedOnDigest
+		}
+		for _, ref := range replayedCool.Origin.Evidence {
+			citesModeOrigin = citesModeOrigin || ref.Digest == replayedModeDigest
+			citesOnOrigin = citesOnOrigin || ref.Digest == replayedOnDigest
+		}
+		ordered = len(replayedCool.Evidence) == 2 && replayedCool.Evidence[0].Digest < replayedCool.Evidence[1].Digest
+		originOrdered = len(replayedCool.Origin.Evidence) == 2 && replayedCool.Origin.Evidence[0].Digest < replayedCool.Origin.Evidence[1].Digest
+	}
+	if replayedCool == nil || greeSymbol(replayedCool) != "thermal.mode.terminal_unit.cool" || string(replayedCool.Times.ReceiptMonotonic.Nanoseconds) != strconv.FormatInt(modeAt.Nanoseconds(), 10) || !citesMode || !citesOn || !citesModeOrigin || !citesOnOrigin || !ordered || !originOrdered {
+		t.Fatalf("identity replay %+v symbol %s", replayedCool, greeSymbol(replayedCool))
+	}
 	off := greeFrame(t, 4, 4*time.Millisecond, greeDataID(32, 0x1f), []byte{0, 0})
 	inst.retainGree(off)
 	unpowered, err := inst.greeEvaluations()
@@ -934,7 +975,7 @@ func TestGreeMatchingReportSurvivesAFullReadback(t *testing.T) {
 	}
 	t.Cleanup(path.Stop)
 	sender.after = func(sub periodic.Submission) {
-		for n := 0; n < reportSlots; n++ {
+		for n := 0; n < reportCapacity; n++ {
 			path.OfferGreeReport(settingReport(t, path.identity, greeDataID(33, 0x73), []byte{0, 0xe6, 0}, sendGeneration, sub.Monotonic+1))
 		}
 		path.OfferGreeReport(settingReport(t, path.identity, greeDataID(32, 0x73), []byte{0, 0xe6, 0}, sendGeneration, sub.Monotonic+1))

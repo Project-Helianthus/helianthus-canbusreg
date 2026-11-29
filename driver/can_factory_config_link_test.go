@@ -237,6 +237,32 @@ func pcsSelection() PCSSelection {
 	}
 }
 
+func TestConfiguredChoicePreservesL0AndL7Selections(t *testing.T) {
+	id := linkIdentity(t)
+	for _, tc := range []struct{ project, release, group string }{
+		{"QAAA", "0002", "L0"},
+		{"QAAB", "0006", "L7"},
+	} {
+		for _, choice := range []string{"legacy19", "release11"} {
+			t.Run(tc.group+"/"+choice, func(t *testing.T) {
+				pcs := pcsSelection()
+				pcs.ProjectCode, pcs.Release, pcs.Choice = tc.project, tc.release, choice
+				got, err := NewPCSSelection(id, pcs)
+				if err != nil || got.SelectionGroup() != tc.group || got.SelectionSpecValue().Choice != choice {
+					t.Errorf("PCS selection = %+v, err = %v, want group %s and choice %q", got, err, tc.group, choice)
+				}
+
+				link := moduleEntry(1, "01", tc.project, tc.release, choice)
+				gotLINK, err := NewLINKSelections(id, []LINKSourceSelection{link})
+				entry, ok := gotLINK.Lookup(link.Source)
+				if err != nil || !ok || entry.Selection.SelectionGroup() != tc.group || entry.Selection.SelectionSpecValue().Choice != choice {
+					t.Errorf("LINK selection = %+v, err = %v, want group %s and choice %q", gotLINK, err, tc.group, choice)
+				}
+			})
+		}
+	}
+}
+
 func TestPCSSelectionDocumentedValues(t *testing.T) {
 	id := linkIdentity(t)
 	for _, endpoint := range []string{"coordinator", "participant", "gateway"} {

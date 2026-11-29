@@ -104,12 +104,12 @@ func configuredProjectSelection(spec canbusreg.SelectionSpec) (canbusreg.Selecti
 	group := sel.SelectionGroup()
 	var choice string
 	switch group {
-	case "":
-		return sel, nil
 	case "L1", "L2", "L3", "L4", "L5", "L6":
 		choice = "legacy19"
 	case "L8":
 		choice = "release11"
+	default:
+		return sel, nil
 	}
 	if spec.Choice != choice {
 		return canbusreg.Selection{}, fmt.Errorf("choice %q conflicts with %s/%s contract %s", spec.Choice, spec.ProjectCode, spec.Release, group)

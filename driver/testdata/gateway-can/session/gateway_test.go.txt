@@ -154,16 +154,24 @@ func replayWholeSession(t *testing.T, name string, cfg gateway.GrowattProjectCAN
 			frame.ID().Value(), frame.ID().Extended(), frame.DLC(), frame.RawDLC(), hex.EncodeToString(frame.Data()),
 		})
 	}
-	for i, p := range snapshot.Providers {
-		out.Public[fmt.Sprint(i)] = wholeSessionFields(p.Current)
+	for _, p := range snapshot.Providers {
+		out.Public[wholeSessionProviderKey(p.Selection)] = wholeSessionFields(p.Current)
 	}
 	if err := provider.Stop(); err != nil {
 		t.Fatal(err)
 	}
-	for i, p := range provider.Snapshot(now).Providers {
-		out.Withdrawals[fmt.Sprint(i)] = map[string]any{"state": p.State, "current": wholeSessionFields(p.Current), "last_good": wholeSessionFields(p.LastGood)}
+	for _, p := range provider.Snapshot(now).Providers {
+		out.Withdrawals[wholeSessionProviderKey(p.Selection)] = map[string]any{"state": p.State, "current": wholeSessionFields(p.Current), "last_good": wholeSessionFields(p.LastGood)}
 	}
 	return out
+}
+
+func wholeSessionProviderKey(selection canbusreg.Selection) string {
+	spec := selection.SelectionSpecValue()
+	if spec.Flavor == "link" {
+		return fmt.Sprintf("%02X", spec.Source)
+	}
+	return "pcs"
 }
 
 func feedWholeSession(t *testing.T, name string, recv *cx22Receiver, provider *growattProjectProvider) time.Duration {

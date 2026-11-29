@@ -7,11 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -322,6 +324,12 @@ func replayProjectSession(t *testing.T, name string, config semhost.InstanceConf
 	}
 	out.Withdrawals["native"] = migrationRowJSON(t, raw.Status)
 	out.Withdrawals["semantic"] = migrationRowJSON(t, sessionGraph(t, site, true))
+	for name := range out.Public {
+		if name != "raw.documents" {
+			value := native.read(t, name)
+			out.Withdrawals[name] = migrationRowJSON(t, value.Status == tree.StatusUnavailable && value.Encoded == nil)
+		}
+	}
 	return out
 }
 
@@ -645,7 +653,7 @@ func compareSession(t *testing.T, c sessionCase, old json.RawMessage, current [2
 		t.Errorf("donor lifecycles differ in %v", differences)
 	}
 	for i, replay := range current {
-		if differences := sessionDifferences(oldRuns[i], replay); len(differences) != 0 {
+		if differences := pairedSessionDifferences(t, c, oldRuns[i], replay); len(differences) != 0 {
 			t.Errorf("lifecycle %d has unapproved differences in %v; donor and destination receive outcomes %s / %s",
 				i+1, differences, oldRuns[i].Outcomes["receive"], replay.Outcomes["receive"])
 		}
@@ -659,6 +667,154 @@ func compareSession(t *testing.T, c sessionCase, old json.RawMessage, current [2
 }
 
 var sessionClasses = []string{"acquisitions", "sends", "publications", "withdrawals", "outcomes", "public_outputs"}
+
+func pairedSessionDifferences(t *testing.T, c sessionCase, old, current sessionObservation) []string {
+	t.Helper()
+	if c.name == "gree-candidate" {
+		return sessionDifferences(old, current)
+	}
+	// Compare the native rows this session reads and their live withdrawal.
+	// The receipt and each adapter's lifecycle check keep the full observations.
+	oldPublic, currentPublic := old.Public, current.Public
+	oldWithdrawals, currentWithdrawals := old.Withdrawals, current.Withdrawals
+	old.Public, current.Public = make(map[string]json.RawMessage), make(map[string]json.RawMessage)
+	old.Withdrawals, current.Withdrawals = make(map[string]json.RawMessage), make(map[string]json.RawMessage)
+	withdrawnBySource := make(map[string]bool)
+	for source, raw := range oldWithdrawals {
+		var status struct {
+			State   string
+			Current map[string]json.RawMessage
+		}
+		sessionDecode(t, raw, &status)
+		old.Withdrawals[source] = migrationRowJSON(t, status.State == "stopped" && status.Current != nil && len(status.Current) == 0)
+	}
+	for member, raw := range currentPublic {
+		if member == "raw.documents" {
+			continue
+		}
+		source, key := sessionDonorField(c, member)
+		if fields, ok := oldPublic[source]; ok {
+			if reading, found := sessionDonorReading(t, fields, key); found {
+				old.Public[member] = migrationRowJSON(t, reading)
+			}
+		}
+		var reading readingBody
+		sessionDecode(t, raw, &reading)
+		if reading.Value != nil {
+			value := migrationRat(t, *reading.Value)
+			reading.Value = &value
+		}
+		current.Public[member] = migrationRowJSON(t, reading)
+		var withdrawn bool
+		if raw, ok := currentWithdrawals[member]; ok {
+			sessionDecode(t, raw, &withdrawn)
+		}
+		previous, seen := withdrawnBySource[source]
+		withdrawnBySource[source] = withdrawn && (!seen || previous)
+	}
+	for source, withdrawn := range withdrawnBySource {
+		current.Withdrawals[source] = migrationRowJSON(t, withdrawn)
+	}
+	return sessionDifferences(old, current)
+}
+
+func sessionDonorField(c sessionCase, member string) (source, key string) {
+	if c.name == "link-two-sources" {
+		field, source, _ := strings.Cut(strings.TrimPrefix(member, "growatt.bms.link."), ".")
+		return source, "link/180b/" + field
+	}
+	return "pcs", "extended/" + strings.ReplaceAll(strings.TrimPrefix(member, "growatt.bms.pcs.extended19."), ".", "/")
+}
+
+func sessionDonorReading(t *testing.T, raw json.RawMessage, key string) (readingBody, bool) {
+	t.Helper()
+	var fields map[string]struct {
+		Numerator, Denominator int64
+		Unit, Status           string
+		Evidence               struct{ Monotonic int64 }
+	}
+	sessionDecode(t, raw, &fields)
+	field, found := fields[key]
+	if !found {
+		return readingBody{}, false
+	}
+	reading := readingBody{Unit: field.Unit, Validity: field.Status}
+	// The namespace uses good for both decoded quantities and readable raw words.
+	if field.Status == "accepted" || field.Status == "raw" {
+		reading.Validity = "good"
+	}
+	if field.Denominator != 0 {
+		value := big.NewRat(field.Numerator, field.Denominator).RatString()
+		reading.Value = &value
+	}
+	if field.Evidence.Monotonic != 0 {
+		reading.ReceivedAt = strconv.FormatInt(field.Evidence.Monotonic, 10)
+	}
+	return reading, true
+}
+
+func TestCANSessionComparesEquivalentProjectReadingsAndWithdrawals(t *testing.T) {
+	for _, tc := range []struct {
+		name, public string
+		member       string
+	}{
+		{
+			"pcs-extended", `{"pcs":{
+				"extended/1902/pack_voltage":{"Numerator":4660,"Denominator":10,"Unit":"V","Status":"accepted","Evidence":{"Monotonic":1000000}},
+				"extended/1907/current_fault_bit_0":{"Numerator":1,"Denominator":1,"Status":"accepted","Evidence":{"Monotonic":2000000}}}}`,
+			packVoltageRow,
+		},
+		{
+			"link-two-sources", `{"01":{
+				"link/180b/checkpoint_0":{"Numerator":4660,"Denominator":1,"Status":"raw","Evidence":{"Monotonic":1000000}},
+				"link/180b/checkpoint_1":{"Numerator":22136,"Denominator":1,"Status":"raw","Evidence":{"Monotonic":1000000}},
+				"link/180b/checkpoint_2":{"Numerator":39612,"Denominator":1,"Status":"raw","Evidence":{"Monotonic":1000000}},
+				"link/180b/remaining_capacity":{"Numerator":258,"Denominator":1,"Status":"raw","Evidence":{"Monotonic":1000000}}}, "02":{
+				"link/180b/full_capacity":{"Numerator":4660,"Denominator":1,"Status":"raw","Evidence":{"Monotonic":2000000}},
+				"link/180b/fine_cycles":{"Numerator":22136,"Denominator":1,"Status":"raw","Evidence":{"Monotonic":2000000}},
+				"link/180b/algorithm_state":{"Numerator":188,"Denominator":1,"Status":"raw","Evidence":{"Monotonic":2000000}},
+				"link/180b/residual_budget":{"Numerator":154,"Denominator":1,"Status":"raw","Evidence":{"Monotonic":2000000}},
+				"link/180b/remaining_capacity":{"Numerator":258,"Denominator":1,"Status":"raw","Evidence":{"Monotonic":2000000}}}}`,
+			"growatt.bms.link.remaining_capacity.02",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			configs := sessionInstances(t, filepath.Join(sessionFixtures, "instances.json"))
+			current := replayProjectSession(t, tc.name, configs[tc.name], time.Unix(100, 0))
+			old := current
+			old.Public, old.Withdrawals = map[string]json.RawMessage{}, map[string]json.RawMessage{}
+			sessionDecode(t, []byte(tc.public), &old.Public)
+			for source := range old.Public {
+				old.Withdrawals[source] = json.RawMessage(`{"state":"stopped","current":{},"last_good":{"retained":{}}}`)
+			}
+			c := sessionCase{name: tc.name}
+			check := func(want ...string) {
+				t.Helper()
+				if got := pairedSessionDifferences(t, c, old, current); !slices.Equal(got, want) {
+					t.Fatalf("differences %v, want %v", got, want)
+				}
+			}
+			check()
+			original := current.Public[tc.member]
+			var reading readingBody
+			sessionDecode(t, original, &reading)
+			reading.Value = new(string)
+			*reading.Value = "0"
+			current.Public[tc.member] = migrationRowJSON(t, reading)
+			check("public_outputs")
+			current.Public[tc.member] = original
+			originalWithdrawal := current.Withdrawals[tc.member]
+			current.Withdrawals[tc.member] = json.RawMessage(`false`)
+			check("withdrawals")
+			current.Withdrawals[tc.member] = originalWithdrawal
+			for source := range old.Withdrawals {
+				old.Withdrawals[source] = json.RawMessage(`{"state":"stopped","current":{"still_live":{}},"last_good":{}}`)
+				break
+			}
+			check("withdrawals")
+		})
+	}
+}
 
 func sessionDifferences(old, current sessionObservation) []string {
 	before, after := old.fields(), current.fields()

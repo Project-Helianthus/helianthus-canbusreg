@@ -82,18 +82,39 @@ func (l LINKSelections) Lookup(source uint8) (LINKEntry, bool) {
 	return LINKEntry{}, false
 }
 
-// NewPCSSelection passes the PCS selection to canbusreg.NewSelection and
-// returns its result unchanged.
+// NewPCSSelection resolves a PCS selection and checks its configured choice
+// against the resolved contract.
 func NewPCSSelection(identity canbus.InterfaceIdentity, s PCSSelection) (canbusreg.Selection, error) {
 	if s.Flavor == "link" {
 		return canbusreg.Selection{}, errors.New("PCS selection: flavor link is the LINK selection")
 	}
-	return canbusreg.NewSelection(canbusreg.SelectionSpec{
+	return configuredProjectSelection(canbusreg.SelectionSpec{
 		Interface: identity, Flavor: s.Flavor, ProjectCode: s.ProjectCode, Release: s.Release,
 		Choice: s.Choice, Direction: s.Direction, Scope: s.Scope, Bank: s.Bank,
 		Endpoint: s.Endpoint, Group: s.Group, Slot: s.Slot, RouteSet: s.RouteSet,
 		Destination: s.Destination, Source: s.Source, Epoch: s.Epoch,
 	})
+}
+
+func configuredProjectSelection(spec canbusreg.SelectionSpec) (canbusreg.Selection, error) {
+	sel, err := canbusreg.NewSelection(spec)
+	if err != nil || spec.Choice == "" {
+		return sel, err
+	}
+	group := sel.SelectionGroup()
+	var choice string
+	switch group {
+	case "":
+		return sel, nil
+	case "L1", "L2", "L3", "L4", "L5", "L6":
+		choice = "legacy19"
+	case "L8":
+		choice = "release11"
+	}
+	if spec.Choice != choice {
+		return canbusreg.Selection{}, fmt.Errorf("choice %q conflicts with %s/%s contract %s", spec.Choice, spec.ProjectCode, spec.Release, group)
+	}
+	return sel, nil
 }
 
 func (e LINKSourceSelection) spec(identity canbus.InterfaceIdentity) canbusreg.SelectionSpec {
@@ -106,7 +127,7 @@ func (e LINKSourceSelection) spec(identity canbus.InterfaceIdentity) canbusreg.S
 }
 
 // NewLINKSelections validates the ordered per-source list and builds one
-// canbusreg.NewSelection result per entry, in the configured order. Any
+// selection per entry, in the configured order. Any
 // invalid configuration is reported, naming the entry, before any source binds.
 func NewLINKSelections(identity canbus.InterfaceIdentity, entries []LINKSourceSelection) (LINKSelections, error) {
 	seen := map[uint8]int{}
@@ -118,7 +139,7 @@ func NewLINKSelections(identity canbus.InterfaceIdentity, entries []LINKSourceSe
 	}
 	out := make([]LINKEntry, 0, len(entries))
 	for i, e := range entries {
-		selection, err := canbusreg.NewSelection(e.spec(identity))
+		selection, err := configuredProjectSelection(e.spec(identity))
 		if err != nil {
 			return LINKSelections{}, fmt.Errorf("%s: %w", linkName(i, e), err)
 		}

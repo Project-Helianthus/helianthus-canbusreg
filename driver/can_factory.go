@@ -131,9 +131,8 @@ type instance struct {
 	// caller opened through OpenSend running. closeSend waits for a Submit
 	// already in flight. closeWriter releases a writer this instance opened,
 	// once, after that wait. A sender borrowed from the receiver has no
-	// closeWriter. PCS and LINK close that receiver after the wait. Gree
-	// closes it first: its Submit returns only after Close. A deadline during
-	// Submit leaves both in place.
+	// closeWriter. After a Stop deadline, the receiver closes before the
+	// remaining wait so it can unblock a Submit that depends on Close.
 	send        *Path
 	ownsSend    bool
 	closeSend   func(context.Context) error
@@ -287,8 +286,8 @@ func (i *instance) openProjectSend(identity canbus.InterfaceIdentity, recv recei
 		releaseWriter(sender)
 		return nil, false, err
 	}
+	i.closeSend = gate.finish
 	if c, ok := sender.(interface{ Close() error }); ok {
-		i.closeSend = gate.finish
 		i.closeWriter = c.Close
 	}
 	return path, true, nil
@@ -310,15 +309,15 @@ func (i *instance) releaseSend() {
 // submitGate counts submissions on a writer this instance owns. Stop finishes
 // the ones already inside Submit before it closes that writer.
 type submitGate struct {
-	inner periodic.Sender
-	mu    sync.Mutex
-	live  sync.WaitGroup
-	shut  bool
+	inner   periodic.Sender
+	mu      sync.Mutex
+	live    sync.WaitGroup
+	drained chan struct{}
 }
 
 func (g *submitGate) Submit(frame canbus.Frame) (periodic.Submission, error) {
 	g.mu.Lock()
-	if g.shut {
+	if g.drained != nil {
 		g.mu.Unlock()
 		return periodic.Submission{}, periodic.ErrSuperseded
 	}
@@ -333,13 +332,15 @@ func (g *submitGate) Submit(frame canbus.Frame) (periodic.Submission, error) {
 // over it. A Submit that finishes as the deadline expires is waited out.
 func (g *submitGate) finish(ctx context.Context) error {
 	g.mu.Lock()
-	g.shut = true
+	if g.drained == nil {
+		g.drained = make(chan struct{})
+		go func() {
+			g.live.Wait()
+			close(g.drained)
+		}()
+	}
+	finished := g.drained
 	g.mu.Unlock()
-	finished := make(chan struct{})
-	go func() {
-		g.live.Wait()
-		close(finished)
-	}()
 	select {
 	case <-finished:
 		return nil
@@ -429,9 +430,9 @@ func (i *instance) FenceWithdrawal() {
 // and then failed leaves that book here, because Start returned before
 // started was set. The call that owns shutdown does not confirm while
 // Submit is in flight or before the receive loop exits. A deadline that
-// expires first returns an unconfirmed report, and the close finishes when
-// that Submit or the receive loop ends without another Stop. A finished
-// close is what every later Stop returns.
+// expires first returns an unconfirmed report. Shutdown then closes the
+// receiver before waiting for Submit and the receive loop to finish. A
+// finished close is what every later Stop returns.
 func (i *instance) Stop(ctx context.Context) semdriver.CloseReport {
 	for {
 		i.mu.Lock()
@@ -477,20 +478,12 @@ func (i *instance) leadStopLocked(ctx context.Context) semdriver.CloseReport {
 	return report
 }
 
-// continueStop finishes a close whose deadline expired. The instance is
-// dropped after that unconfirmed report, so the receiver still closes when
-// Submit or the receive loop ends.
+// continueStop closes the receiver before waiting without a deadline.
+// The receiver's Close can be what lets the in-flight Submit return.
 func (i *instance) continueStop(wait chan struct{}) {
-	report, settled := i.drainStop(context.Background())
-	if !settled {
-		i.mu.Lock()
-		if i.stopWait == wait {
-			i.stopWait = nil
-		}
-		i.mu.Unlock()
-		close(wait)
-		return
-	}
+	i.fencePublication()
+	i.closeOpenedReceiver()
+	report, _ := i.drainStop(context.Background())
 	i.settleStop(wait, report)
 }
 
@@ -505,20 +498,13 @@ func (i *instance) settleStop(wait chan struct{}, report semdriver.CloseReport) 
 	close(wait)
 }
 
-// drainStop stops publication, waits for an in-flight Submit, closes the
-// receiver and waits for the receive loop. A Gree receiver that is also the
-// sender is closed before that wait, because its Submit returns only after
-// Close. PCS and LINK still wait, then close. A deadline that expires while
-// Submit or the loop is still running returns an unconfirmed report and
-// leaves the remaining work for continueStop. A writer Close error is
-// finished work: it is kept, including when it matches the expired deadline,
-// and Close runs once.
+// drainStop stops the owned send path and waits for an in-flight Submit
+// before closing the transport and waiting for the receive loop. A deadline
+// during either wait leaves the remaining work for continueStop. A writer
+// Close error is retained even when it matches the expired deadline.
 func (i *instance) drainStop(ctx context.Context) (semdriver.CloseReport, bool) {
 	i.mu.Lock()
-	path, owns, closeSend, closeWriter := i.send, i.ownsSend, i.closeSend, i.closeWriter
-	// The borrowed receiver has no closeWriter. Waiting for its Submit before
-	// Close never reaches Close when Submit itself blocks on Close.
-	greeReceiver := i.config.Options.Profile == ProfileGree && closeSend != nil && closeWriter == nil
+	path, owns, closeSend := i.send, i.ownsSend, i.closeSend
 	if owns {
 		i.send, i.ownsSend = nil, false
 	}
@@ -526,15 +512,10 @@ func (i *instance) drainStop(ctx context.Context) (semdriver.CloseReport, bool) 
 	if owns && path != nil {
 		path.Stop()
 	}
-	if greeReceiver {
-		i.closeOpenedReceiver()
-	}
 	if closeSend != nil {
 		err := closeSend(ctx)
 		if err != nil && errors.Is(err, ctx.Err()) {
-			// Submit is still inside the writer. Fence before Stop returns so
-			// a later owned frame is not published. PCS and LINK leave the
-			// receiver open until that Submit returns.
+			// Fence before returning the unconfirmed report.
 			i.fencePublication()
 			return semdriver.CloseReport{Err: err}, false
 		}
@@ -544,24 +525,16 @@ func (i *instance) drainStop(ctx context.Context) (semdriver.CloseReport, bool) 
 		i.mu.Unlock()
 	}
 	i.mu.Lock()
-	closeWriter = i.closeWriter
+	closeWriter := i.closeWriter
 	i.closeWriter = nil
 	i.mu.Unlock()
 	if closeWriter != nil {
 		i.noteStopErr(closeWriter())
 	}
+	i.closeOpenedReceiver()
 	i.mu.Lock()
-	recv, cancel, done := i.recv, i.cancel, i.done
+	done := i.done
 	i.mu.Unlock()
-	if recv != nil {
-		if cancel != nil {
-			cancel()
-		}
-		i.noteStopErr(recv.Close())
-		i.mu.Lock()
-		i.recv, i.cancel = nil, nil
-		i.mu.Unlock()
-	}
 	if done != nil {
 		select {
 		case <-done:

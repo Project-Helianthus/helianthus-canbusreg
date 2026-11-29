@@ -12,7 +12,7 @@ const (
 	explicitLINKSelectors = `[{"source":1,"project_code":"QAAA","release":"0005","contract":"legacy19"},{"source":2,"project_code":"QAAa","release":"9011","contract":"release11"}]`
 )
 
-func TestParseGrowattLINKSourceSelectorsKeepsOrderedAssertions(t *testing.T) {
+func TestParseLINKSourceSelectorsKeepsOrderedAssertions(t *testing.T) {
 	for _, tc := range []struct {
 		name, value, project, release string
 		want                          []LINKSourceSelection
@@ -34,7 +34,7 @@ func TestParseGrowattLINKSourceSelectorsKeepsOrderedAssertions(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := ParseGrowattLINKSourceSelectors(tc.value, tc.project, tc.release)
+			got, err := ParseLINKSourceSelectors(tc.value, tc.project, tc.release)
 			if err != nil || !reflect.DeepEqual(got, tc.want) {
 				t.Fatalf("selections = %+v, error = %v, want %+v", got, err, tc.want)
 			}
@@ -42,7 +42,7 @@ func TestParseGrowattLINKSourceSelectorsKeepsOrderedAssertions(t *testing.T) {
 	}
 }
 
-func TestParseGrowattLINKSourceSelectorsRejectsInvalidForms(t *testing.T) {
+func TestParseLINKSourceSelectorsRejectsInvalidForms(t *testing.T) {
 	for _, tc := range []struct {
 		name, value, project, release string
 	}{
@@ -73,7 +73,7 @@ func TestParseGrowattLINKSourceSelectorsRejectsInvalidForms(t *testing.T) {
 		{"missing contract", `[{"source":1,"use_default":true}]`, "QAAA", "0011"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := ParseGrowattLINKSourceSelectors(tc.value, tc.project, tc.release)
+			got, err := ParseLINKSourceSelectors(tc.value, tc.project, tc.release)
 			if err == nil || got != nil {
 				t.Fatalf("selections = %+v, error = %v, want refusal", got, err)
 			}
@@ -81,7 +81,7 @@ func TestParseGrowattLINKSourceSelectorsRejectsInvalidForms(t *testing.T) {
 	}
 }
 
-func TestParseGrowattLINKSourceSelectorsKeepsFlagBounds(t *testing.T) {
+func TestParseLINKSourceSelectorsKeepsFlagBounds(t *testing.T) {
 	for _, tc := range []struct {
 		source int
 		valid  bool
@@ -91,7 +91,7 @@ func TestParseGrowattLINKSourceSelectorsKeepsFlagBounds(t *testing.T) {
 	} {
 		t.Run(fmt.Sprintf("source %d", tc.source), func(t *testing.T) {
 			value := fmt.Sprintf(`[{"source":%d,"use_default":true,"contract":"release11"}]`, tc.source)
-			got, err := ParseGrowattLINKSourceSelectors(value, "QAAA", "0011")
+			got, err := ParseLINKSourceSelectors(value, "QAAA", "0011")
 			if (err == nil) != tc.valid || (tc.valid && (len(got) != 1 || int(got[0].Source) != tc.source)) {
 				t.Fatalf("selections = %+v, error = %v, want accepted = %t", got, err, tc.valid)
 			}
@@ -103,7 +103,7 @@ func TestParseGrowattLINKSourceSelectorsKeepsFlagBounds(t *testing.T) {
 			for i := range entries {
 				entries[i] = fmt.Sprintf(`{"source":%d,"use_default":true,"contract":"release11"}`, i+1)
 			}
-			got, err := ParseGrowattLINKSourceSelectors("["+strings.Join(entries, ",")+"]", "QAAA", "0011")
+			got, err := ParseLINKSourceSelectors("["+strings.Join(entries, ",")+"]", "QAAA", "0011")
 			if (err == nil) != (count == 32) || (count == 32 && len(got) != count) {
 				t.Fatalf("selections = %d, error = %v", len(got), err)
 			}
@@ -112,7 +112,7 @@ func TestParseGrowattLINKSourceSelectorsKeepsFlagBounds(t *testing.T) {
 	for _, size := range []int{16384, 16385} {
 		t.Run(fmt.Sprintf("bytes %d", size), func(t *testing.T) {
 			value := defaultLINKSelector + strings.Repeat(" ", size-len(defaultLINKSelector))
-			_, err := ParseGrowattLINKSourceSelectors(value, "QAAA", "0011")
+			_, err := ParseLINKSourceSelectors(value, "QAAA", "0011")
 			if (err == nil) != (size == 16384) {
 				t.Fatalf("size %d: %v", size, err)
 			}

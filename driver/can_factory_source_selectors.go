@@ -8,10 +8,10 @@ import (
 	"strings"
 )
 
-// ParseGrowattLINKSourceSelectors parses the ordered LINK source selector flag.
+// ParseLINKSourceSelectors parses the ordered LINK source selector flag.
 // It fills Source, ProjectCode, Release and Choice. The caller supplies the
 // remaining LINK configuration. An entry with use_default selects project and release.
-func ParseGrowattLINKSourceSelectors(value, project, release string) ([]LINKSourceSelection, error) {
+func ParseLINKSourceSelectors(value, project, release string) ([]LINKSourceSelection, error) {
 	if len(value) > 16384 {
 		return nil, errors.New("source selectors exceed input bound")
 	}

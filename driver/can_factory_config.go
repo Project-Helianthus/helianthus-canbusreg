@@ -65,11 +65,12 @@ type CommonSelection struct {
 }
 
 // Options is the strict options operand of an instance.
-// CacheAge is the configured freshness window of a PCS or LINK instance.
+// CacheAge is the configured freshness window of a V1.04, PCS or LINK instance.
 // PCS is that instance's one selection. Sources is a LINK instance's ordered
 // per-source selections, including the coordinator route when one is configured.
-// A value that is already a member of the typed selection is not repeated here.
-// Units is the configured equipment of a Gree instance.
+// Context is one association entry for PCS, or one entry per LINK source in
+// source order. A value that is already a member of the typed selection is not
+// repeated here. Units is the configured equipment of a Gree instance.
 type Options struct {
 	Profile   Profile               `json:"profile"`
 	V104Role  V104Role              `json:"v104_role,omitempty"`
@@ -77,13 +78,18 @@ type Options struct {
 	CacheAge  time.Duration         `json:"cache_age,omitempty"`
 	PCS       *PCSSelection         `json:"pcs,omitempty"`
 	Sources   []LINKSourceSelection `json:"sources,omitempty"`
+	Context   json.RawMessage       `json:"context,omitempty"`
 	Units     GreeUnits             `json:"units,omitempty"`
 }
 
 // InstanceConfig is one validated configured instance.
+// Context is the parsed association of a PCS or LINK instance. ConfiguredAt is
+// the monotonic time of that configuration; field and gate ages advance from it.
 type InstanceConfig struct {
-	Interface string
-	Options   Options
+	Interface    string
+	Options      Options
+	Context      []associationContext
+	ConfiguredAt time.Duration
 }
 
 func (s CommonSelection) spec(identity canbus.InterfaceIdentity) canbusreg.SelectionSpec {
@@ -140,6 +146,9 @@ func ParseConfig(transport, options json.RawMessage) (InstanceConfig, error) {
 	if !receiver.ValidInterfaceName(t.Interface) {
 		return InstanceConfig{}, fmt.Errorf("transport: invalid CAN interface name %q", t.Interface)
 	}
+	if err := rejectDuplicateContext(options); err != nil {
+		return InstanceConfig{}, err
+	}
 	var o Options
 	if err := decodeStrict(options, &o); err != nil {
 		return InstanceConfig{}, fmt.Errorf("options: %w", err)
@@ -169,7 +178,57 @@ func ParseConfig(transport, options json.RawMessage) (InstanceConfig, error) {
 	if o.Profile != ProfileGree && unitsMemberSet(options) {
 		return InstanceConfig{}, fmt.Errorf("options: units applies only to profile %q", ProfileGree)
 	}
-	return finishParse(t.Interface, o)
+	return finishParse(t.Interface, options, o)
+}
+
+// rejectDuplicateContext refuses a second context member on the options object.
+// The decoder matches that member without regard to case and keeps the last
+// value, so a later true could replace publisher_resolved false.
+func rejectDuplicateContext(raw json.RawMessage) error {
+	dec := json.NewDecoder(bytes.NewReader(bytes.TrimSpace(raw)))
+	tok, err := dec.Token()
+	if err != nil {
+		return nil
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' {
+		return nil
+	}
+	seen := false
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return nil
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return nil
+		}
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			return nil
+		}
+		if !strings.EqualFold(key, "context") {
+			continue
+		}
+		if seen {
+			return errors.New("options: context is duplicated")
+		}
+		seen = true
+	}
+	return nil
+}
+
+// cacheAgeMemberSet reports whether the options operand carries a cache_age
+// member, including zero and null. An omitted member is absent.
+func cacheAgeMemberSet(options json.RawMessage) bool {
+	var probe struct {
+		CacheAge json.RawMessage `json:"cache_age"`
+	}
+	if json.Unmarshal(options, &probe) != nil {
+		return false
+	}
+	return len(bytes.TrimSpace(probe.CacheAge)) != 0
 }
 
 // unitsMemberSet reports whether the options operand carries a units member,

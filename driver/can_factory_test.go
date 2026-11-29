@@ -154,7 +154,7 @@ func (i *instance) counts() (received, skipped uint64, latest any) {
 func TestPlanOnePlanPerConfiguredInterfaceAndProfile(t *testing.T) {
 	f := NewFactory()
 	for _, tc := range []struct{ name, key, transport, options string }{
-		{"v104", "a", `{"interface":"can0"}`, `{"profile":"growatt-bms-can-v104"}`},
+		{"v104", "a", `{"interface":"can0"}`, `{"profile":"growatt-bms-can-v104","cache_age":1}`},
 		{"v108", "b", `{"interface":"can1"}`, `{"profile":"growatt-bms-can-v108"}`},
 		{"common", "c", `{"interface":"can0"}`, `{"profile":"growatt-bms-can-common"}`},
 		{"monitor", "d", `{"interface":"can2"}`, `{"profile":"growatt-bms-can-monitor"}`},
@@ -175,7 +175,7 @@ func TestPlanOnePlanPerConfiguredInterfaceAndProfile(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	disabled := config("e", `{"interface":"can0"}`, `{"profile":"growatt-bms-can-v104"}`)
+	disabled := config("e", `{"interface":"can0"}`, `{"profile":"growatt-bms-can-v104","cache_age":1}`)
 	disabled.Enabled = false
 	if plans, err := f.Plan(disabled); err != nil || len(plans) != 0 {
 		t.Fatalf("disabled instance planned: %v %v", plans, err)
@@ -188,10 +188,10 @@ func TestPlanOnePlanPerConfiguredInterfaceAndProfile(t *testing.T) {
 func TestPlanRejectsInvalidConfiguration(t *testing.T) {
 	f := NewFactory()
 	for name, tc := range map[string]struct{ transport, options, want string }{
-		"empty interface":     {`{"interface":""}`, `{"profile":"growatt-bms-can-v104"}`, "invalid CAN interface"},
-		"bad interface name":  {`{"interface":"can/0"}`, `{"profile":"growatt-bms-can-v104"}`, "invalid CAN interface"},
-		"unknown transport":   {`{"interface":"can0","extra":1}`, `{"profile":"growatt-bms-can-v104"}`, "unknown field"},
-		"trailing transport":  {`{"interface":"can0"} {}`, `{"profile":"growatt-bms-can-v104"}`, "trailing"},
+		"empty interface":     {`{"interface":""}`, `{"profile":"growatt-bms-can-v104","cache_age":1}`, "invalid CAN interface"},
+		"bad interface name":  {`{"interface":"can/0"}`, `{"profile":"growatt-bms-can-v104","cache_age":1}`, "invalid CAN interface"},
+		"unknown transport":   {`{"interface":"can0","extra":1}`, `{"profile":"growatt-bms-can-v104","cache_age":1}`, "unknown field"},
+		"trailing transport":  {`{"interface":"can0"} {}`, `{"profile":"growatt-bms-can-v104","cache_age":1}`, "trailing"},
 		"unknown profile":     {`{"interface":"can0"}`, `{"profile":"growatt-bms-can-v109"}`, "unsupported profile"},
 		"missing profile":     {`{"interface":"can0"}`, `{}`, "unsupported profile"},
 		"unknown option":      {`{"interface":"can0"}`, `{"profile":"growatt-bms-can-v104","x":1}`, "unknown field"},
@@ -210,17 +210,17 @@ func TestPlanRejectsInvalidConfiguration(t *testing.T) {
 			}
 		})
 	}
-	if _, err := f.Plan(config("", `{"interface":"can0"}`, `{"profile":"growatt-bms-can-v104"}`)); err == nil {
+	if _, err := f.Plan(config("", `{"interface":"can0"}`, `{"profile":"growatt-bms-can-v104","cache_age":1}`)); err == nil {
 		t.Fatal("empty instance key planned")
 	}
 }
 
 func TestConfiguredV104RoleDecodesTypedAndAbsentStaysObserving(t *testing.T) {
-	with, err := ParseConfig(json.RawMessage(`{"interface":"can0"}`), json.RawMessage(`{"profile":"growatt-bms-can-v104","v104_role":"inverter"}`))
+	with, err := ParseConfig(json.RawMessage(`{"interface":"can0"}`), json.RawMessage(`{"profile":"growatt-bms-can-v104","cache_age":1,"v104_role":"inverter"}`))
 	if err != nil || with.Options.V104Role != RoleInverter {
 		t.Fatalf("%+v %v", with, err)
 	}
-	without, err := ParseConfig(json.RawMessage(`{"interface":"can0"}`), json.RawMessage(`{"profile":"growatt-bms-can-v104"}`))
+	without, err := ParseConfig(json.RawMessage(`{"interface":"can0"}`), json.RawMessage(`{"profile":"growatt-bms-can-v104","cache_age":1}`))
 	if err != nil || without.Options.V104Role != "" {
 		t.Fatalf("%+v %v", without, err)
 	}
@@ -241,7 +241,7 @@ func TestConstructOpensNothingStartOpensOnlyThroughReceiver(t *testing.T) {
 	opened := 0
 	f := NewFactory()
 	f.open = func(string) (receiver.Receiver, error) { opened++; return newFakeReceiver(t, "can0", 3), nil }
-	plans, err := f.Plan(config("a", `{"interface":"can0"}`, `{"profile":"growatt-bms-can-v104"}`))
+	plans, err := f.Plan(config("a", `{"interface":"can0"}`, `{"profile":"growatt-bms-can-v104","cache_age":1}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -278,7 +278,7 @@ func TestStartOpenFailureIsReportedAndPlatformIsNamed(t *testing.T) {
 
 func startFailing(t *testing.T, f *Factory) error {
 	t.Helper()
-	plans, err := f.Plan(config("a", `{"interface":"can0"}`, `{"profile":"growatt-bms-can-v104"}`))
+	plans, err := f.Plan(config("a", `{"interface":"can0"}`, `{"profile":"growatt-bms-can-v104","cache_age":1}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -312,7 +312,7 @@ func TestEachProfileSelectsItsOwnDecoder(t *testing.T) {
 	}
 	t.Run("v104 assembles the tuple", func(t *testing.T) {
 		r := newFakeReceiver(t, "can0", 3)
-		inst := startedInstance(t, factoryWith(r, nil), config("a", `{"interface":"can0"}`, `{"profile":"growatt-bms-can-v104"}`))
+		inst := startedInstance(t, factoryWith(r, nil), config("a", `{"interface":"can0"}`, `{"profile":"growatt-bms-can-v104","cache_age":1}`))
 		v104(r)
 		waitFor(t, "tuple", func() bool { _, _, l := inst.counts(); return l != nil })
 		_, _, latest := inst.counts()
@@ -483,7 +483,7 @@ func TestPlanClaimsNothingForAnotherDriversRecord(t *testing.T) {
 	if err != nil || len(plans) != 0 {
 		t.Fatalf("foreign record: plans=%d err=%v", len(plans), err)
 	}
-	own := config("a", `{"interface":"can0"}`, `{"profile":"growatt-bms-can-v104"}`)
+	own := config("a", `{"interface":"can0"}`, `{"profile":"growatt-bms-can-v104","cache_age":1}`)
 	plans, err = f.Plan(own)
 	if err != nil || len(plans) != 1 {
 		t.Fatalf("own record beside foreign: plans=%d err=%v", len(plans), err)

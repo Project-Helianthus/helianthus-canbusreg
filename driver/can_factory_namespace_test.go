@@ -242,8 +242,8 @@ func registerPlanned(t *testing.T, key, iface, options string) (*instance, *memR
 
 func TestNamespaceRowCarriesValueUnitValidityAndTime(t *testing.T) {
 	soc := rowBySuffix(t, bms.V104Table().Native, ".soc")
-	left, leftReg := registerPlanned(t, "inst-left", "can0", `{"profile":"growatt-bms-can-v104"}`)
-	right, rightReg := registerPlanned(t, "inst-right", "can1", `{"profile":"growatt-bms-can-v104"}`)
+	left, leftReg := registerPlanned(t, "inst-left", "can0", `{"profile":"growatt-bms-can-v104","cache_age":1}`)
+	right, rightReg := registerPlanned(t, "inst-right", "can1", `{"profile":"growatt-bms-can-v104","cache_age":1}`)
 	leftAt := 4 * time.Millisecond
 	rightAt := 9 * time.Millisecond
 	leftFrame := nsEvidence(t, "can0", 1, 4, leftAt, 0x313, false, []byte{0, 0, 0, 0, 0, 0, 50, 0})
@@ -377,7 +377,7 @@ func TestNamespaceRawFieldsFollowThePage(t *testing.T) {
 }
 
 func TestNamespaceRevisionRawOmitsUnnamedSource(t *testing.T) {
-	inst, reg := registerPlanned(t, "inst-revision", "can0", `{"profile":"growatt-bms-can-v104"}`)
+	inst, reg := registerPlanned(t, "inst-revision", "can0", `{"profile":"growatt-bms-can-v104","cache_age":1}`)
 	inst.observeNamespace(nsEvidence(t, "can0", 1, 1, time.Millisecond, 0x311, false, []byte{1, 2, 3, 4, 5, 6, 7, 8}))
 	var docs []json.RawMessage
 	readJSON(t, reg, "raw.documents", &docs)
@@ -463,7 +463,7 @@ func TestNamespaceProfilesRegisterRows(t *testing.T) {
 	stateRow := rowBySuffix(t, bms.V104Table().Native, ".soc")
 	laterRow := bms.V108Table().Native[0].ID
 	monitor := bms.MonitorTable(0x04010000).Native[0].ID
-	_, revisionReg := registerPlanned(t, "inst-revision-rows", "can0", `{"profile":"growatt-bms-can-v104"}`)
+	_, revisionReg := registerPlanned(t, "inst-revision-rows", "can0", `{"profile":"growatt-bms-can-v104","cache_age":1}`)
 	_, laterReg := registerPlanned(t, "inst-later", "can1", `{"profile":"growatt-bms-can-v108"}`)
 	_, monitorReg := registerPlanned(t, "inst-monitor", "can2", `{"profile":"growatt-bms-can-monitor"}`)
 	if revisionReg.find(stateRow).read == nil || laterReg.find(laterRow).read == nil || monitorReg.find(monitor).read == nil {
@@ -491,7 +491,7 @@ func TestNamespaceProfilesRegisterRows(t *testing.T) {
 func TestNamespaceProjectKeyVaries(t *testing.T) {
 	// provider, bank, slot, module and field each select a different member.
 	// Copying the first record into every key, or treating an absent slot as 0, returns the wrong value.
-	inst, reg := registerPlanned(t, "inst-project", "can0", `{"profile":"growatt-bms-can-v104"}`)
+	inst, reg := registerPlanned(t, "inst-project", "can0", `{"profile":"growatt-bms-can-v104","cache_age":1}`)
 	notes := []projectNote{
 		{Provider: "pcs", Bank: "ordinary", Field: "soc", Value: "1", Unit: "native.percent", Validity: "good", Scope: "member", Received: time.Millisecond},
 		{Provider: "link", Bank: "ordinary", Field: "soc", Value: "2", Validity: "good", Scope: "member"},
@@ -563,7 +563,7 @@ func TestNamespaceTypedPointMarkers(t *testing.T) {
 	if !ok || conflictRow.Conflict == "" || conflictRow.LabelOnly {
 		t.Fatalf("conflict row %+v %v", conflictRow, ok)
 	}
-	inst, reg := registerPlanned(t, "inst-point", "can0", `{"profile":"growatt-bms-can-v104"}`)
+	inst, reg := registerPlanned(t, "inst-point", "can0", `{"profile":"growatt-bms-can-v104","cache_age":1}`)
 	indoor := typedPoint(canbusreg.GreeVRFIndoorUnit, 0x20, labelRow, 1, time.Millisecond, nil)
 	outdoor := typedPoint(canbusreg.GreeVRFOutdoorUnit, 0x08, labelRow, 1, 2*time.Millisecond, nil)
 	otherUnit := typedPoint(canbusreg.GreeVRFIndoorUnit, 0x21, labelRow, 1, 3*time.Millisecond, nil)
@@ -601,7 +601,7 @@ func TestNamespacePresentationStaysMarked(t *testing.T) {
 	if !ok || other.PresentationConverter != "CeVskPa" {
 		t.Fatalf("second saturation row %+v %v", other, ok)
 	}
-	inst, reg := registerPlanned(t, "inst-presentation", "can0", `{"profile":"growatt-bms-can-v104"}`)
+	inst, reg := registerPlanned(t, "inst-presentation", "can0", `{"profile":"growatt-bms-can-v104","cache_age":1}`)
 	native := canbusreg.GreeVRFValue{Status: canbusreg.GreeVRFValueDecoded, Numerator: -70, Denominator: 1, Raw: []byte{30}}
 	tableNote := typedPoint(canbusreg.GreeVRFIndoorUnit, 0x20, row, 0, 5*time.Millisecond, native.Raw)
 	tableNote.Point.Value = native
@@ -644,7 +644,7 @@ func TestNamespacePresentationStaysMarked(t *testing.T) {
 
 func TestNamespaceOpaqueCellPerUnit(t *testing.T) {
 	// class, unit and cell each select a different member. A shared cell index alone collides.
-	inst, reg := registerPlanned(t, "inst-cell", "can0", `{"profile":"growatt-bms-can-v104"}`)
+	inst, reg := registerPlanned(t, "inst-cell", "can0", `{"profile":"growatt-bms-can-v104","cache_age":1}`)
 	if err := inst.noteOpaqueCells(opaqueNote{Class: canbusreg.GreeVRFIndoorUnit, Unit: 0x20, Received: time.Millisecond, Cells: []canbusreg.GreeVRFCandidateStateCell{{Cell: 1, Value: 3}, {Cell: 2, Value: 4}}}); err != nil {
 		t.Fatal(err)
 	}
@@ -670,7 +670,7 @@ func TestNamespaceOpaqueCellPerUnit(t *testing.T) {
 }
 
 func TestNamespaceCommandSendsNothing(t *testing.T) {
-	inst, reg := registerPlanned(t, "inst-command", "can0", `{"profile":"growatt-bms-can-v104"}`)
+	inst, reg := registerPlanned(t, "inst-command", "can0", `{"profile":"growatt-bms-can-v104","cache_age":1}`)
 	heartbeat := growattlowvoltage.V104InverterHeartbeatRowID
 	if !reg.hasMethod(heartbeat) {
 		t.Fatal("heartbeat method missing")
@@ -723,7 +723,7 @@ func TestNamespaceCommandSendsNothing(t *testing.T) {
 }
 
 func TestNamespaceOrderStoppedAndStale(t *testing.T) {
-	inst, reg := registerPlanned(t, "inst-order", "can0", `{"profile":"growatt-bms-can-v104"}`)
+	inst, reg := registerPlanned(t, "inst-order", "can0", `{"profile":"growatt-bms-can-v104","cache_age":1}`)
 	var ids []string
 	for _, member := range reg.members {
 		if member.spec.Schema == "canbusreg.native.row" {
@@ -736,7 +736,7 @@ func TestNamespaceOrderStoppedAndStale(t *testing.T) {
 		t.Fatal("row members are not in stable order")
 	}
 	recv := newFakeReceiver(t, "can2", 2)
-	running := startedInstance(t, factoryWith(recv, nil), config("inst-stop", `{"interface":"can2"}`, `{"profile":"growatt-bms-can-v104"}`))
+	running := startedInstance(t, factoryWith(recv, nil), config("inst-stop", `{"interface":"can2"}`, `{"profile":"growatt-bms-can-v104","cache_age":1}`))
 	stopReg := &memRegistry{}
 	if err := running.registerNamespace(stopReg); err != nil {
 		t.Fatal(err)
@@ -786,7 +786,7 @@ func TestNamespaceViewBindsRegisteredMembers(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(reg.Close)
-	inst := plannedNamespace(t, "inst-view", "can0", `{"profile":"growatt-bms-can-v104"}`)
+	inst := plannedNamespace(t, "inst-view", "can0", `{"profile":"growatt-bms-can-v104","cache_age":1}`)
 	if err := reg.Reserve(semdriver.Namespace{Owner: Kind, Key: namespaceName}, []semdriver.InstanceKey{inst.key}); err != nil {
 		t.Fatal(err)
 	}
@@ -848,7 +848,7 @@ func TestRunningCommonKeepsUnmatchedRaw(t *testing.T) {
 
 func TestRunningProfileWithoutRegistryDropsRaw(t *testing.T) {
 	recv := newFakeReceiver(t, "can0", 1)
-	inst := startedInstance(t, factoryWith(recv, nil), config("v104-raw", `{"interface":"can0"}`, `{"profile":"growatt-bms-can-v104"}`))
+	inst := startedInstance(t, factoryWith(recv, nil), config("v104-raw", `{"interface":"can0"}`, `{"profile":"growatt-bms-can-v104","cache_age":1}`))
 	for n := uint64(1); n <= 4; n++ {
 		recv.push(n, 0x313, false, 0, 0, 0, 0, 0, 0, 50, 0)
 	}
@@ -884,7 +884,7 @@ func typedPoint(class canbusreg.GreeVRFDeviceClass, unit uint8, row canbusreg.Gr
 
 func TestRunningRegistryKeepsRawUntilStop(t *testing.T) {
 	for _, options := range []string{
-		`{"profile":"growatt-bms-can-v104"}`,
+		`{"profile":"growatt-bms-can-v104","cache_age":1}`,
 		commonOptions(""),
 	} {
 		recv := newFakeReceiver(t, "can0", 1)

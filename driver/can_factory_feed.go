@@ -196,6 +196,20 @@ func roleCatalog(bindings []roweval.BindingRow) []semreg.DefinitionIndex {
 	return out
 }
 
+func freshFor(o Options) semreg.Uint64 {
+	if fresh, _, ok := lowVoltageFreshness(o); ok {
+		return semreg.Uint64(fresh)
+	}
+	return feedFreshForNS
+}
+
+func retainFor(o Options) semreg.Uint64 {
+	if _, retain, ok := lowVoltageFreshness(o); ok {
+		return semreg.Uint64(retain)
+	}
+	return feedRetainForNS
+}
+
 func (i *instance) template(evidence canbusreg.Evidence) semreg.FactCandidate {
 	key := string(i.key)
 	binding := semreg.NativeBindingID("binding." + key)
@@ -220,7 +234,7 @@ func (i *instance) template(evidence canbusreg.Evidence) semreg.FactCandidate {
 		},
 		FreshnessPolicy: semreg.FreshnessPolicy{
 			PolicyID: feedPolicyID, Version: feedPolicyVersion,
-			FreshForNS: feedFreshForNS, RetainForNS: feedRetainForNS, MaxWallUncertaintyNS: feedWallUncertainty,
+			FreshForNS: freshFor(i.config.Options), RetainForNS: retainFor(i.config.Options), MaxWallUncertaintyNS: feedWallUncertainty,
 		},
 		BindingID: &binding, SourceEpochID: &epoch, DriverGeneration: &generation,
 		Evidence: []semreg.EvidenceRef{evidenceRef},

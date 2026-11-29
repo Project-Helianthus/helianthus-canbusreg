@@ -33,11 +33,11 @@ import (
 )
 
 const (
-	profileMeasurement = `{"profile":"growatt-bms-can-v104"}`
+	profileMeasurement = `{"profile":"growatt-bms-can-v104","cache_age":1}`
 	profileEvents      = `{"profile":"growatt-bms-can-v108"}`
 	profileCommon      = `{"profile":"growatt-bms-can-common"}`
 	profileWatch       = `{"profile":"growatt-bms-can-monitor"}`
-	profileInverter    = `{"profile":"growatt-bms-can-v104","v104_role":"inverter"}`
+	profileInverter    = `{"profile":"growatt-bms-can-v104","cache_age":1,"v104_role":"inverter"}`
 	profileLocal       = `{"profile":"growatt-bms-can-common","selection":{"scope":"local","flavor":"pcs-standard","project_code":"QAAA","release":"0006","direction":"bms-to-pcs","bank":"ordinary","endpoint":"coordinator","epoch":1}}`
 )
 

@@ -23,6 +23,31 @@ import (
 	"github.com/Project-Helianthus/helianthus-canbusreg/driver/replay"
 )
 
+func openContextJSON(index int) string {
+	gate := `{"configured":false,"valid":false,"status":"","age":"0s"}`
+	gates := "[" + gate + "," + gate + "," + gate + "," + gate + "]"
+	vector := `{"count":0,"count_valid":false,"gates":` + gates + `}`
+	return fmt.Sprintf(`{"interface_index":%d,"serial_slot":0,"serial_slot_valid":false,"native_slot":0,"native_group":0,"slot_valid":false,"group_valid":false,"publisher_resolved":true,"measurement_valid":true,"temperature_valid":false,"topology_associated":false,"field_age":"0s","cells":%s,"sensors":%s}`, index, vector, vector)
+}
+
+func recordedProjectOptions(t *testing.T, o driver.Options, index int) json.RawMessage {
+	t.Helper()
+	raw, err := json.Marshal(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := 1
+	if o.Profile == driver.ProfileLINK && len(o.Sources) > 0 {
+		count = len(o.Sources)
+	}
+	parts := make([]string, count)
+	for n := range parts {
+		parts[n] = openContextJSON(index)
+	}
+	text := string(raw)
+	return json.RawMessage(text[:len(text)-1] + `,"context":[` + strings.Join(parts, ",") + `]}`)
+}
+
 func TestFactorySourceRefusesNil(t *testing.T) {
 	_, err := driver.NewFactoryWithSource(nil)
 	if err == nil || !strings.Contains(err.Error(), "frame source is required") {
@@ -39,27 +64,21 @@ func TestRecordedSourceHostsProjectFacts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pcsRaw, err := json.Marshal(driver.Options{
+	pcsRaw := recordedProjectOptions(t, driver.Options{
 		Profile: driver.ProfilePCS, CacheAge: time.Second,
 		PCS: &driver.PCSSelection{
 			Flavor: "pcs-standard", ProjectCode: "QAAA", Release: "0006", Direction: "bms-to-pcs",
 			Scope: "local", Bank: "ordinary", Endpoint: "coordinator", Group: "0", Slot: "1", Epoch: 4,
 		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	linkRaw, err := json.Marshal(driver.Options{
+	}, 1)
+	linkRaw := recordedProjectOptions(t, driver.Options{
 		Profile: driver.ProfileLINK, CacheAge: time.Second,
 		Sources: []driver.LINKSourceSelection{{
 			PCSFlavor: "pcs-standard", ProjectCode: "QAAa", Release: "9011", Choice: "release11",
 			Direction: "module-to-coordinator", Scope: "local", Bank: "ordinary", Endpoint: "02",
 			RouteSet: true, Destination: 0xF4, Source: 2, Epoch: 7,
 		}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	}, 2)
 	scripts := map[string]replay.Script{
 		"can0": {Name: "can0", Interface: "can0", Index: 1, Frames: []replay.Frame{{ID: 0x313, Data: pcsPayload, Monotonic: time.Millisecond}}},
 		"can1": {Name: "can1", Interface: "can1", Index: 2, Frames: []replay.Frame{{ID: 0x1807F402, Extended: true, Data: linkPayload, Monotonic: time.Millisecond}}},
@@ -229,27 +248,25 @@ func TestInstallationCutKeepsProjectPacks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pcsRaw, err := json.Marshal(driver.Options{
+	pcsOptions := driver.Options{
 		Profile: driver.ProfilePCS, CacheAge: time.Second,
 		PCS: &driver.PCSSelection{
 			Flavor: "pcs-standard", ProjectCode: "QAAA", Release: "0006", Direction: "bms-to-pcs",
 			Scope: "local", Bank: "ordinary", Endpoint: "coordinator", Group: "0", Slot: "1", Epoch: 4,
 		},
-	})
-	if err != nil {
-		t.Fatal(err)
 	}
-	linkRaw, err := json.Marshal(driver.Options{
+	linkOptions := driver.Options{
 		Profile: driver.ProfileLINK, CacheAge: time.Second,
 		Sources: []driver.LINKSourceSelection{{
 			PCSFlavor: "pcs-standard", ProjectCode: "QAAa", Release: "9011", Choice: "release11",
 			Direction: "module-to-coordinator", Scope: "local", Bank: "ordinary", Endpoint: "02",
 			RouteSet: true, Destination: 0xF4, Source: 2, Epoch: 7,
 		}},
-	})
-	if err != nil {
-		t.Fatal(err)
 	}
+	pcsARaw := recordedProjectOptions(t, pcsOptions, 1)
+	pcsBRaw := recordedProjectOptions(t, pcsOptions, 2)
+	linkARaw := recordedProjectOptions(t, linkOptions, 3)
+	linkBRaw := recordedProjectOptions(t, linkOptions, 4)
 	frames := []struct {
 		name string
 		id   uint32
@@ -283,10 +300,10 @@ func TestInstallationCutKeepsProjectPacks(t *testing.T) {
 		InstallationKey: "installation.synthetic", BridgeID: "bridge.synthetic",
 		StateDir: t.TempDir(), Clock: projectClock{}, Calendar: &calendar,
 		Instances: []semhost.InstanceConfig{
-			{Kind: driver.Kind, Instance: "pcs-a", Enabled: true, Transport: json.RawMessage(`{"interface":"can0"}`), Options: pcsRaw},
-			{Kind: driver.Kind, Instance: "pcs-b", Enabled: true, Transport: json.RawMessage(`{"interface":"can1"}`), Options: pcsRaw},
-			{Kind: driver.Kind, Instance: "link-a", Enabled: true, Transport: json.RawMessage(`{"interface":"can2"}`), Options: linkRaw},
-			{Kind: driver.Kind, Instance: "link-b", Enabled: true, Transport: json.RawMessage(`{"interface":"can3"}`), Options: linkRaw},
+			{Kind: driver.Kind, Instance: "pcs-a", Enabled: true, Transport: json.RawMessage(`{"interface":"can0"}`), Options: pcsARaw},
+			{Kind: driver.Kind, Instance: "pcs-b", Enabled: true, Transport: json.RawMessage(`{"interface":"can1"}`), Options: pcsBRaw},
+			{Kind: driver.Kind, Instance: "link-a", Enabled: true, Transport: json.RawMessage(`{"interface":"can2"}`), Options: linkARaw},
+			{Kind: driver.Kind, Instance: "link-b", Enabled: true, Transport: json.RawMessage(`{"interface":"can3"}`), Options: linkBRaw},
 		},
 	}, factory)
 	if err != nil {

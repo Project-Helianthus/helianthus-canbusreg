@@ -17,7 +17,7 @@ import (
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 )
 
-const v104PayloadProfile = `{"profile":"growatt-bms-can-v104"}`
+const v104PayloadProfile = `{"profile":"growatt-bms-can-v104","cache_age":1}`
 
 // recordingPublisher stores the batches a feed commits. beginErr, stageErr and
 // commitErr refuse that step and record nothing.

@@ -134,12 +134,14 @@ type instance struct {
 	send      *Path
 	ownsSend  bool
 	closeSend func(context.Context) error
-	// stopWait is closed when the Stop that owns shutdown returns. A later
-	// Stop waits on it. stopSettled is set only after that close finishes, so
-	// a deadline that expires while Submit or the receive loop is still
-	// running is not replayed as the final report. stopping makes the
-	// namespace answer unavailable from the moment that close begins. A Stop
-	// before Start records none of this.
+	// stopWait is closed when the close finishes. A later Stop waits on it.
+	// stopSettled is set only after that close finishes, so a deadline that
+	// expires while Submit or the receive loop is still running is not
+	// replayed as the final report. That close keeps running after the
+	// deadline: the instance is dropped after the unconfirmed report, and
+	// nothing else closes the receiver. stopping makes the namespace answer
+	// unavailable from the moment the close begins. A Stop before Start
+	// records none of this.
 	stopWait    chan struct{}
 	stopSettled bool
 	stopReport  semdriver.CloseReport
@@ -415,11 +417,13 @@ func (i *instance) FenceWithdrawal() {
 
 // Stop ends the receive loop, closes the interface and reports the close.
 // A call before Start records nothing, so Start can still open the receiver
-// and the following Stop closes it. The call that owns shutdown does not
-// confirm while Submit is in flight or before the receive loop exits. A
-// deadline that expires first returns an unconfirmed report and leaves that
-// unfinished close for a later Stop. A finished close is what every later
-// Stop returns.
+// and the following Stop closes it. Registration that attached a namespace
+// and then failed leaves that book here, because Start returned before
+// started was set. The call that owns shutdown does not confirm while
+// Submit is in flight or before the receive loop exits. A deadline that
+// expires first returns an unconfirmed report, and the close finishes when
+// that Submit or the receive loop ends without another Stop. A finished
+// close is what every later Stop returns.
 func (i *instance) Stop(ctx context.Context) semdriver.CloseReport {
 	for {
 		i.mu.Lock()
@@ -430,6 +434,7 @@ func (i *instance) Stop(ctx context.Context) semdriver.CloseReport {
 		}
 		if !i.started && i.stopWait == nil {
 			i.mu.Unlock()
+			namespaceBooks.Delete(i)
 			return semdriver.CloseReport{Confirmed: true}
 		}
 		if i.stopWait == nil {
@@ -447,32 +452,55 @@ func (i *instance) Stop(ctx context.Context) semdriver.CloseReport {
 
 // leadStopLocked owns i.mu. It runs one shutdown attempt and wakes every Stop
 // that waited for it. The attempt is settled only when the close finished.
-func (i *instance) leadStopLocked(ctx context.Context) (report semdriver.CloseReport) {
+// A deadline returns the unconfirmed report and leaves the attempt running.
+func (i *instance) leadStopLocked(ctx context.Context) semdriver.CloseReport {
 	wait := make(chan struct{})
 	i.stopWait = wait
 	i.stopping = true
 	i.mu.Unlock()
-	var settled bool
-	defer func() {
-		namespaceBooks.Delete(i)
-		greeHolds.Delete(i)
+	report, settled := i.drainStop(ctx)
+	if settled {
+		i.settleStop(wait, report)
+		return report
+	}
+	namespaceBooks.Delete(i)
+	greeHolds.Delete(i)
+	go i.continueStop(wait)
+	return report
+}
+
+// continueStop finishes a close whose deadline expired. The instance is
+// dropped after that unconfirmed report, so the receiver still closes when
+// Submit or the receive loop ends.
+func (i *instance) continueStop(wait chan struct{}) {
+	report, settled := i.drainStop(context.Background())
+	if !settled {
 		i.mu.Lock()
-		if settled {
-			i.stopSettled = true
-			i.stopReport = report
+		if i.stopWait == wait {
+			i.stopWait = nil
 		}
-		i.stopWait = nil
 		i.mu.Unlock()
 		close(wait)
-	}()
-	report, settled = i.drainStop(ctx)
-	return report
+		return
+	}
+	i.settleStop(wait, report)
+}
+
+func (i *instance) settleStop(wait chan struct{}, report semdriver.CloseReport) {
+	namespaceBooks.Delete(i)
+	greeHolds.Delete(i)
+	i.mu.Lock()
+	i.stopSettled = true
+	i.stopReport = report
+	i.stopWait = nil
+	i.mu.Unlock()
+	close(wait)
 }
 
 // drainStop stops publication, waits for an in-flight Submit, closes the
 // receiver and waits for the receive loop. A deadline that expires while
 // Submit or the loop is still running returns an unconfirmed report and
-// leaves the remaining work in place.
+// leaves the remaining work for continueStop.
 func (i *instance) drainStop(ctx context.Context) (semdriver.CloseReport, bool) {
 	i.mu.Lock()
 	path, owns, closeSend := i.send, i.ownsSend, i.closeSend
@@ -603,11 +631,12 @@ func (p *Path) invokeNamed(ctx context.Context, name string, raw []byte) ([]byte
 	return nil, nil, false
 }
 
-// extendedContract admits the legacy extended command contract of a resolved
-// pcs-extended19 selection. Flavor alone is not that contract. A release the
-// selection leaves unknown, including QAAA/0011, has an empty group and
+// extendedContract admits the extended time method of a resolved
+// pcs-extended19 selection. Flavor alone is not that selection. A release
+// the selection leaves unknown, including QAAA/0011, has an empty group and
 // admits no extended command. This selection carries no route, and a route
-// is not required.
+// is not required. Stack-state, secondary-quantity and update-coordination
+// stay on legacyExtendedIdentity.
 func (p *Path) extendedContract() (pcs.ExtendedContract, bool) {
 	if p == nil || p.config.Options.PCS == nil || p.config.Options.PCS.Flavor != "pcs-extended19" {
 		return "", false
@@ -621,6 +650,27 @@ func (p *Path) extendedContract() (pcs.ExtendedContract, bool) {
 		return "", false
 	}
 	return pcs.ContractLegacyExtended19, true
+}
+
+// legacyExtendedIdentity is the project those other extended writes name:
+// QAAa4010, QAAa4011, and the legacy contract of QAAa9011. QAAA/0006 resolves
+// a group and is not one of them.
+func (p *Path) legacyExtendedIdentity() bool {
+	if p == nil || p.config.Options.PCS == nil || p.config.Options.PCS.Flavor != "pcs-extended19" {
+		return false
+	}
+	sel := p.config.Options.PCS
+	if sel.ProjectCode != "QAAa" {
+		return false
+	}
+	switch sel.Release {
+	case "4010", "4011":
+		return true
+	case "9011":
+		return sel.Choice == "legacy19"
+	default:
+		return false
+	}
 }
 
 // rawDocumentWindow is the most admitted records an instance retains. The

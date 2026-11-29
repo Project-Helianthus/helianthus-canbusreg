@@ -734,10 +734,11 @@ func TestRegisteredExtendedTimeFollowsTheStatedContract(t *testing.T) {
 	if _, err := reg.call(method, refused); err == nil || len(rec.sent()) != 2 {
 		t.Fatal("refused contract submitted")
 	}
-	// Stack state, secondary quantity and update coordination are the other
-	// registered rows of this selection. A call that carries only the contract
-	// has no setter field and must submit nothing. Parameter 0 is present, so
-	// a check that treats numeric zero as missing fails that case.
+	// Stack state, secondary quantity and update coordination are not the time
+	// method. QAAA/0006 is outside the legacy identities those writes name, so
+	// a complete call submits nothing. Parameter 0 is present, so this is not
+	// a missing-field refusal. A call that carries only the contract also
+	// submits nothing.
 	only := []byte(`{"contract":"legacy-extended-19"}`)
 	var stack, secondary, update string
 	for _, row := range pcs.ExtendedCommands() {
@@ -758,26 +759,19 @@ func TestRegisteredExtendedTimeFollowsTheStatedContract(t *testing.T) {
 			t.Fatalf("%s with only the contract err=%v sent=%d", name, err, len(rec.sent()))
 		}
 	}
-	if _, err := reg.call(update, []byte(`{"contract":"legacy-extended-19","parameter":0}`)); err != nil {
-		t.Fatal(err)
+	complete := []struct {
+		name string
+		body string
+	}{
+		{update, `{"contract":"legacy-extended-19","parameter":0}`},
+		{stack, `{"contract":"legacy-extended-19","current_code":1,"state_of_charge":2}`},
+		{secondary, `{"contract":"legacy-extended-19","percentage":3,"byte_four":4}`},
 	}
-	sent = rec.sent()
-	if len(sent) != 3 {
-		t.Fatalf("submitted %d", len(sent))
+	for _, call := range complete {
+		if _, err := reg.call(call.name, []byte(call.body)); !errors.Is(err, errExtendedSelection) || len(rec.sent()) != 2 {
+			t.Fatalf("%s on this selection err=%v sent=%d", call.name, err, len(rec.sent()))
+		}
 	}
-	assertFrame(t, sent[2], true, 0x191EDFF2, "0000000000000000")
-	if _, err := reg.call(stack, []byte(`{"contract":"legacy-extended-19","current_code":1,"state_of_charge":2}`)); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := reg.call(secondary, []byte(`{"contract":"legacy-extended-19","percentage":3,"byte_four":4}`)); err != nil {
-		t.Fatal(err)
-	}
-	sent = rec.sent()
-	if len(sent) != 5 {
-		t.Fatalf("submitted %d", len(sent))
-	}
-	assertFrame(t, sent[3], true, 0x191ADFF2, "0000010002000000")
-	assertFrame(t, sent[4], true, 0x191CDFF2, "0000030004000000")
 	// An omitted clock field submits nothing. An absent year is not offset zero.
 	before := len(rec.sent())
 	full := map[string]any{"contract": "legacy-extended-19", "year": 26, "month": 11, "day": 26, "hour": 13, "minute": 45, "second": 30}

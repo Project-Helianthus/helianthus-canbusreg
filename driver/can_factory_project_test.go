@@ -1157,3 +1157,59 @@ func nativeSpelling(t *testing.T, rows map[string]roweval.Evaluation, local stri
 	}
 	return text
 }
+
+func TestLegacyIdentitiesSubmitTheOtherExtendedWrites(t *testing.T) {
+	// QAAa4010, QAAa4011 and the legacy contract of QAAa9011 submit stack
+	// state, secondary quantity and update coordination. Parameter 0 is
+	// present. The release-11 contract of QAAa9011 submits nothing. An
+	// omitted setter submits nothing.
+	rows := map[uint32]string{}
+	for _, row := range pcs.ExtendedCommands() {
+		rows[row.Identifier] = row.ID
+	}
+	update, stack, secondary := rows[0x191EDFF2], rows[0x191ADFF2], rows[0x191CDFF2]
+	if update == "" || stack == "" || secondary == "" {
+		t.Fatal("extended rows were not registered")
+	}
+	calls := []struct {
+		name, body string
+		id         uint32
+		payload    string
+	}{
+		{update, `{"contract":"legacy-extended-19","parameter":0}`, 0x191EDFF2, "0000000000000000"},
+		{stack, `{"contract":"legacy-extended-19","current_code":1,"state_of_charge":2}`, 0x191ADFF2, "0000010002000000"},
+		{secondary, `{"contract":"legacy-extended-19","percentage":3,"byte_four":4}`, 0x191CDFF2, "0000030004000000"},
+	}
+	for _, id := range []struct{ key, project, release, choice string }{
+		{"pcs-legacy-write-first", "QAAa", "4010", ""},
+		{"pcs-legacy-write-second", "QAAa", "4011", ""},
+		{"pcs-legacy-write-choice", "QAAa", "9011", "legacy19"},
+	} {
+		sel := standardPCS()
+		sel.Flavor = "pcs-extended19"
+		sel.ProjectCode, sel.Release, sel.Choice = id.project, id.release, id.choice
+		_, reg, rec := startRecordingPCS(t, id.key, sel)
+		if _, err := reg.call(update, []byte(`{"contract":"legacy-extended-19"}`)); err == nil || len(rec.sent()) != 0 {
+			t.Fatalf("%s omitted parameter err=%v sent=%d", id.key, err, len(rec.sent()))
+		}
+		for _, call := range calls {
+			if _, err := reg.call(call.name, []byte(call.body)); err != nil {
+				t.Fatalf("%s %s: %v", id.key, call.name, err)
+			}
+		}
+		sent := rec.sent()
+		if len(sent) != len(calls) {
+			t.Fatalf("%s submitted %d", id.key, len(sent))
+		}
+		for n, call := range calls {
+			assertFrame(t, sent[n], true, call.id, call.payload)
+		}
+	}
+	refused := standardPCS()
+	refused.Flavor = "pcs-extended19"
+	refused.ProjectCode, refused.Release, refused.Choice = "QAAa", "9011", "release11"
+	_, reg, rec := startRecordingPCS(t, "pcs-legacy-write-release", refused)
+	if _, err := reg.call(update, []byte(`{"contract":"legacy-extended-19","parameter":0}`)); !errors.Is(err, errExtendedSelection) || len(rec.sent()) != 0 {
+		t.Fatalf("release contract err=%v sent=%d", err, len(rec.sent()))
+	}
+}

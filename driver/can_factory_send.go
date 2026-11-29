@@ -778,6 +778,11 @@ func (p *Path) invokeExtended(id uint32, args commandArguments) ([]byte, error) 
 	if _, ok := p.extendedContract(); !ok {
 		return nil, errExtendedSelection
 	}
+	// The time method is the resolved pcs-extended19 admission. The other
+	// extended writes stay with the legacy identities.
+	if id != 0x190BDFF2 && !p.legacyExtendedIdentity() {
+		return nil, errExtendedSelection
+	}
 	contract := pcs.ExtendedContract(args.Contract)
 	year, err := args.year8()
 	if err != nil {

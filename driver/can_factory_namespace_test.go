@@ -39,6 +39,7 @@ type memRegistry struct {
 	invoke  []semdriver.NativeMethod
 	view    semdriver.ViewSpec
 	viewed  bool
+	readErr error
 }
 
 func (m *memRegistry) Root() semdriver.NodeRef {
@@ -54,6 +55,9 @@ func (m *memRegistry) Node(spec semdriver.NodeSpec) (semdriver.NodeRef, error) {
 }
 
 func (m *memRegistry) ReadMember(node semdriver.NodeRef, spec semdriver.MemberSpec, read semdriver.NativeReader) error {
+	if m.readErr != nil {
+		return m.readErr
+	}
 	if err := spec.Validate(); err != nil {
 		return err
 	}
@@ -1212,5 +1216,45 @@ func TestForeignInterfaceRawDoesNotReplaceOwnedEvidence(t *testing.T) {
 		if len(seq) != 1 || seq[0] != "1" || len(ifaces) != 1 || ifaces[0] != "can0" {
 			t.Fatalf("%s sequences %v interfaces %v", tc.key, seq, ifaces)
 		}
+	}
+}
+
+func TestRetirementRemovesNamespaceAfterReadMemberFailure(t *testing.T) {
+	// ReadMember fails after the book is stored and the registry is attached.
+	// Start returns before started is set. Retirement is the following Stop,
+	// and that call removes the book.
+	recv := newFakeReceiver(t, "can0", 1)
+	f := factoryWith(recv, nil)
+	plans, err := f.Plan(config("retire-read", `{"interface":"can0"}`, `{"profile":"growatt-bms-can-common"}`))
+	if err != nil || len(plans) != 1 {
+		t.Fatalf("plan: %v %v", plans, err)
+	}
+	built, err := f.Construct(context.Background(), plans[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst := built.(*instance)
+	refused := errors.New("read member refused")
+	reg := &memRegistry{readErr: refused}
+	err = inst.Start(context.Background(), nativeSession{reg: reg})
+	if !errors.Is(err, refused) {
+		t.Fatalf("start: %v", err)
+	}
+	v, ok := namespaceBooks.Load(inst)
+	if !ok {
+		t.Fatal("failed start left no namespace book")
+	}
+	book := v.(*nsBook)
+	book.mu.Lock()
+	attached := book.reg != nil
+	book.mu.Unlock()
+	if !attached || recv.closes() != 1 {
+		t.Fatalf("attached %v closes %d", attached, recv.closes())
+	}
+	if rep := inst.Stop(context.Background()); !rep.Confirmed || rep.Err != nil {
+		t.Fatalf("retirement %+v", rep)
+	}
+	if _, ok := namespaceBooks.Load(inst); ok || recv.closes() != 1 {
+		t.Fatalf("book retained closes %d", recv.closes())
 	}
 }

@@ -387,16 +387,25 @@ func TestStopReturnsUnconfirmedWhileSubmitStaysBlocked(t *testing.T) {
 		t.Fatal("receiver closed while submit stayed blocked")
 	}
 	close(gate.release)
+	// The receiver closes after Submit returns. A second Stop is not what
+	// closes it: that call would hide a receiver left open.
+	deadline := time.Now().Add(2 * time.Second)
+	var closed, closedBusy bool
+	for !closed {
+		if time.Now().After(deadline) {
+			t.Fatal("receiver stayed open after submit returned")
+		}
+		time.Sleep(time.Millisecond)
+		gate.mu.Lock()
+		closed, closedBusy = gate.closed, gate.closedBusy
+		gate.mu.Unlock()
+	}
+	if closedBusy {
+		t.Fatal("receiver close overlapped submit")
+	}
 	rep = inst.Stop(context.Background())
 	if !rep.Confirmed || rep.Err != nil {
 		t.Fatalf("stop after submit %+v", rep)
-	}
-	gate.mu.Lock()
-	closedBusy := gate.closedBusy
-	closed := gate.closed
-	gate.mu.Unlock()
-	if !closed || closedBusy {
-		t.Fatalf("closed %v overlapped %v", closed, closedBusy)
 	}
 }
 

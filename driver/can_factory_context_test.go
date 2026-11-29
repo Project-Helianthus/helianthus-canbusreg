@@ -173,9 +173,17 @@ func TestLowVoltageFreshnessWindow(t *testing.T) {
 		{`{"profile":"growatt-bms-can-v104","cache_age":-1}`, "cache_age is required"},
 		{`{"profile":"growatt-bms-can-v104","cache_age":9223372036854775807}`, "cache_age cannot be retained"},
 		{`{"profile":"growatt-bms-can-v108","cache_age":1}`, "cache_age applies only to the V1.04, PCS and LINK profiles"},
+		{`{"profile":"growatt-bms-can-v108","cache_age":0}`, "cache_age applies only to the V1.04, PCS and LINK profiles"},
+		{`{"profile":"growatt-bms-can-v108","cache_age":null}`, "cache_age applies only to the V1.04, PCS and LINK profiles"},
 		{`{"profile":"growatt-bms-can-common","cache_age":1}`, "cache_age applies only to the V1.04, PCS and LINK profiles"},
+		{`{"profile":"growatt-bms-can-common","cache_age":0}`, "cache_age applies only to the V1.04, PCS and LINK profiles"},
+		{`{"profile":"growatt-bms-can-common","cache_age":null}`, "cache_age applies only to the V1.04, PCS and LINK profiles"},
 		{`{"profile":"growatt-bms-can-monitor","cache_age":1}`, "cache_age applies only to the V1.04, PCS and LINK profiles"},
+		{`{"profile":"growatt-bms-can-monitor","cache_age":0}`, "cache_age applies only to the V1.04, PCS and LINK profiles"},
+		{`{"profile":"growatt-bms-can-monitor","cache_age":null}`, "cache_age applies only to the V1.04, PCS and LINK profiles"},
 		{`{"profile":"gree-vrf-can","cache_age":1}`, "cache_age applies only to the V1.04, PCS and LINK profiles"},
+		{`{"profile":"gree-vrf-can","cache_age":0}`, "cache_age applies only to the V1.04, PCS and LINK profiles"},
+		{`{"profile":"gree-vrf-can","cache_age":null}`, "cache_age applies only to the V1.04, PCS and LINK profiles"},
 		{`{"profile":"growatt-bms-can-v104","cache_age":1,"context":[]}`, "context applies only to the PCS and LINK profiles"},
 	}
 	for _, tc := range refusals {
@@ -193,6 +201,48 @@ func TestLowVoltageFreshnessWindow(t *testing.T) {
 			t.Fatalf("window %+v", fact.FreshnessPolicy)
 		}
 	}
+}
+
+func TestDuplicateContextMemberIsRefused(t *testing.T) {
+	// A second context member must not replace the first. publisher_resolved
+	// false in the first entry would otherwise become the true of the second
+	// before strict context validation runs.
+	first := strings.Replace(openText(1), `"publisher_resolved":true`, `"publisher_resolved":false`, 1)
+	body := `{"profile":"growatt-bms-can-pcs","cache_age":1000000000,"pcs":` + pcsSelectionJSON + `,"context":[` + first + `],"context":[` + openText(1) + `]}`
+	requireOptionError(t, body, "context is duplicated")
+}
+
+func TestGaugeCellCountIsNotTheSensorCount(t *testing.T) {
+	// QAAA0002 selects contract group L0, so frame 0x316 carries cell positions
+	// 5 to 8 and the gauge count is the cell count. A valid sensor count of 8
+	// must not admit those cells when the cell count is 2. An invalid sensor
+	// count must not withhold them when the cell count is 8.
+	selection := strings.Replace(pcsSelectionJSON, `"release":"0006"`, `"release":"0002"`, 1)
+	narrow := contextText(1, 0, 0, 0, false, false, false, true, true, true, false, "0s",
+		vectorText(2, true, acceptedGates()), vectorText(8, true, acceptedGates()))
+	wide := contextText(1, 0, 0, 0, false, false, false, true, true, true, false, "0s",
+		vectorText(8, true, acceptedGates()), vectorText(0, false, closedGates("0s")))
+	payload := []byte{0x0C, 0x80, 0x0C, 0x81, 0x0C, 0x82, 0x0C, 0x83}
+	evidence := nsEvidence(t, "can0", 1, 1, time.Millisecond, 0x316, false, payload)
+	held := gaugeCells(t, "pcs-gauge-narrow", selection, narrow, evidence)
+	open := gaugeCells(t, "pcs-gauge-wide", selection, wide, evidence)
+	for n, want := range []string{"3200", "3201", "3202", "3203"} {
+		id := "growatt.bms.pcs.standard.316.cell_" + itoa(n+5)
+		if ev := held[id]; ev.Native != nil && ev.Native.Value != nil {
+			t.Fatalf("%s admitted from the sensor count", id)
+		}
+		assertNativeQuantity(t, open[id], want)
+	}
+}
+
+func gaugeCells(t *testing.T, key, selection, ctx string, evidence canbusreg.Evidence) map[string]roweval.Evaluation {
+	t.Helper()
+	inst := plannedNamespace(t, key, "can0", `{"profile":"growatt-bms-can-pcs","cache_age":1000000000,"pcs":`+selection+`,"context":[`+ctx+`]}`)
+	rows, reason, err := inst.evaluatePCS(evidence)
+	if err != nil || reason != "" {
+		t.Fatalf("%s: %q %v", key, reason, err)
+	}
+	return rows
 }
 
 func TestContextRoundTripVariesEveryField(t *testing.T) {

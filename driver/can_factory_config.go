@@ -146,6 +146,9 @@ func ParseConfig(transport, options json.RawMessage) (InstanceConfig, error) {
 	if !receiver.ValidInterfaceName(t.Interface) {
 		return InstanceConfig{}, fmt.Errorf("transport: invalid CAN interface name %q", t.Interface)
 	}
+	if err := rejectDuplicateContext(options); err != nil {
+		return InstanceConfig{}, err
+	}
 	var o Options
 	if err := decodeStrict(options, &o); err != nil {
 		return InstanceConfig{}, fmt.Errorf("options: %w", err)
@@ -175,7 +178,57 @@ func ParseConfig(transport, options json.RawMessage) (InstanceConfig, error) {
 	if o.Profile != ProfileGree && unitsMemberSet(options) {
 		return InstanceConfig{}, fmt.Errorf("options: units applies only to profile %q", ProfileGree)
 	}
-	return finishParse(t.Interface, o)
+	return finishParse(t.Interface, options, o)
+}
+
+// rejectDuplicateContext refuses a second context member on the options object.
+// The outer decoder would otherwise keep only the last value, so a later true
+// could replace publisher_resolved false before context validation runs.
+func rejectDuplicateContext(raw json.RawMessage) error {
+	dec := json.NewDecoder(bytes.NewReader(bytes.TrimSpace(raw)))
+	tok, err := dec.Token()
+	if err != nil {
+		return nil
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' {
+		return nil
+	}
+	seen := false
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return nil
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return nil
+		}
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			return nil
+		}
+		if key != "context" {
+			continue
+		}
+		if seen {
+			return errors.New("options: context is duplicated")
+		}
+		seen = true
+	}
+	return nil
+}
+
+// cacheAgeMemberSet reports whether the options operand carries a cache_age
+// member, including zero and null. An omitted member is absent.
+func cacheAgeMemberSet(options json.RawMessage) bool {
+	var probe struct {
+		CacheAge json.RawMessage `json:"cache_age"`
+	}
+	if json.Unmarshal(options, &probe) != nil {
+		return false
+	}
+	return len(bytes.TrimSpace(probe.CacheAge)) != 0
 }
 
 // unitsMemberSet reports whether the options operand carries a units member,

@@ -1,6 +1,7 @@
 package driver
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -32,7 +33,7 @@ func probeIdentity(name string) (canbus.InterfaceIdentity, error) {
 	return canbus.NewInterfaceIdentity(name, 1)
 }
 
-func finishParse(iface string, o Options) (InstanceConfig, error) {
+func finishParse(iface string, raw json.RawMessage, o Options) (InstanceConfig, error) {
 	if len(o.Units) != 0 && o.Profile != ProfileGree {
 		return InstanceConfig{}, fmt.Errorf("options: units applies only to profile %q", ProfileGree)
 	}
@@ -42,7 +43,7 @@ func finishParse(iface string, o Options) (InstanceConfig, error) {
 	switch o.Profile {
 	case ProfilePCS, ProfileLINK, ProfileV104:
 	default:
-		if o.CacheAge != 0 {
+		if o.CacheAge != 0 || cacheAgeMemberSet(raw) {
 			return InstanceConfig{}, errors.New("options: cache_age applies only to the V1.04, PCS and LINK profiles")
 		}
 	}
@@ -285,7 +286,12 @@ func (i *instance) evaluatePCS(e canbusreg.Evidence) (map[string]roweval.Evaluat
 	case 0x312:
 		return i.evaluatePCSSummary(sel, in, e)
 	case 0x315, 0x316, 0x317, 0x318:
-		res, reason, err := pcs.EvaluateGauge(sel, identityInput(in, ctx))
+		// Positions 5 to 8 read Count as the cell count. The standard input's
+		// Count is the sensor count, so the gauge input takes the cell assertion.
+		gauge := identityInput(in, ctx)
+		gauge.Count = uint16(ctx.Cells.Count)
+		gauge.CountValid = ctx.Cells.CountValid
+		res, reason, err := pcs.EvaluateGauge(sel, gauge)
 		return res.Rows, reason, err
 	case 0x319, 0x322, 0x330:
 		res, reason, err := pcs.EvaluateExtrema(sel, in)

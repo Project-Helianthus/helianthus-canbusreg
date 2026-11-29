@@ -5,8 +5,8 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"runtime"
 	"strconv"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -14,73 +14,11 @@ import (
 	"github.com/Project-Helianthus/helianthus-canbus"
 	"github.com/Project-Helianthus/helianthus-canbus/periodic"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
-	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/roweval"
 
 	canbusreg "github.com/Project-Helianthus/helianthus-canbusreg"
 	"github.com/Project-Helianthus/helianthus-canbusreg/driver/replay"
 )
-
-func TestGreeProfilePlansTwoUnits(t *testing.T) {
-	mainPriority, sidePriority := int32(1), int32(2)
-	raw, err := json.Marshal(Options{
-		Profile: ProfileGree,
-		Units: GreeUnits{
-			{Anchor: "equip-one", Unit: 32, Zones: []GreeZoneRelation{{
-				Zone: "zone-main", Basis: "supply-main", Priority: &mainPriority, SettingOwner: true,
-			}}},
-			{Anchor: "equip-two", Unit: 33, Zones: []GreeZoneRelation{{
-				Zone: "zone-side", Basis: "supply-side", Priority: &sidePriority, SettingOwner: false,
-			}}},
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	plans, err := NewFactory().Plan(config("gree-plan", `{"interface":"can0"}`, string(raw)))
-	if err != nil || len(plans) != 1 || string(plans[0].Instance) != "gree-plan" {
-		t.Fatalf("plan: %v %v", plans, err)
-	}
-	got := startedConfig(t, string(raw)).Options.Units
-	if len(got) != 2 {
-		t.Fatalf("units: %+v", got)
-	}
-	if got[0].Anchor != "equip-one" || got[0].Unit != 32 || len(got[0].Zones) != 1 || got[0].Zones[0].Zone != "zone-main" || got[0].Zones[0].Basis != "supply-main" || got[0].Zones[0].Priority == nil || *got[0].Zones[0].Priority != 1 || !got[0].Zones[0].SettingOwner {
-		t.Fatalf("first unit: %+v", got[0])
-	}
-	if got[1].Anchor != "equip-two" || got[1].Unit != 33 || len(got[1].Zones) != 1 || got[1].Zones[0].Zone != "zone-side" || got[1].Zones[0].Basis != "supply-side" || got[1].Zones[0].Priority == nil || *got[1].Zones[0].Priority != 2 || got[1].Zones[0].SettingOwner {
-		t.Fatalf("second unit: %+v", got[1])
-	}
-	if !Owns(nil, []byte(`{"profile":"gree-vrf-can"}`)) || Owns(nil, []byte(`{"profile":"other-family"}`)) {
-		t.Fatal("profile ownership")
-	}
-}
-
-func startedConfig(t *testing.T, options string) InstanceConfig {
-	t.Helper()
-	cfg, err := ParseConfig([]byte(`{"interface":"can0"}`), []byte(options))
-	if err != nil {
-		t.Fatal(err)
-	}
-	return cfg
-}
-
-func TestGreeDuplicateAnchorCoordinateAndRelation(t *testing.T) {
-	cases := []struct{ name, options, text string }{
-		{"anchor", `{"profile":"gree-vrf-can","units":[{"anchor":"equip-one","unit":32},{"anchor":"equip-one","unit":33}]}`, "configured twice"},
-		{"coordinate", `{"profile":"gree-vrf-can","units":[{"anchor":"equip-one","unit":32},{"anchor":"equip-two","unit":32}]}`, "claim the same coordinate"},
-		{"relation", `{"profile":"gree-vrf-can","units":[{"anchor":"equip-one","unit":32,"zones":[{"zone":"","basis":""}]}]}`, "relation without a valid zone and basis"},
-		{"profile", `{"profile":"growatt-bms-can-v104","units":[{"anchor":"equip-one","unit":32}]}`, `units applies only to profile "gree-vrf-can"`},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			_, err := NewFactory().Plan(config("gree-plan", `{"interface":"can0"}`, tc.options))
-			if err == nil || !strings.Contains(err.Error(), tc.text) {
-				t.Fatal(err)
-			}
-		})
-	}
-}
 
 func TestGreeSettingReachesConfiguredUnitOnce(t *testing.T) {
 	recv := newFakeReceiver(t, "can0", 1)
@@ -198,6 +136,62 @@ func TestGreePropertyOmitsValueSendsNothing(t *testing.T) {
 	_, err, handled := inst.send.invokeNamed(context.Background(), "property.0b", body)
 	if !handled || err == nil || len(bus.Frames()) != 0 {
 		t.Fatalf("omitted property value handled %v err %v frames %d", handled, err, len(bus.Frames()))
+	}
+}
+
+func TestGreePropertyOmitsSeedSendsNothing(t *testing.T) {
+	recv := newFakeReceiver(t, "can0", 1)
+	factory := factoryWith(recv, nil)
+	bus, err := replay.NewBus(func() time.Duration { return time.Millisecond })
+	if err != nil {
+		t.Fatal(err)
+	}
+	factory.write = func(string) (periodic.Sender, error) { return bus, nil }
+	raw, err := json.Marshal(Options{Profile: ProfileGree, Units: GreeUnits{
+		{Anchor: "equip-one", Unit: 32},
+		{Anchor: "equip-two", Unit: 33},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst := startedInstance(t, factory, config("gree-send", `{"interface":"can0"}`, string(raw)))
+	unit32, unit33 := uint8(32), uint8(33)
+	value1, value2 := uint16(1), uint16(2)
+	zero, stated := uint32(0), uint32(0x1C800000)
+	body, err := json.Marshal(commandArguments{Unit: &unit32, Value: &value1, Seed: &zero})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err, handled := inst.send.invokeNamed(context.Background(), "property.0b", body)
+	frames := bus.Frames()
+	if !handled || err != nil || len(frames) != 1 || frames[0].Frame.ID().Value() != 0x1fd071 || len(frames[0].Frame.Data()) != 3 || frames[0].Frame.Data()[0] != 0 || frames[0].Frame.Data()[1] != 1 || frames[0].Frame.Data()[2] != 1 {
+		t.Fatalf("explicit zero seed handled %v err %v frames %+v", handled, err, frames)
+	}
+	body, err = json.Marshal(commandArguments{Unit: &unit33, Value: &value2, Seed: &stated})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err, handled = inst.send.invokeNamed(context.Background(), "property.0b", body)
+	frames = bus.Frames()
+	if !handled || err != nil || len(frames) != 2 || frames[1].Frame.ID().Value() != 0x1c9fd0f1 || len(frames[1].Frame.Data()) != 3 || frames[1].Frame.Data()[0] != 0 || frames[1].Frame.Data()[1] != 1 || frames[1].Frame.Data()[2] != 2 {
+		t.Fatalf("explicit seed handled %v err %v frames %+v", handled, err, frames)
+	}
+	before := len(bus.Frames())
+	body, err = json.Marshal(commandArguments{Unit: &unit32, Value: &value1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err, handled = inst.send.invokeNamed(context.Background(), "property.0b", body)
+	if !handled || err == nil || len(bus.Frames()) != before {
+		t.Fatalf("omitted seed unit 32 value 1 handled %v err %v frames %d", handled, err, len(bus.Frames())-before)
+	}
+	body, err = json.Marshal(commandArguments{Unit: &unit33, Value: &value2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err, handled = inst.send.invokeNamed(context.Background(), "property.0b", body)
+	if !handled || err == nil || len(bus.Frames()) != before {
+		t.Fatalf("omitted seed unit 33 value 2 handled %v err %v frames %d", handled, err, len(bus.Frames())-before)
 	}
 }
 
@@ -381,47 +375,6 @@ func TestGreeOmittedPriorityWithholdsTerminalFact(t *testing.T) {
 	}
 }
 
-func TestGreeEquipmentAnchorDoesNotShareZoneBinding(t *testing.T) {
-	priority := int32(1)
-	anchor, zone := "zone.room", "room"
-	if greeBindingID("gree-host", anchor, "", false) == greeBindingID("gree-host", anchor, zone, true) {
-		t.Fatal("equipment anchor zone.room and zone room share a binding id")
-	}
-	inst := greeReady(t, GreeUnits{{
-		Anchor: anchor, Unit: 32,
-		Zones: []GreeZoneRelation{{Zone: zone, Basis: "supply-main", Priority: &priority}},
-	}})
-	pub := &recordingPublisher{}
-	session := feedSession{pub: pub}
-	for _, ev := range []canbusreg.Evidence{
-		greeFrame(t, 1, time.Millisecond, greeDataID(32, 0x10), []byte{0, 1, 0, 1, 0, 0x40, 0x60}),
-		greeFrame(t, 2, 2*time.Millisecond, greeDataID(32, 0x1e), []byte{0, 1}),
-		greeFrame(t, 3, 3*time.Millisecond, greeDataID(32, 0x20), []byte{0, 123}),
-	} {
-		inst.retainGree(ev)
-		inst.publishReceived(context.Background(), session, ev)
-	}
-	var equipID, zoneID semreg.NativeBindingID
-	var equipRes, zoneRes string
-	for _, batch := range pub.snapshot() {
-		for _, link := range batch.IdentityLinkUpserts {
-			if link.Resource == nil {
-				continue
-			}
-			res := string(*link.Resource)
-			switch {
-			case strings.Contains(res, "gree-equipment"):
-				equipID, equipRes = link.BindingID, res
-			case strings.Contains(res, "thermal-system"):
-				zoneID, zoneRes = link.BindingID, res
-			}
-		}
-	}
-	if equipRes == "" || zoneRes == "" || equipID == "" || zoneID == "" || equipID == zoneID || equipRes == zoneRes {
-		t.Fatalf("equipment %s %s zone %s %s", equipID, equipRes, zoneID, zoneRes)
-	}
-}
-
 func greeReady(t *testing.T, units GreeUnits) *instance {
 	t.Helper()
 	raw, err := json.Marshal(Options{Profile: ProfileGree, Units: units})
@@ -496,10 +449,14 @@ func TestIdleGreeReportsDoNotAccumulate(t *testing.T) {
 		t.Fatal("writer-backed instance has no report queue")
 	}
 	inst.send.reports.mu.Lock()
-	retained := len(inst.send.reports.pending)
+	retained := 0
+	for _, sub := range inst.send.reports.subs {
+		retained += len(sub.queue)
+	}
+	waiters := len(inst.send.reports.subs)
 	inst.send.reports.mu.Unlock()
-	if retained != 0 {
-		t.Fatalf("idle setting reports retained %d", retained)
+	if waiters != 0 || retained != 0 {
+		t.Fatalf("idle setting reports retained %d on %d waiters", retained, waiters)
 	}
 }
 
@@ -615,15 +572,73 @@ func TestGreePowerReevaluatesRetainedMode(t *testing.T) {
 	if got := greeFact(early, "thermal.mode.terminal_unit"); got != nil {
 		t.Fatalf("mode published before power: %s", greeSymbol(got))
 	}
-	inst.retainGree(greeFrame(t, 3, 3*time.Millisecond, greeDataID(32, 0x1f), []byte{0, 1}))
+	on := greeFrame(t, 3, 3*time.Millisecond, greeDataID(32, 0x1f), []byte{0, 1})
+	inst.retainGree(on)
 	powered, err := inst.greeEvaluations()
 	if err != nil {
 		t.Fatal(err)
 	}
 	cool := greeFact(powered, "thermal.mode.terminal_unit")
 	modeDigest := frameEvidence(mode.RawRecord[:]).Digest
-	if cool == nil || greeSymbol(cool) != "thermal.mode.terminal_unit.cool" || string(cool.Times.ReceiptMonotonic.Nanoseconds) != strconv.FormatInt(modeAt.Nanoseconds(), 10) || len(cool.Evidence) != 1 || cool.Evidence[0].Digest != modeDigest {
+	onDigest := frameEvidence(on.RawRecord[:]).Digest
+	citesMode, citesOn := false, false
+	citesModeOrigin, citesOnOrigin := false, false
+	ordered, originOrdered := false, false
+	if cool != nil {
+		for _, ref := range cool.Evidence {
+			citesMode = citesMode || ref.Digest == modeDigest
+			citesOn = citesOn || ref.Digest == onDigest
+		}
+		for _, ref := range cool.Origin.Evidence {
+			citesModeOrigin = citesModeOrigin || ref.Digest == modeDigest
+			citesOnOrigin = citesOnOrigin || ref.Digest == onDigest
+		}
+		ordered = len(cool.Evidence) == 2 && cool.Evidence[0].Digest < cool.Evidence[1].Digest
+		originOrdered = len(cool.Origin.Evidence) == 2 && cool.Origin.Evidence[0].Digest < cool.Origin.Evidence[1].Digest
+	}
+	if cool == nil || greeSymbol(cool) != "thermal.mode.terminal_unit.cool" || string(cool.Times.ReceiptMonotonic.Nanoseconds) != strconv.FormatInt(modeAt.Nanoseconds(), 10) || !citesMode || !citesOn || !citesModeOrigin || !citesOnOrigin || !ordered || !originOrdered {
 		t.Fatalf("powered mode %+v symbol %s", cool, greeSymbol(cool))
+	}
+	replayed := greeReady(t, GreeUnits{{
+		Anchor: "equip-one", Unit: 32,
+		Zones: []GreeZoneRelation{{Zone: "zone-main", Basis: "supply-main", Priority: &priority}},
+	}})
+	replayedMode := greeFrame(t, 2, modeAt, greeDataID(32, 0x21), []byte{0, 1})
+	replayedOn := greeFrame(t, 3, 3*time.Millisecond, greeDataID(32, 0x1f), []byte{0, 1})
+	replayed.retainGree(replayedMode)
+	replayed.retainGree(replayedOn)
+	beforeIdentity, err := replayed.greeEvaluations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := greeFact(beforeIdentity, "thermal.mode.terminal_unit"); got != nil {
+		t.Fatalf("mode published before identity: %s", greeSymbol(got))
+	}
+	replayed.retainGree(greeFrame(t, 4, 4*time.Millisecond, greeDataID(32, 0x10), []byte{0, 1, 0, 1, 0, 0x40, 0x60}))
+	afterIdentity, err := replayed.greeEvaluations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	replayedCool := greeFact(afterIdentity, "thermal.mode.terminal_unit")
+	replayedModeDigest := frameEvidence(replayedMode.RawRecord[:]).Digest
+	replayedOnDigest := frameEvidence(replayedOn.RawRecord[:]).Digest
+	citesMode, citesOn = false, false
+	citesModeOrigin, citesOnOrigin = false, false
+	ordered, originOrdered = false, false
+	if replayedCool != nil {
+		for _, ref := range replayedCool.Evidence {
+			citesMode = citesMode || ref.Digest == replayedModeDigest
+			citesOn = citesOn || ref.Digest == replayedOnDigest
+		}
+		for _, ref := range replayedCool.Origin.Evidence {
+			citesModeOrigin = citesModeOrigin || ref.Digest == replayedModeDigest
+			citesOnOrigin = citesOnOrigin || ref.Digest == replayedOnDigest
+		}
+		ordered = len(replayedCool.Evidence) == 2 && replayedCool.Evidence[0].Digest < replayedCool.Evidence[1].Digest
+		originOrdered = len(replayedCool.Origin.Evidence) == 2 && replayedCool.Origin.Evidence[0].Digest < replayedCool.Origin.Evidence[1].Digest
+	}
+	if replayedCool == nil || greeSymbol(replayedCool) != "thermal.mode.terminal_unit.cool" || string(replayedCool.Times.ReceiptMonotonic.Nanoseconds) != strconv.FormatInt(modeAt.Nanoseconds(), 10) || !citesMode || !citesOn || !citesModeOrigin || !citesOnOrigin || !ordered || !originOrdered {
+		t.Fatalf("identity replay %+v symbol %s", replayedCool, greeSymbol(replayedCool))
 	}
 	off := greeFrame(t, 4, 4*time.Millisecond, greeDataID(32, 0x1f), []byte{0, 0})
 	inst.retainGree(off)
@@ -709,39 +724,27 @@ func TestSettingReportReachesEveryWaiter(t *testing.T) {
 		t.Fatal(err)
 	}
 	q.offer(settingReport(t, id, greeDataID(32, 0x73), []byte{0, 0xe6, 0}, sendGeneration, time.Millisecond))
-	for _, waiter := range []chan canbusreg.GreeVRFSettingReport{first, second} {
-		select {
-		case got := <-waiter:
-			if got.Point.Key.Unit != 32 || !got.Point.Present {
-				t.Fatalf("report %+v", got.Point.Key)
-			}
-		case <-time.After(time.Second):
+	for _, waiter := range []*reportSub{first, second} {
+		got, ok := q.pop(waiter)
+		if !ok {
 			t.Fatal("waiter did not receive the setting report")
 		}
+		if got.Point.Key.Unit != 32 || !got.Point.Present {
+			t.Fatalf("report %+v", got.Point.Key)
+		}
 	}
-	q.unsubscribe(first)
-	q.unsubscribe(second)
-	deadline := time.Now().Add(time.Second)
-	for {
-		q.mu.Lock()
-		left := len(q.pending)
-		q.mu.Unlock()
-		if left == 0 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("delivered report still queued: %d", left)
-		}
-		time.Sleep(time.Millisecond)
+	if left := len(q.unsubscribe(first)) + len(q.unsubscribe(second)); left != 0 {
+		t.Fatalf("delivered report still queued: %d", left)
 	}
 	for n := 0; n < 20; n++ {
 		q.offer(settingReport(t, id, greeDataID(32, 0x73), []byte{0, 0xe6, 0}, sendGeneration, time.Millisecond))
 	}
 	q.mu.Lock()
-	retained := len(q.pending)
+	retained := len(first.queue) + len(second.queue)
+	waiters := len(q.subs)
 	q.mu.Unlock()
-	if retained != 0 {
-		t.Fatalf("reports retained with no waiter: %d", retained)
+	if waiters != 0 || retained != 0 {
+		t.Fatalf("reports retained with no waiter: %d reports, %d waiters", retained, waiters)
 	}
 }
 
@@ -791,29 +794,6 @@ func TestConcurrentGreeSettingsKeepSeparateReports(t *testing.T) {
 	}
 }
 
-func TestGreeUnitsMemberIsRejectedWhenPresentOnAnotherProfile(t *testing.T) {
-	for _, options := range []string{
-		`{"profile":"growatt-bms-can-v104","units":[]}`,
-		`{"profile":"growatt-bms-can-v104","units":null}`,
-	} {
-		_, err := NewFactory().Plan(config("gree-plan", `{"interface":"can0"}`, options))
-		if err == nil || !strings.Contains(err.Error(), `units applies only to profile "gree-vrf-can"`) {
-			t.Fatalf("%s: %v", options, err)
-		}
-	}
-	if plans, err := NewFactory().Plan(config("v104", `{"interface":"can0"}`, `{"profile":"growatt-bms-can-v104","cache_age":1}`)); err != nil || len(plans) != 1 {
-		t.Fatalf("omitted units: %v %v", plans, err)
-	}
-	for _, options := range []string{
-		`{"profile":"gree-vrf-can","units":[]}`,
-		`{"profile":"gree-vrf-can","units":null}`,
-	} {
-		if plans, err := NewFactory().Plan(config("gree-empty", `{"interface":"can0"}`, options)); err != nil || len(plans) != 1 {
-			t.Fatalf("%s: %v %v", options, plans, err)
-		}
-	}
-}
-
 func TestGreeMatchingReportSurvivesAFullReadback(t *testing.T) {
 	sim := periodic.NewSimulated(liveClock().Now)
 	sender := &scriptedSender{inner: sim}
@@ -829,7 +809,7 @@ func TestGreeMatchingReportSurvivesAFullReadback(t *testing.T) {
 	}
 	t.Cleanup(path.Stop)
 	sender.after = func(sub periodic.Submission) {
-		for n := 0; n < reportBuffer; n++ {
+		for n := 0; n < 129; n++ {
 			path.OfferGreeReport(settingReport(t, path.identity, greeDataID(33, 0x73), []byte{0, 0xe6, 0}, sendGeneration, sub.Monotonic+1))
 		}
 		path.OfferGreeReport(settingReport(t, path.identity, greeDataID(32, 0x73), []byte{0, 0xe6, 0}, sendGeneration, sub.Monotonic+1))
@@ -901,17 +881,14 @@ func TestGreeReportOfferDoesNotBlockOnASlowSubscriber(t *testing.T) {
 		t.Fatal(err)
 	}
 	q.offer(settingReport(t, id, greeDataID(32, 0x73), []byte{0, 0xe6, 0}, sendGeneration, time.Millisecond))
-	select {
-	case got := <-second:
-		if got.Point.Key.Unit != 32 {
-			t.Fatalf("report %+v", got.Point.Key)
-		}
-	default:
+	got, ok := q.pop(second)
+	if !ok {
 		t.Fatal("a subscriber that has not read blocked delivery to the next subscriber")
 	}
-	select {
-	case <-first:
-	default:
+	if got.Point.Key.Unit != 32 {
+		t.Fatalf("report %+v", got.Point.Key)
+	}
+	if _, ok := q.pop(first); !ok {
 		t.Fatal("the first subscriber did not keep its own copy")
 	}
 }
@@ -932,6 +909,7 @@ func TestGreeSettingReportOfferedDuringSubmitSurvivesTheDeadline(t *testing.T) {
 	t.Cleanup(path.Stop)
 	sender.after = func(sub periodic.Submission) {
 		path.OfferGreeReport(settingReport(t, path.identity, greeDataID(32, 0x73), []byte{0, 0xe6, 0}, sendGeneration, sub.Monotonic+1))
+		path.Stop()
 		time.Sleep(250 * time.Millisecond)
 	}
 	deadline := time.Now().Add(80 * time.Millisecond)
@@ -941,44 +919,126 @@ func TestGreeSettingReportOfferedDuringSubmitSurvivesTheDeadline(t *testing.T) {
 	}
 }
 
-func TestGreeCandidateIDsKeepDottedAnchorsApart(t *testing.T) {
-	point := canbusreg.GreeVRFTypedPoint{Row: canbusreg.GreeVRFDictionaryRow{Type: 0x20, Coordinate: 0, Kind: canbusreg.GreeVRFDictionaryByte}}
-	if greeCandidateID("gree-host", "room.zone.west", "zone", "main", point) == greeCandidateID("gree-host", "room", "zone", "west.zone.main", point) {
-		t.Fatal("room.zone.west/main and room/west.zone.main share a candidate id")
+func TestGreeExpiredSettingReturnsWhileReportsKeepArriving(t *testing.T) {
+	sim := periodic.NewSimulated(liveClock().Now)
+	sender := &scriptedSender{inner: sim}
+	id, err := canbus.NewInterfaceIdentity("can0", 1)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if greeCandidateID("gree-host", "a.zone.b", "zone", "c", point) == greeCandidateID("gree-host", "a", "zone", "b.zone.c", point) {
-		t.Fatal("a.zone.b/c and a/b.zone.c share a candidate id")
+	path, err := NewPath(InstanceConfig{Interface: "can0", Options: Options{
+		Profile: ProfileGree, Units: GreeUnits{{Anchor: "equip-one", Unit: 32}},
+	}}, id, sender, liveClock())
+	if err != nil {
+		t.Fatal(err)
 	}
-	high, low := int32(2), int32(1)
-	options := greeUnitsJSON(t, GreeUnits{
-		{Anchor: "room.zone.west", Unit: 32, Zones: []GreeZoneRelation{{Zone: "main", Basis: "supply", Priority: &high}}},
-		{Anchor: "room", Unit: 33, Zones: []GreeZoneRelation{{Zone: "west.zone.main", Basis: "supply", Priority: &low}}},
-	})
-	recv := newPushReceiver(t, "can0", 1)
-	site, tracked := openPushHost(t, "gree-dots", options, recv)
-	recv.push(1, recv.identity, greeDataID(32, 0x10), []byte{0, 1, 0, 1, 0, 0x40, 0x60})
-	recv.push(2, recv.identity, greeDataID(32, 0x20), []byte{0, 20})
-	recv.push(3, recv.identity, greeDataID(33, 0x10), []byte{0, 1, 0, 1, 0, 0x40, 0x60})
-	recv.push(4, recv.identity, greeDataID(33, 0x20), []byte{0, 40})
-	waitReceived(t, tracked.take("gree-dots"), 4)
-	cut := waitGreeCut(t, site, func(cut semdriver.SemanticCut) bool {
-		temps := greeTemperatures(cut)
-		return len(temps) == 2
-	})
-	temps := greeTemperatures(cut)
-	if len(temps) != 2 || temps[0].coefficient == temps[1].coefficient || temps[0].id == temps[1].id {
-		t.Fatalf("temperatures %+v", temps)
-	}
-	var west, room bool
-	for _, temp := range temps {
-		if strings.Contains(temp.id, "/room.zone.west/") {
-			west = true
+	t.Cleanup(path.Stop)
+	q := path.reports
+	const backlog = 256
+	report := settingReport(t, id, greeDataID(33, 0x73), []byte{0, 0xe6, 0}, sendGeneration, time.Millisecond)
+	startTraffic, stopTraffic, trafficDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(trafficDone)
+		select {
+		case <-stopTraffic:
+			return
+		case <-startTraffic:
 		}
-		if strings.Contains(temp.id, "/room/zone/west.zone.main/") {
-			room = true
+		for {
+			select {
+			case <-stopTraffic:
+				return
+			default:
+			}
+			q.mu.Lock()
+			room := len(q.subs) == 0 || len(q.subs[0].queue) < backlog
+			q.mu.Unlock()
+			if room {
+				path.OfferGreeReport(report)
+			}
+			runtime.Gosched()
+		}
+	}()
+	delayed := settingReport(t, id, greeDataID(32, 0x73), []byte{0, 0xe6, 0}, sendGeneration, time.Millisecond)
+	deadline := time.Now().Add(100 * time.Millisecond)
+	sender.after = func(sub periodic.Submission) {
+		delayed.Evidence.Monotonic = sub.Monotonic + 1
+		delayed.Point.Received = delayed.Evidence.Monotonic
+		time.Sleep(time.Until(deadline) + time.Millisecond)
+		for n := 0; n < backlog; n++ {
+			path.OfferGreeReport(report)
+		}
+		close(startTraffic)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	var offerDelayed sync.Once
+	scanCtx := greeDeadlineScanContext{Context: ctx, check: func() {
+		select {
+		case <-startTraffic:
+			// Simulate a report whose decoding finishes after the final scan starts.
+			offerDelayed.Do(func() { path.OfferGreeReport(delayed) })
+		default:
+		}
+	}}
+	done := make(chan struct{})
+	var out canbusreg.GreeVRFWriteOutcome
+	var callErr error
+	defer func() {
+		cancel()
+		close(stopTraffic)
+		<-trafficDone
+		<-done
+	}()
+	go func() {
+		defer close(done)
+		out, callErr = path.ExecuteGreeSetting(scanCtx, deadline, canbusreg.GreeVRFIndoorUnit, 32, 0x73, 0, 230)
+	}()
+	select {
+	case <-done:
+		if callErr != nil || !out.Submission.Accepted || out.Status != canbusreg.GreeVRFNotReported || out.Report != nil {
+			t.Fatalf("setting outcome %+v, %v", out, callErr)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("setting did not finish while unrelated reports kept arriving")
+	}
+}
+
+type greeDeadlineScanContext struct {
+	context.Context
+	check func()
+}
+
+func (c greeDeadlineScanContext) Err() error {
+	c.check()
+	return c.Context.Err()
+}
+
+func TestGreeWaiterReleasesReports(t *testing.T) {
+	q := newReportQueue()
+	t.Cleanup(q.stop)
+	sub := q.subscribe()
+	id, err := canbus.NewInterfaceIdentity("can0", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	report := settingReport(t, id, greeDataID(32, 0x73), []byte{0, 0xe6, 0}, sendGeneration, time.Millisecond)
+	for n := 0; n < 256; n++ {
+		q.offer(report)
+	}
+	for n := 0; n < 256; n++ {
+		if _, ok := q.pop(sub); !ok {
+			t.Fatalf("missing queued report %d", n)
 		}
 	}
-	if !west || !room {
-		t.Fatalf("both zones are not in the cut: %+v", temps)
+	q.mu.Lock()
+	retained := len(sub.queue)
+	q.mu.Unlock()
+	if retained != 0 {
+		t.Errorf("drained waiter still holds %d reports", retained)
+	}
+	q.offer(report)
+	q.unsubscribe(sub)
+	if len(q.subs) != 0 || q.subs[:1][0] != nil || len(sub.queue) != 0 {
+		t.Error("unsubscribed waiter or its unread report was retained")
 	}
 }

@@ -46,8 +46,8 @@ type greeTouch struct {
 	key, anchor string
 	evidence    canbusreg.Evidence
 	point       canbusreg.GreeVRFTypedPoint
-	// cause is a second observation the candidate cites. hasCause is set when a
-	// cleared power bit forces the retained mode to off.
+	// cause is a second observation the candidate cites. hasCause is set when
+	// the power frame is part of the mode's evidence.
 	cause    canbusreg.Evidence
 	hasCause bool
 }
@@ -232,8 +232,11 @@ func greeFragmentCovers(evidence canbusreg.Evidence, point canbusreg.GreeVRFType
 
 // includeRetainedMode adds the retained indoor mode when this fragment covers
 // its power bit. The mode keeps the evidence of the frame that observed it.
-// A cleared power bit is the observation that publishes off, so that result
-// also cites this frame. The retained mode record itself stays unchanged.
+// The power frame is what makes that retained mode publishable, so the
+// candidate also cites this frame, whether the bit is on or clear. The
+// mode's own evidence stays the mode frame. The power citation is stored on
+// the retained record: a later identity replay reads h.seen, and a citation
+// kept only on the fresh copy would be dropped.
 func (h *greeHold) includeRetainedMode(anchor string, family canbusreg.GreeVRFIdentifierFamily, evidence canbusreg.Evidence, fresh []greeTouch) []greeTouch {
 	power := canbusreg.GreeVRFTypedPoint{Row: canbusreg.GreeVRFDictionaryRow{Coordinate: 0, Width: 1, Kind: canbusreg.GreeVRFDictionaryBit}}
 	if !greeFragmentCovers(evidence, power, true) {
@@ -257,9 +260,10 @@ func (h *greeHold) includeRetainedMode(anchor string, family canbusreg.GreeVRFId
 			return fresh
 		}
 	}
-	if cause, off := clearedPowerCause(fresh, evidence); off {
+	if cause, ok := powerFrameCause(fresh, evidence); ok {
 		mode.hasCause = true
 		mode.cause = cause
+		h.seen[mode.key] = mode
 	}
 	return append(fresh, mode)
 }
@@ -282,16 +286,16 @@ func clearedPowerEvidence(seen map[string]greeTouch, anchor string, family canbu
 	return canbusreg.Evidence{}, false
 }
 
-// clearedPowerCause reports the power frame when this fragment's indoor power
-// bit is present and clear. The mode frame does not carry that state.
-func clearedPowerCause(fresh []greeTouch, evidence canbusreg.Evidence) (canbusreg.Evidence, bool) {
+// powerFrameCause reports this fragment when it carries the indoor power bit.
+// The mode frame does not carry that state, so a mode published from it cites
+// this frame. A clear bit and a set bit are both that observation.
+func powerFrameCause(fresh []greeTouch, evidence canbusreg.Evidence) (canbusreg.Evidence, bool) {
 	for _, item := range fresh {
 		point := item.point
 		if point.Key.Type != 0x1f || point.Row.Kind != canbusreg.GreeVRFDictionaryBit || point.Row.Coordinate != 0 || !point.Present {
 			continue
 		}
-		on, ok := point.Value.Bits[0]
-		if !ok || on {
+		if _, ok := point.Value.Bits[0]; !ok {
 			return canbusreg.Evidence{}, false
 		}
 		return evidence, true
@@ -441,8 +445,16 @@ func (i *instance) admitGree(out map[string]roweval.Evaluation, item greeTouch, 
 	if item.hasCause {
 		ref := frameEvidence(item.cause.RawRecord[:])
 		tpl.Evidence = append(tpl.Evidence, ref)
+		// A candidate admits its evidence set only in canonical digest order.
+		if len(tpl.Evidence) == 2 && tpl.Evidence[1].Digest < tpl.Evidence[0].Digest {
+			tpl.Evidence[0], tpl.Evidence[1] = tpl.Evidence[1], tpl.Evidence[0]
+		}
 		origin := append([]semreg.EvidenceRef(nil), tpl.Origin.Evidence...)
-		tpl.Origin.Evidence = append(origin, ref)
+		origin = append(origin, ref)
+		if len(origin) == 2 && origin[1].Digest < origin[0].Digest {
+			origin[0], origin[1] = origin[1], origin[0]
+		}
+		tpl.Origin.Evidence = origin
 	}
 	in.Template = tpl
 	result, err := gree.Evaluate(point, in)

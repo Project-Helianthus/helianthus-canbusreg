@@ -449,18 +449,40 @@ func (p *Path) SendSetTemperature(zone semdriver.NodeRef, argument semreg.Quanti
 	return gree.SendTemperature(zone, owner, targets, argument, limits, p.sendGree)
 }
 
+// errGreeSettingObserved returns control from the executor after the report
+// queue has already determined the accepted submission's readback outcome.
+var errGreeSettingObserved = errors.New("gree setting readback observed")
+
 // ExecuteGreeSetting submits one addressed setting with the caller's deadline
 // and waits on the report queue installed before any send. The deadline is
 // converted with the transport receive clock. A missing or expired deadline
-// sends nothing.
+// sends nothing. A matching report offered before submit returns stays
+// available for readback even if the deadline passes during submit.
 func (p *Path) ExecuteGreeSetting(ctx context.Context, deadline time.Time, class canbusreg.GreeVRFDeviceClass, unit, typ uint8, coordinate, raw uint16) (canbusreg.GreeVRFWriteOutcome, error) {
 	if err := p.greeSettingRefused(unit); err != nil {
 		return canbusreg.GreeVRFWriteOutcome{}, err
 	}
-	reports := p.reports.subscribe()
-	defer p.reports.unsubscribe(reports)
+	sub := p.reports.subscribe()
+	defer p.reports.unsubscribe(sub)
 	call := gree.SettingCall{Setting: p.settingFrom(class, unit, typ, coordinate, raw), Deadline: deadline}
-	return call.Execute(ctx, reports, p.submitSetting, receiver.MonotonicAt)
+	var observed canbusreg.GreeVRFWriteOutcome
+	submit := func(callCtx context.Context, cmd canbusreg.GreeVRFCommand) (canbusreg.GreeVRFSubmission, error) {
+		submission, err := p.submitSetting(callCtx, cmd)
+		if err != nil || !submission.Accepted {
+			return submission, err
+		}
+		var waitErr error
+		observed, waitErr = p.reports.await(ctx, callCtx, sub, call.Setting, submission, receiver.MonotonicAt(deadline))
+		if waitErr != nil {
+			return submission, waitErr
+		}
+		return submission, errGreeSettingObserved
+	}
+	out, err := call.Execute(ctx, make(chan canbusreg.GreeVRFSettingReport), submit, receiver.MonotonicAt)
+	if errors.Is(err, errGreeSettingObserved) {
+		return observed, nil
+	}
+	return out, err
 }
 func (p *Path) settingFrom(class canbusreg.GreeVRFDeviceClass, unit, typ uint8, coordinate, raw uint16) canbusreg.GreeVRFAddressedSetting {
 	return canbusreg.GreeVRFAddressedSetting{
@@ -737,12 +759,11 @@ func (p *Path) invokeGreeProperty(row gree.CommandRow, args commandArguments) ([
 	if args.Value == nil {
 		return nil, errors.New("property requires a value")
 	}
-	value := *args.Value
-	var seed uint32
-	if args.Seed != nil {
-		seed = *args.Seed
+	if args.Seed == nil {
+		return nil, errors.New("property requires a seed")
 	}
-	if err := p.SendGreeProperty(*row.Property, seed, byteOf(args.Unit), value); err != nil {
+	value := *args.Value
+	if err := p.SendGreeProperty(*row.Property, *args.Seed, byteOf(args.Unit), value); err != nil {
 		return nil, err
 	}
 	return resultOf(periodic.Submission{Accepted: true}, "")

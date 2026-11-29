@@ -1,10 +1,14 @@
 package driver
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
+	"slices"
 	"sync"
+	"time"
 
 	"github.com/Project-Helianthus/helianthus-canbus"
 
@@ -38,12 +42,16 @@ type GreeUnit struct {
 type GreeUnits []GreeUnit
 
 // Validate rejects an entry without an anchor, a repeated anchor, a repeated
-// coordinate, and a relation without a zone or a basis.
+// coordinate, a coordinate outside the seven-bit unit field, and a relation
+// without a zone or a basis.
 func (u GreeUnits) Validate() error {
 	anchors, coords := map[string]bool{}, map[uint8]string{}
 	for _, unit := range u {
 		if !identityPart.MatchString(unit.Anchor) {
 			return fmt.Errorf("gree unit anchor %q is not a valid token", unit.Anchor)
+		}
+		if unit.Unit > 0x7f {
+			return fmt.Errorf("gree unit %q coordinate %d does not fit the seven-bit unit field", unit.Anchor, unit.Unit)
 		}
 		if anchors[unit.Anchor] {
 			return fmt.Errorf("gree unit anchor %q is configured twice", unit.Anchor)
@@ -186,164 +194,126 @@ func (u GreeUnits) Priority(anchor, zone string) (*int32, bool) {
 	return nil, false
 }
 
-// reportBuffer is the burst of unrelated reports one full readback offers
-// before the matching report. reportSlots is the capacity of that waiter's
-// channel. offer copies a report into the channel before it returns. The
-// setting readback counts len(channel) once when submit returns after the
-// deadline, so a report left only on a side queue is invisible. The capacity
-// therefore holds that whole burst and the matching report together. Reports
-// past the capacity stay on that waiter and move onto the channel as it
-// drains, so a full waiter neither blocks another call nor drops a report.
-const reportBuffer = 64
-
-const reportSlots = reportBuffer * 2
-
-// reportSub is one setting call's copy of the readback stream.
-// pending is that waiter's overflow. pumping is set while a goroutine moves
-// pending onto ch; the move does not hold the queue lock.
+// reportSub holds one setting call's readback backlog and a wake-up signal.
 type reportSub struct {
-	ch      chan canbusreg.GreeVRFSettingReport
-	pending []canbusreg.GreeVRFSettingReport
-	pumping bool
-	gone    chan struct{}
-	closed  bool
+	queue  []canbusreg.GreeVRFSettingReport
+	notify chan struct{}
 }
 
-// reportQueue keeps setting reports only while at least one setting call is
-// waiting. Each waiter has its own buffer, so a report offered during submit
-// is already readable when submit returns, and one waiter cannot block another.
-// pending is the undelivered backlog; delivery is per waiter, so it stays empty.
+// reportQueue delivers reports to active setting calls. Each call owns its
+// subscription, so stopping delivery leaves its existing backlog available.
 type reportQueue struct {
-	mu      sync.Mutex
-	pending []canbusreg.GreeVRFSettingReport
-	subs    []*reportSub
-	closed  bool
+	mu     sync.Mutex
+	subs   []*reportSub
+	closed bool
 }
 
 func newReportQueue() *reportQueue {
 	return &reportQueue{}
 }
 
-func (q *reportQueue) subscribe() chan canbusreg.GreeVRFSettingReport {
-	sub := &reportSub{ch: make(chan canbusreg.GreeVRFSettingReport, reportSlots), gone: make(chan struct{})}
+func (q *reportQueue) subscribe() *reportSub {
+	sub := &reportSub{notify: make(chan struct{}, 1)}
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if q.closed {
-		q.closeGone(sub)
-		close(sub.ch)
-		return sub.ch
+	if !q.closed {
+		q.subs = append(q.subs, sub)
 	}
-	q.subs = append(q.subs, sub)
-	return sub.ch
+	return sub
 }
 
-func (q *reportQueue) unsubscribe(ch chan canbusreg.GreeVRFSettingReport) {
-	if q == nil || ch == nil {
-		return
-	}
+// unsubscribe stops delivery and takes ownership of the remaining backlog.
+func (q *reportQueue) unsubscribe(sub *reportSub) []canbusreg.GreeVRFSettingReport {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	for i, sub := range q.subs {
-		if sub.ch != ch {
-			continue
-		}
-		q.subs = append(q.subs[:i], q.subs[i+1:]...)
-		q.closeGone(sub)
-		return
+	if i := slices.Index(q.subs, sub); i >= 0 {
+		q.subs = slices.Delete(q.subs, i, i+1)
 	}
+	backlog := sub.queue
+	sub.queue = nil
+	return backlog
 }
 
 func (q *reportQueue) offer(report canbusreg.GreeVRFSettingReport) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if q.closed || len(q.subs) == 0 {
-		return
-	}
 	for _, sub := range q.subs {
-		q.enqueue(sub, report)
-	}
-}
-
-// enqueue gives one waiter its own copy. A channel that still has room receives
-// the report before offer returns. A full channel keeps the report on that
-// waiter and does not wait for the waiter to read.
-func (q *reportQueue) enqueue(sub *reportSub, report canbusreg.GreeVRFSettingReport) {
-	select {
-	case <-sub.gone:
-		return
-	default:
-	}
-	if len(sub.pending) > 0 {
-		sub.pending = append(sub.pending, report)
-		q.startPump(sub)
-		return
-	}
-	select {
-	case sub.ch <- report:
-	default:
-		sub.pending = append(sub.pending, report)
-		q.startPump(sub)
-	}
-}
-
-func (q *reportQueue) startPump(sub *reportSub) {
-	if sub.pumping {
-		return
-	}
-	sub.pumping = true
-	go q.pump(sub)
-}
-
-func (q *reportQueue) pump(sub *reportSub) {
-	for {
-		q.mu.Lock()
-		if sub.closed || len(sub.pending) == 0 {
-			sub.pumping = false
-			q.mu.Unlock()
-			return
-		}
-		report := sub.pending[0]
-		q.mu.Unlock()
-		select {
-		case <-sub.gone:
-			q.mu.Lock()
-			sub.pumping = false
-			q.mu.Unlock()
-			return
-		case sub.ch <- report:
-			q.mu.Lock()
-			if len(sub.pending) > 0 {
-				sub.pending = sub.pending[1:]
+		if len(sub.queue) == 0 {
+			select {
+			case sub.notify <- struct{}{}:
+			default:
 			}
-			q.mu.Unlock()
 		}
+		sub.queue = append(sub.queue, report)
 	}
 }
 
 func (q *reportQueue) stop() {
-	if q == nil {
-		return
-	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if q.closed {
-		return
-	}
 	q.closed = true
-	q.pending = nil
-	subs := q.subs
 	q.subs = nil
-	for _, sub := range subs {
-		q.closeGone(sub)
-	}
 }
 
-func (q *reportQueue) closeGone(sub *reportSub) {
-	if sub == nil || sub.closed {
-		return
+// await matches reports using their original receipt offsets. After expiry it
+// scans only the backlog detached from the subscription.
+func (q *reportQueue) await(parent, call context.Context, sub *reportSub, setting canbusreg.GreeVRFAddressedSetting, submission canbusreg.GreeVRFSubmission, limit time.Duration) (canbusreg.GreeVRFWriteOutcome, error) {
+	out := canbusreg.GreeVRFWriteOutcome{Submission: submission}
+	_, point, ok := canbusreg.EncodeGreeVRFAddressedWrite(setting)
+	if !ok {
+		return out, errors.New("invalid gree VRF addressed setting")
 	}
-	sub.closed = true
-	close(sub.gone)
+	raw := point.Value.Raw
+	key := setting.Key
+	key.Family = canbusreg.GreeVRFData
+	match := func(report canbusreg.GreeVRFSettingReport) bool {
+		got := report.Point
+		if submission.Monotonic <= 0 || got.Received <= submission.Monotonic || got.Received > limit ||
+			report.Generation != setting.Generation || got.Key != key || got.Row.Coordinate != setting.Coordinate ||
+			!got.Present || !bytes.Equal(got.Value.Raw, raw) {
+			return false
+		}
+		copied := report
+		out.Status, out.Report = canbusreg.GreeVRFReported, &copied
+		return true
+	}
+	for call.Err() == nil {
+		if report, ok := q.pop(sub); ok {
+			if match(report) {
+				return out, nil
+			}
+			continue
+		}
+		select {
+		case <-sub.notify:
+		case <-call.Done():
+		}
+	}
+	for _, report := range q.unsubscribe(sub) {
+		if err := parent.Err(); err != nil {
+			return out, err
+		}
+		if match(report) {
+			return out, nil
+		}
+	}
+	if err := parent.Err(); err != nil {
+		return out, err
+	}
+	out.Status = canbusreg.GreeVRFNotReported
+	return out, nil
+}
+
+func (q *reportQueue) pop(sub *reportSub) (canbusreg.GreeVRFSettingReport, bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if len(sub.queue) == 0 {
+		return canbusreg.GreeVRFSettingReport{}, false
+	}
+	report := sub.queue[0]
+	sub.queue[0] = canbusreg.GreeVRFSettingReport{}
+	sub.queue = sub.queue[1:]
+	return report, true
 }
 
 func (p *Path) greeUnitAdmitted(unit byte) error {

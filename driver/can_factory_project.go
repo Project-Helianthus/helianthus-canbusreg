@@ -451,18 +451,30 @@ func linkObservation(entry LINKEntry, in canbusreg.LINKInput, ctx associationCon
 	}
 }
 
-// markInvalidDisposition records a reason on a native word whose disposition is
-// invalid. The fine evaluator sets that disposition and leaves the reason empty,
+// markInvalidDisposition records a reason on a fine word the summary decoder
+// refused. The evaluator copies that refusal onto the disposition and leaves
+// the reason empty. An empty reason publishes the raw word as a good reading,
 // and the namespace retains the last accepted value only when a reason is set.
+// absent, invalid, unsupported, stale and conflict are refusals. A raw or
+// accepted word is not.
 func markInvalidDisposition(rows map[string]roweval.Evaluation) {
 	for id, ev := range rows {
-		if ev.Native == nil || ev.Native.Reason != "" || ev.Native.Disposition != "invalid" {
+		if ev.Native == nil || ev.Native.Reason != "" || !rejectedFineDisposition(ev.Native.Disposition) {
 			continue
 		}
 		native := *ev.Native
-		native.Reason = "invalid"
+		native.Reason = roweval.Reason(native.Disposition)
 		ev.Native = &native
 		rows[id] = ev
+	}
+}
+
+func rejectedFineDisposition(disposition string) bool {
+	switch disposition {
+	case "absent", "invalid", "unsupported", "stale", "conflict":
+		return true
+	default:
+		return false
 	}
 }
 

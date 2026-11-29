@@ -102,6 +102,13 @@ func acceptedContext() string {
 		vectorText(2, true, acceptedGates()), vectorText(2, true, acceptedGates()))
 }
 
+func summaryGateContext(maximumStatus string) string {
+	rest := gateText(true, true, "", "0s")
+	sensors := vectorText(2, true, fourGates(gateText(true, false, maximumStatus, "0s"), rest, rest, rest))
+	return contextText(1, 0, 0, 0, false, false, false, true, true, true, false, "0s",
+		vectorText(2, true, acceptedGates()), sensors)
+}
+
 func withheldContext() string {
 	g := gateText(true, false, "absent", "0s")
 	absent := fourGates(g, g, g, g)
@@ -568,6 +575,62 @@ func TestLinkInvalidMaximumKeepsAcceptedTemperature(t *testing.T) {
 	if len(docs) != 2 || docs[1].Identifier != 0x1862F402 || len(docs[1].Data) < 2 || docs[1].Data[0] != 255 || docs[1].Data[1] != 255 {
 		t.Fatalf("raw documents %+v", docs)
 	}
+}
+
+func TestLinkStaleMaximumIsNotAGoodReading(t *testing.T) {
+	// temperature_valid stays true. The maximum gate is a refusal and the
+	// 1862 maximum word is 0x0230, the raw code 560. The fine evaluator keeps
+	// that code and copies the gate status onto the disposition without a
+	// reason, which publishes 560 as a good reading. Each refusal is invalid
+	// instead. The minimum word on the same frame stays the accepted 25 C.
+	// After an accepted maximum, a stale gate keeps that temperature and its
+	// receipt rather than replacing them with 560.
+	sources := `[{"pcs_flavor":"pcs-standard","project_code":"QAAA","release":"0011","direction":"module-to-coordinator","scope":"local","bank":"ordinary","endpoint":"02","route_set":true,"destination":244,"source":2,"epoch":7}]`
+	const local = "growatt.bms.link.1862.maximum.02"
+	frame := []byte{0x30, 0x02, 0x08, 0x02, 0x1c, 0x02, 0x00, 0x00}
+	text := func(body readingBody) string {
+		if body.Value == nil {
+			return ""
+		}
+		return *body.Value
+	}
+	for _, status := range []string{"stale", "absent", "unsupported", "conflict"} {
+		t.Run(status, func(t *testing.T) {
+			inst, reg := registerPlanned(t, "link-gate-"+status, "can0", linkOptions(sources, "["+summaryGateContext(status)+"]"))
+			inst.observeNamespace(nsEvidence(t, "can0", 1, 1, 4*time.Millisecond, 0x1862F402, true, frame))
+			got := readReading(t, reg, local)
+			if got.Validity != "invalid" {
+				t.Fatalf("%s maximum value %s unit %s validity %s, want a rejection of raw code 560", status, text(got), got.Unit, got.Validity)
+			}
+			minimum := readReading(t, reg, "growatt.bms.link.1862.minimum.02")
+			if text(minimum) != "25" || minimum.Unit != "C" || minimum.Validity != "good" {
+				t.Fatalf("%s minimum value %s unit %s validity %s", status, text(minimum), minimum.Unit, minimum.Validity)
+			}
+			reserved := readReading(t, reg, "growatt.bms.link.1862.reserved.02")
+			if text(reserved) != "0" || reserved.Validity != "good" {
+				t.Fatalf("%s reserved value %s validity %s", status, text(reserved), reserved.Validity)
+			}
+		})
+	}
+	t.Run("keeps-accepted", func(t *testing.T) {
+		inst, reg := registerPlanned(t, "link-stale-after-good", "can0", linkOptions(sources, "["+acceptedContext()+"]"))
+		inst.observeNamespace(nsEvidence(t, "can0", 1, 1, 4*time.Millisecond, 0x1862F402, true, frame))
+		first := readReading(t, reg, local)
+		if text(first) != "3e1" || first.Unit != "C" || first.Validity != "good" || first.ReceivedAt != "4000000" {
+			t.Fatalf("accepted maximum value %s unit %s validity %s received %s", text(first), first.Unit, first.Validity, first.ReceivedAt)
+		}
+		inst.config.Context[0].Sensors.Gates[0].Status = "stale"
+		inst.config.Context[0].Sensors.Gates[0].Valid = false
+		inst.observeNamespace(nsEvidence(t, "can0", 1, 2, 9*time.Millisecond, 0x1862F402, true, frame))
+		kept := readReading(t, reg, local)
+		if text(kept) != "3e1" || kept.Unit != "C" || kept.Validity != "invalid" || kept.ReceivedAt != first.ReceivedAt {
+			t.Fatalf("stale maximum value %s unit %s validity %s received %s", text(kept), kept.Unit, kept.Validity, kept.ReceivedAt)
+		}
+		minimum := readReading(t, reg, "growatt.bms.link.1862.minimum.02")
+		if text(minimum) != "25" || minimum.Unit != "C" || minimum.Validity != "good" || minimum.ReceivedAt != "9000000" {
+			t.Fatalf("minimum value %s unit %s validity %s received %s", text(minimum), minimum.Unit, minimum.Validity, minimum.ReceivedAt)
+		}
+	})
 }
 
 func linkEval(t *testing.T, inst *instance, id uint32, payload []byte) map[string]roweval.Evaluation {

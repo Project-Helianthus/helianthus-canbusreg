@@ -25,6 +25,7 @@ import (
 type fakeReceiver struct {
 	identity canbus.InterfaceIdentity
 	records  chan receiver.Record
+	failures chan error
 	mu       sync.Mutex
 	closed   int
 }
@@ -35,7 +36,7 @@ func newFakeReceiver(t *testing.T, name string, index int) *fakeReceiver {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &fakeReceiver{identity: identity, records: make(chan receiver.Record, 64)}
+	return &fakeReceiver{identity: identity, records: make(chan receiver.Record, 64), failures: make(chan error, 1)}
 }
 
 func (r *fakeReceiver) Identity() canbus.InterfaceIdentity { return r.identity }
@@ -44,6 +45,8 @@ func (r *fakeReceiver) Receive(ctx context.Context) (receiver.Record, error) {
 	select {
 	case rec := <-r.records:
 		return rec, nil
+	case err := <-r.failures:
+		return receiver.Record{}, err
 	case <-ctx.Done():
 		return receiver.Record{}, ctx.Err()
 	}

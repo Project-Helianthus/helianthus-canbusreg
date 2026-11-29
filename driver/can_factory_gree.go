@@ -38,12 +38,16 @@ type GreeUnit struct {
 type GreeUnits []GreeUnit
 
 // Validate rejects an entry without an anchor, a repeated anchor, a repeated
-// coordinate, and a relation without a zone or a basis.
+// coordinate, a coordinate outside the seven-bit unit field, and a relation
+// without a zone or a basis.
 func (u GreeUnits) Validate() error {
 	anchors, coords := map[string]bool{}, map[uint8]string{}
 	for _, unit := range u {
 		if !identityPart.MatchString(unit.Anchor) {
 			return fmt.Errorf("gree unit anchor %q is not a valid token", unit.Anchor)
+		}
+		if unit.Unit > 0x7f {
+			return fmt.Errorf("gree unit %q coordinate %d does not fit the seven-bit unit field", unit.Anchor, unit.Unit)
 		}
 		if anchors[unit.Anchor] {
 			return fmt.Errorf("gree unit anchor %q is configured twice", unit.Anchor)
@@ -186,17 +190,17 @@ func (u GreeUnits) Priority(anchor, zone string) (*int32, bool) {
 	return nil, false
 }
 
-// reportBuffer is the burst of unrelated reports one full readback offers
-// before the matching report. reportSlots is the capacity of that waiter's
-// channel. offer copies a report into the channel before it returns. The
-// setting readback counts len(channel) once when submit returns after the
-// deadline, so a report left only on a side queue is invisible. The capacity
-// therefore holds that whole burst and the matching report together. Reports
-// past the capacity stay on that waiter and move onto the channel as it
-// drains, so a full waiter neither blocks another call nor drops a report.
-const reportBuffer = 64
+// reportSlots is the burst of unrelated reports one full readback offers
+// before the matching report. offer copies a report into the channel before
+// it returns. The setting readback counts len(channel) once when submit
+// returns after the deadline, so a report left only on the overflow is not
+// in that count. reportCapacity therefore holds the burst and the matching
+// report together. Reports past that capacity stay on that waiter and move
+// onto the channel as it drains, so a full waiter neither blocks another
+// call nor drops a report.
+const reportSlots = 128
 
-const reportSlots = reportBuffer * 2
+const reportCapacity = reportSlots + 1
 
 // reportSub is one setting call's copy of the readback stream.
 // pending is that waiter's overflow. pumping is set while a goroutine moves
@@ -225,7 +229,7 @@ func newReportQueue() *reportQueue {
 }
 
 func (q *reportQueue) subscribe() chan canbusreg.GreeVRFSettingReport {
-	sub := &reportSub{ch: make(chan canbusreg.GreeVRFSettingReport, reportSlots), gone: make(chan struct{})}
+	sub := &reportSub{ch: make(chan canbusreg.GreeVRFSettingReport, reportCapacity), gone: make(chan struct{})}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.closed {

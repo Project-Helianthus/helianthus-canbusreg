@@ -737,12 +737,11 @@ func (p *Path) invokeGreeProperty(row gree.CommandRow, args commandArguments) ([
 	if args.Value == nil {
 		return nil, errors.New("property requires a value")
 	}
-	value := *args.Value
-	var seed uint32
-	if args.Seed != nil {
-		seed = *args.Seed
+	if args.Seed == nil {
+		return nil, errors.New("property requires a seed")
 	}
-	if err := p.SendGreeProperty(*row.Property, seed, byteOf(args.Unit), value); err != nil {
+	value := *args.Value
+	if err := p.SendGreeProperty(*row.Property, *args.Seed, byteOf(args.Unit), value); err != nil {
 		return nil, err
 	}
 	return resultOf(periodic.Submission{Accepted: true}, "")

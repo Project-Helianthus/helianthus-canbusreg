@@ -201,6 +201,62 @@ func TestGreePropertyOmitsValueSendsNothing(t *testing.T) {
 	}
 }
 
+func TestGreePropertyOmitsSeedSendsNothing(t *testing.T) {
+	recv := newFakeReceiver(t, "can0", 1)
+	factory := factoryWith(recv, nil)
+	bus, err := replay.NewBus(func() time.Duration { return time.Millisecond })
+	if err != nil {
+		t.Fatal(err)
+	}
+	factory.write = func(string) (periodic.Sender, error) { return bus, nil }
+	raw, err := json.Marshal(Options{Profile: ProfileGree, Units: GreeUnits{
+		{Anchor: "equip-one", Unit: 32},
+		{Anchor: "equip-two", Unit: 33},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst := startedInstance(t, factory, config("gree-send", `{"interface":"can0"}`, string(raw)))
+	unit32, unit33 := uint8(32), uint8(33)
+	value1, value2 := uint16(1), uint16(2)
+	zero, stated := uint32(0), uint32(0x1C800000)
+	body, err := json.Marshal(commandArguments{Unit: &unit32, Value: &value1, Seed: &zero})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err, handled := inst.send.invokeNamed(context.Background(), "property.0b", body)
+	frames := bus.Frames()
+	if !handled || err != nil || len(frames) != 1 || frames[0].Frame.ID().Value() != 0x1fd071 || len(frames[0].Frame.Data()) != 3 || frames[0].Frame.Data()[0] != 0 || frames[0].Frame.Data()[1] != 1 || frames[0].Frame.Data()[2] != 1 {
+		t.Fatalf("explicit zero seed handled %v err %v frames %+v", handled, err, frames)
+	}
+	body, err = json.Marshal(commandArguments{Unit: &unit33, Value: &value2, Seed: &stated})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err, handled = inst.send.invokeNamed(context.Background(), "property.0b", body)
+	frames = bus.Frames()
+	if !handled || err != nil || len(frames) != 2 || frames[1].Frame.ID().Value() != 0x1c9fd0f1 || len(frames[1].Frame.Data()) != 3 || frames[1].Frame.Data()[0] != 0 || frames[1].Frame.Data()[1] != 1 || frames[1].Frame.Data()[2] != 2 {
+		t.Fatalf("explicit seed handled %v err %v frames %+v", handled, err, frames)
+	}
+	before := len(bus.Frames())
+	body, err = json.Marshal(commandArguments{Unit: &unit32, Value: &value1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err, handled = inst.send.invokeNamed(context.Background(), "property.0b", body)
+	if !handled || err == nil || len(bus.Frames()) != before {
+		t.Fatalf("omitted seed unit 32 value 1 handled %v err %v frames %d", handled, err, len(bus.Frames())-before)
+	}
+	body, err = json.Marshal(commandArguments{Unit: &unit33, Value: &value2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err, handled = inst.send.invokeNamed(context.Background(), "property.0b", body)
+	if !handled || err == nil || len(bus.Frames()) != before {
+		t.Fatalf("omitted seed unit 33 value 2 handled %v err %v frames %d", handled, err, len(bus.Frames())-before)
+	}
+}
+
 func TestGreeSettingOmitsValueSendsNothing(t *testing.T) {
 	recv := newFakeReceiver(t, "can0", 1)
 	factory := factoryWith(recv, nil)
@@ -496,10 +552,14 @@ func TestIdleGreeReportsDoNotAccumulate(t *testing.T) {
 		t.Fatal("writer-backed instance has no report queue")
 	}
 	inst.send.reports.mu.Lock()
-	retained := len(inst.send.reports.pending)
+	retained := 0
+	for _, sub := range inst.send.reports.subs {
+		retained += len(sub.pending) + len(sub.ch)
+	}
+	waiters := len(inst.send.reports.subs)
 	inst.send.reports.mu.Unlock()
-	if retained != 0 {
-		t.Fatalf("idle setting reports retained %d", retained)
+	if waiters != 0 || retained != 0 {
+		t.Fatalf("idle setting reports retained %d on %d waiters", retained, waiters)
 	}
 }
 
@@ -615,14 +675,31 @@ func TestGreePowerReevaluatesRetainedMode(t *testing.T) {
 	if got := greeFact(early, "thermal.mode.terminal_unit"); got != nil {
 		t.Fatalf("mode published before power: %s", greeSymbol(got))
 	}
-	inst.retainGree(greeFrame(t, 3, 3*time.Millisecond, greeDataID(32, 0x1f), []byte{0, 1}))
+	on := greeFrame(t, 3, 3*time.Millisecond, greeDataID(32, 0x1f), []byte{0, 1})
+	inst.retainGree(on)
 	powered, err := inst.greeEvaluations()
 	if err != nil {
 		t.Fatal(err)
 	}
 	cool := greeFact(powered, "thermal.mode.terminal_unit")
 	modeDigest := frameEvidence(mode.RawRecord[:]).Digest
-	if cool == nil || greeSymbol(cool) != "thermal.mode.terminal_unit.cool" || string(cool.Times.ReceiptMonotonic.Nanoseconds) != strconv.FormatInt(modeAt.Nanoseconds(), 10) || len(cool.Evidence) != 1 || cool.Evidence[0].Digest != modeDigest {
+	onDigest := frameEvidence(on.RawRecord[:]).Digest
+	citesMode, citesOn := false, false
+	citesModeOrigin, citesOnOrigin := false, false
+	ordered, originOrdered := false, false
+	if cool != nil {
+		for _, ref := range cool.Evidence {
+			citesMode = citesMode || ref.Digest == modeDigest
+			citesOn = citesOn || ref.Digest == onDigest
+		}
+		for _, ref := range cool.Origin.Evidence {
+			citesModeOrigin = citesModeOrigin || ref.Digest == modeDigest
+			citesOnOrigin = citesOnOrigin || ref.Digest == onDigest
+		}
+		ordered = len(cool.Evidence) == 2 && cool.Evidence[0].Digest < cool.Evidence[1].Digest
+		originOrdered = len(cool.Origin.Evidence) == 2 && cool.Origin.Evidence[0].Digest < cool.Origin.Evidence[1].Digest
+	}
+	if cool == nil || greeSymbol(cool) != "thermal.mode.terminal_unit.cool" || string(cool.Times.ReceiptMonotonic.Nanoseconds) != strconv.FormatInt(modeAt.Nanoseconds(), 10) || !citesMode || !citesOn || !citesModeOrigin || !citesOnOrigin || !ordered || !originOrdered {
 		t.Fatalf("powered mode %+v symbol %s", cool, greeSymbol(cool))
 	}
 	off := greeFrame(t, 4, 4*time.Millisecond, greeDataID(32, 0x1f), []byte{0, 0})
@@ -791,6 +868,34 @@ func TestConcurrentGreeSettingsKeepSeparateReports(t *testing.T) {
 	}
 }
 
+func TestGreePlanningRejectsUnitOutsideTheField(t *testing.T) {
+	for _, tc := range []struct {
+		anchor string
+		unit   uint8
+		ok     bool
+	}{
+		{anchor: "equip-span", unit: 128, ok: false},
+		{anchor: "equip-high", unit: 255, ok: false},
+		{anchor: "equip-last", unit: 127, ok: true},
+	} {
+		raw, err := json.Marshal(Options{Profile: ProfileGree, Units: GreeUnits{{Anchor: tc.anchor, Unit: tc.unit}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		plans, err := NewFactory().Plan(config("gree-plan", `{"interface":"can0"}`, string(raw)))
+		if tc.ok {
+			got := startedConfig(t, string(raw)).Options.Units
+			if err != nil || len(plans) != 1 || len(got) != 1 || got[0].Anchor != tc.anchor || got[0].Unit != tc.unit {
+				t.Fatalf("anchor %s unit %d: %v %+v", tc.anchor, tc.unit, err, got)
+			}
+			continue
+		}
+		if err == nil || !strings.Contains(err.Error(), strconv.Itoa(int(tc.unit))) {
+			t.Fatalf("anchor %s unit %d: %v", tc.anchor, tc.unit, err)
+		}
+	}
+}
+
 func TestGreeUnitsMemberIsRejectedWhenPresentOnAnotherProfile(t *testing.T) {
 	for _, options := range []string{
 		`{"profile":"growatt-bms-can-v104","units":[]}`,
@@ -829,7 +934,7 @@ func TestGreeMatchingReportSurvivesAFullReadback(t *testing.T) {
 	}
 	t.Cleanup(path.Stop)
 	sender.after = func(sub periodic.Submission) {
-		for n := 0; n < reportBuffer; n++ {
+		for n := 0; n < reportSlots; n++ {
 			path.OfferGreeReport(settingReport(t, path.identity, greeDataID(33, 0x73), []byte{0, 0xe6, 0}, sendGeneration, sub.Monotonic+1))
 		}
 		path.OfferGreeReport(settingReport(t, path.identity, greeDataID(32, 0x73), []byte{0, 0xe6, 0}, sendGeneration, sub.Monotonic+1))

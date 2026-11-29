@@ -178,6 +178,41 @@ func finishLINK(iface string, o Options) (InstanceConfig, error) {
 	return InstanceConfig{Interface: iface, Options: o, Context: contexts}, nil
 }
 
+// RequireResolvedSelections checks the result of a successful ParseConfig for
+// callers that require a resolved native contract before explicit enablement.
+// It uses the configured interface name and index, opens no interface, and
+// returns nil for profiles other than PCS and LINK. An unresolved LINK error
+// identifies the zero-based index in the configured source list.
+func (c InstanceConfig) RequireResolvedSelections() error {
+	if c.Options.Profile != ProfilePCS && c.Options.Profile != ProfileLINK {
+		return nil
+	}
+	id, err := c.receiverIdentity()
+	if err != nil {
+		return err
+	}
+	if c.Options.Profile == ProfilePCS {
+		selection, err := NewPCSSelection(id, *c.Options.PCS)
+		if err != nil {
+			return err
+		}
+		if selection.SelectionGroup() == "" {
+			return errors.New("unsupported explicit native selection")
+		}
+		return nil
+	}
+	selections, err := NewLINKSelections(id, c.Options.Sources)
+	if err != nil {
+		return err
+	}
+	for i, entry := range selections.Entries {
+		if entry.Selection.SelectionGroup() == "" {
+			return fmt.Errorf("context[%d]: unsupported explicit native selection", i)
+		}
+	}
+	return nil
+}
+
 func projectCommandIDs(profile Profile) []string {
 	switch profile {
 	case ProfilePCS:

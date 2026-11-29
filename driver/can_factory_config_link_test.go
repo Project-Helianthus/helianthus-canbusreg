@@ -357,6 +357,74 @@ func TestLINKDirectionAndFlavorUnresolved(t *testing.T) {
 	}
 }
 
+func TestExplicitEnablementRequiresResolvedSelections(t *testing.T) {
+	supportedPCS := pcsSelection()
+	unsupportedPCS := supportedPCS
+	unsupportedPCS.Release = "1234"
+	supportedLINK := twoSources()
+	mixedLINK := twoSources()
+	mixedLINK[1].ProjectCode = "ZZZZ"
+
+	for _, tc := range []struct {
+		name    string
+		options Options
+		want    string
+	}{
+		{"resolved PCS", Options{Profile: ProfilePCS, PCS: &supportedPCS}, ""},
+		{"unresolved PCS", Options{Profile: ProfilePCS, PCS: &unsupportedPCS}, "unsupported explicit native selection"},
+		{"resolved LINK", Options{Profile: ProfileLINK, Sources: supportedLINK}, ""},
+		{"unresolved LINK", Options{Profile: ProfileLINK, Sources: mixedLINK[1:]}, "context[0]: unsupported explicit native selection"},
+		{"mixed LINK", Options{Profile: ProfileLINK, Sources: mixedLINK}, "context[1]: unsupported explicit native selection"},
+		{"common profile", Options{Profile: ProfileCommon}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.options.Profile != ProfileCommon {
+				tc.options.CacheAge = time.Second
+			}
+			body, err := marshalProject(tc.options)
+			if err != nil {
+				t.Fatal(err)
+			}
+			input := config("explicit-enablement", `{"interface":"can0"}`, string(body))
+			parsed, err := ParseConfig(input.Transport, input.Options)
+			if err != nil {
+				t.Fatalf("ParseConfig: %v", err)
+			}
+			if err := parsed.RequireResolvedSelections(); (err == nil && tc.want != "") ||
+				(err != nil && err.Error() != tc.want) {
+				t.Fatalf("RequireResolvedSelections: got %v, want %q", err, tc.want)
+			}
+
+			recv := newFakeReceiver(t, "can0", 1)
+			opens := 0
+			factory, err := NewFactoryWithSource(func(string) (receiver.Receiver, error) {
+				opens++
+				return recv, nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			plans, err := factory.Plan(input)
+			if err != nil || len(plans) != 1 {
+				t.Fatalf("Plan: %v, %v", plans, err)
+			}
+			built, err := factory.Construct(context.Background(), plans[0])
+			if err != nil {
+				t.Fatalf("Construct: %v", err)
+			}
+			if opens != 0 {
+				t.Fatalf("opened %d receivers before Start", opens)
+			}
+			if err := built.Start(context.Background(), nil); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			if report := built.Stop(context.Background()); !report.Confirmed || report.Err != nil || opens != 1 {
+				t.Fatalf("Stop: %+v, receiver opens = %d", report, opens)
+			}
+		})
+	}
+}
+
 func TestStopBeforeStartDoesNotCacheTheClose(t *testing.T) {
 	r := newFakeReceiver(t, "can0", 3)
 	f := factoryWith(r, nil)

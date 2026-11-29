@@ -1,0 +1,230 @@
+package main
+
+import (
+	"encoding/hex"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"testing"
+	"time"
+
+	"github.com/Project-Helianthus/helianthus-canbus"
+	"github.com/Project-Helianthus/helianthus-canbusreg"
+	gateway "github.com/Project-Helianthus/helianthus-ebusgateway"
+)
+
+type wholeSessionAcquisition struct {
+	Interface string `json:"interface"`
+	Index     int    `json:"index"`
+	Sequence  uint64 `json:"sequence"`
+	Offset    int64  `json:"monotonic_ns"`
+	ID        uint32 `json:"identifier"`
+	Extended  bool   `json:"extended"`
+	DLC       uint8  `json:"dlc"`
+	RawDLC    uint8  `json:"raw_dlc"`
+	Data      string `json:"data"`
+}
+
+type wholeSessionRecord struct {
+	Acquisitions []wholeSessionAcquisition `json:"acquisitions"`
+	Sends        []wholeSessionAcquisition `json:"sends"`
+	Publications map[string]any            `json:"publications"`
+	Withdrawals  map[string]any            `json:"withdrawals"`
+	Outcomes     map[string]any            `json:"outcomes"`
+	Public       map[string]any            `json:"public_outputs"`
+}
+
+func TestCANWholeSessionOldPath(t *testing.T) {
+	name := os.Getenv("CAN_SESSION_CASE")
+	operands := readWholeSessionOperands(t, name)
+	var configs gateway.Config
+	flags := flag.NewFlagSet("project", flag.ContinueOnError)
+	bindGrowattProjectFlags(flags, &configs)
+	for key, operand := range operands {
+		f := flags.Lookup(key)
+		if f == nil {
+			t.Fatalf("unknown gateway operand %q", key)
+		}
+		var value any
+		if err := json.Unmarshal(operand, &value); err != nil {
+			t.Fatal(err)
+		}
+		switch v := value.(type) {
+		case string:
+			value = v
+		case bool:
+			value = strconv.FormatBool(v)
+		default:
+			value = string(operand)
+		}
+		if err := flags.Set(key, value.(string)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	isLink := name == "link-two-sources"
+	cfg := configs.GrowattPCSCANConfig
+	if isLink {
+		cfg = configs.GrowattLINKCANConfig
+	}
+	cfg.ListenOnlyConfirmed = true
+	var runs [2]wholeSessionRecord
+	for i := range runs {
+		runs[i] = replayWholeSession(t, name, cfg, isLink)
+	}
+	a, err := json.Marshal(runs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fmt.Printf("migration-result=%s\n", a)
+}
+
+func readWholeSessionOperands(t *testing.T, name string) map[string]json.RawMessage {
+	t.Helper()
+	var rows []struct {
+		Name    string
+		Options map[string]json.RawMessage `json:"gateway_options"`
+	}
+	readWholeSessionJSON(t, os.Getenv("CAN_HOST_INSTANCES"), &rows)
+	for _, row := range rows {
+		if row.Name == name {
+			return row.Options
+		}
+	}
+	t.Fatalf("missing gateway operands for %q", name)
+	return nil
+}
+
+func readWholeSessionJSON(t *testing.T, path string, value any) {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(raw, value); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func replayWholeSession(t *testing.T, name string, cfg gateway.GrowattProjectCANConfig, isLink bool) wholeSessionRecord {
+	t.Helper()
+	out := wholeSessionRecord{
+		Acquisitions: []wholeSessionAcquisition{}, Sends: []wholeSessionAcquisition{},
+		Publications: map[string]any{}, Withdrawals: map[string]any{},
+		Outcomes: map[string]any{}, Public: map[string]any{},
+	}
+	admission, err := admitGrowattProject(cfg, isLink)
+	if err != nil {
+		out.Outcomes["receive"] = err.Error()
+		return out
+	}
+	identity := admission.selections[0].SelectionSpecValue().Interface
+	recv := &cx22Receiver{id: identity, records: make(chan growattProjectRecord), fail: make(chan error)}
+	provider, err := newGrowattProjectProvider(admission.selections, cfg.StaleAfter, cfg.ListenOnlyConfirmed,
+		func(name string) (growattProjectReceiver, error) {
+			if name != identity.Name() {
+				return nil, fmt.Errorf("unexpected interface %q", name)
+			}
+			return recv, nil
+		}, admission.associate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := provider.Start(1); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := provider.Stop(); err != nil {
+			t.Error(err)
+		}
+	})
+	now := feedWholeSession(t, name, recv, provider)
+	snapshot := provider.Snapshot(now)
+	out.Outcomes["receive"] = "accepted"
+	for _, raw := range snapshot.Raw {
+		r := raw.Record
+		frame, err := canbus.DecodeSocketCANRecord(r.Raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out.Acquisitions = append(out.Acquisitions, wholeSessionAcquisition{
+			r.Interface.Name(), r.Interface.Index(), r.Sequence, r.Monotonic.Nanoseconds(),
+			frame.ID().Value(), frame.ID().Extended(), frame.DLC(), frame.RawDLC(), hex.EncodeToString(frame.Data()),
+		})
+	}
+	for i, p := range snapshot.Providers {
+		out.Public[fmt.Sprint(i)] = wholeSessionFields(p.Current)
+	}
+	if err := provider.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	for i, p := range provider.Snapshot(now).Providers {
+		out.Withdrawals[fmt.Sprint(i)] = map[string]any{"state": p.State, "current": wholeSessionFields(p.Current), "last_good": wholeSessionFields(p.LastGood)}
+	}
+	return out
+}
+
+func feedWholeSession(t *testing.T, name string, recv *cx22Receiver, provider *growattProjectProvider) time.Duration {
+	t.Helper()
+	var catalog struct {
+		Scripts []struct {
+			Name, Interface string
+			Index           int
+			Frames          []struct {
+				ID, Data string
+				Extended bool
+				Offset   time.Duration `json:"monotonic_ns"`
+			}
+		}
+	}
+	readWholeSessionJSON(t, filepath.Join(os.Getenv("CAN_SESSION_FIXTURES"), "frames.json"), &catalog)
+	for _, script := range catalog.Scripts {
+		if script.Name != name {
+			continue
+		}
+		if script.Interface != recv.id.Name() || script.Index != recv.id.Index() {
+			t.Fatal("script and configured receiver identity differ")
+		}
+		var now time.Duration
+		for i, f := range script.Frames {
+			id, err := strconv.ParseUint(f.ID, 16, 32)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if f.Extended {
+				id |= 0x80000000
+			}
+			now = f.Offset
+			seq := uint64(i + 1)
+			r := cx22Record(t, recv.id, uint32(id), seq, now, f.Data)
+			recv.put(t, r)
+			cx22Wait(t, func() bool {
+				s := provider.Snapshot(r.Monotonic)
+				for _, p := range s.Providers {
+					for _, raw := range p.Raw {
+						if raw.Input.Evidence.Sequence == seq {
+							return true
+						}
+					}
+				}
+				return false
+			})
+		}
+		return now
+	}
+	t.Fatalf("missing frame script %q", name)
+	return 0
+}
+
+func wholeSessionFields(fields map[string]canbusreg.NativeField) map[string]canbusreg.NativeField {
+	out := make(map[string]canbusreg.NativeField, len(fields))
+	for name, field := range fields {
+		// The receive offset is recorded separately. Age includes elapsed
+		// process wall time and is outside the session comparison.
+		field.Age = 0
+		out[name] = field
+	}
+	return out
+}

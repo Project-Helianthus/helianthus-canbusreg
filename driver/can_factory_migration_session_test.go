@@ -800,6 +800,7 @@ func compareSession(t *testing.T, c sessionCase, old json.RawMessage, current []
 
 type sessionReading struct {
 	Value      *string `json:"value"`
+	Unit       string  `json:"unit"`
 	Validity   string  `json:"validity"`
 	ReceivedAt string  `json:"received_at"`
 }
@@ -823,7 +824,7 @@ func projectSessionReadings(t *testing.T, c sessionCase, run sessionObservation,
 		for source, raw := range run.Public {
 			var fields map[string]struct {
 				Numerator, Denominator int64
-				Status                 string
+				Unit, Status           string
 				Evidence               struct{ Monotonic int64 }
 			}
 			sessionDecode(t, raw, &fields)
@@ -832,7 +833,10 @@ func projectSessionReadings(t *testing.T, c sessionCase, run sessionObservation,
 				if _, duplicate := readings[name]; duplicate {
 					t.Fatalf("%s has multiple donor readings for %s", c.name, name)
 				}
-				reading := sessionReading{Validity: field.Status, ReceivedAt: strconv.FormatInt(field.Evidence.Monotonic, 10)}
+				reading := sessionReading{
+					Unit: field.Unit, Validity: field.Status,
+					ReceivedAt: strconv.FormatInt(field.Evidence.Monotonic, 10),
+				}
 				if field.Denominator != 0 {
 					value := big.NewRat(field.Numerator, field.Denominator).RatString()
 					reading.Value = &value
@@ -843,12 +847,11 @@ func projectSessionReadings(t *testing.T, c sessionCase, run sessionObservation,
 				}
 				readings[name], currentAfterStop[name] = reading, false
 				for bit, bitName := range sessionFaultBits(name) {
-					bitReading := reading
+					// The extended fault table represents each bit as an unsigned one-bit value with no unit.
+					bitReading := sessionReading{Validity: reading.Validity, ReceivedAt: reading.ReceivedAt}
 					if field.Denominator == 1 && field.Numerator >= 0 && field.Numerator <= 255 {
 						value := strconv.FormatInt((field.Numerator>>bit)&1, 10)
 						bitReading.Value = &value
-					} else {
-						bitReading.Value = nil
 					}
 					readings[bitName], currentAfterStop[bitName] = bitReading, false
 				}
@@ -878,7 +881,7 @@ func projectSessionReadings(t *testing.T, c sessionCase, run sessionObservation,
 			value := migrationRat(t, *body.Value)
 			body.Value = &value
 		}
-		readings[name] = sessionReading{Value: body.Value, Validity: body.Validity, ReceivedAt: body.ReceivedAt}
+		readings[name] = sessionReading(body)
 		if raw, ok := run.Withdrawals[name]; ok {
 			var withdrawn bool
 			sessionDecode(t, raw, &withdrawn)
@@ -1094,10 +1097,21 @@ func TestCANSessionComparesCommonReadingsAndReceipts(t *testing.T) {
 	c := sessionCase{row: "CC05", name: "pcs-extended"}
 	old, current := newSessionObservation(), newSessionObservation()
 	old.Public["pcs"] = json.RawMessage(`{
-		"extended/1902/pack_voltage":{"Numerator":4660,"Denominator":10,"Status":"accepted","Evidence":{"Monotonic":1000000}}
+		"extended/1902/pack_voltage":{"Numerator":4660,"Denominator":10,"Unit":"V","Status":"accepted","Evidence":{"Monotonic":1000000}},
+		"extended/1907/current_fault_0":{"Numerator":1,"Denominator":1,"Unit":"","Status":"accepted","Evidence":{"Monotonic":2000000}}
 	}`)
 	old.Withdrawals["pcs"] = json.RawMessage(`{}`)
-	current.Public[packVoltageRow] = json.RawMessage(`{"value":"466e0","validity":"good","received_at":"1000000"}`)
+	current.Public[packVoltageRow] = json.RawMessage(`{"value":"466e0","unit":"V","validity":"good","received_at":"1000000"}`)
+	const faultByte = "growatt.bms.pcs.extended19.1907.current_fault_0"
+	const faultBit = "growatt.bms.pcs.extended19.1907.current_fault_bit_0"
+	current.Public[faultByte] = json.RawMessage(`{"value":"1","validity":"good","received_at":"2000000"}`)
+	current.Withdrawals[faultByte] = json.RawMessage(`true`)
+	for i := range 8 {
+		name := "growatt.bms.pcs.extended19.1907.current_fault_bit_" + strconv.Itoa(i)
+		current.Public[name] = json.RawMessage(`{"value":"0","validity":"good","received_at":"2000000"}`)
+		current.Withdrawals[name] = json.RawMessage(`true`)
+	}
+	current.Public[faultBit] = current.Public[faultByte]
 	current.Public["raw.documents"] = json.RawMessage(`[{}]`)
 	current.Withdrawals[packVoltageRow] = json.RawMessage(`true`)
 	current.Withdrawals["semantic"] = json.RawMessage(`{}`)
@@ -1113,14 +1127,24 @@ func TestCANSessionComparesCommonReadingsAndReceipts(t *testing.T) {
 	if want := "lifecycle_2.sends=[]"; !strings.Contains(receipt.NewOutput, want) {
 		t.Errorf("missing %q in %s", want, receipt.NewOutput)
 	}
+	for _, want := range []string{
+		`"` + packVoltageRow + `":{"value":"466","unit":"V"`,
+		`"` + faultByte + `":{"value":"1","unit":""`,
+		`"` + faultBit + `":{"value":"1","unit":""`,
+	} {
+		if !strings.Contains(receipt.OldOutput, want) || !strings.Contains(receipt.NewOutput, want) {
+			t.Errorf("missing %q in receipt outputs", want)
+		}
+	}
 
 	before := sessionCompared(t, c, old, true)
 	for _, tc := range []struct {
 		raw, field, values string
 	}{
-		{`{"value":"0","validity":"good","received_at":"1000000"}`, "value", `donor="466" destination="0"`},
-		{`{"value":"466","validity":"invalid","received_at":"1000000"}`, "validity", `donor="good" destination="invalid"`},
-		{`{"value":"466","validity":"good","received_at":"2000000"}`, "received_at", `donor="1000000" destination="2000000"`},
+		{`{"value":"0","unit":"V","validity":"good","received_at":"1000000"}`, "value", `donor="466" destination="0"`},
+		{`{"value":"466","unit":"V","validity":"invalid","received_at":"1000000"}`, "validity", `donor="good" destination="invalid"`},
+		{`{"value":"466","unit":"V","validity":"good","received_at":"2000000"}`, "received_at", `donor="1000000" destination="2000000"`},
+		{`{"value":"466","unit":"A","validity":"good","received_at":"1000000"}`, "unit", `donor="V" destination="A"`},
 	} {
 		current.Public[packVoltageRow] = json.RawMessage(tc.raw)
 		got := comparedSessionDifferences(t, before, sessionCompared(t, c, current, false))
@@ -1129,7 +1153,7 @@ func TestCANSessionComparesCommonReadingsAndReceipts(t *testing.T) {
 			t.Errorf("differences = %v, want %q", got, want)
 		}
 	}
-	current.Public[packVoltageRow] = json.RawMessage(`{"value":"466","validity":"good","received_at":"1000000"}`)
+	current.Public[packVoltageRow] = json.RawMessage(`{"value":"466","unit":"V","validity":"good","received_at":"1000000"}`)
 	current.Withdrawals[packVoltageRow] = json.RawMessage(`false`)
 	current.Sends = append(current.Sends, sessionFrame{ID: 1})
 	old.Acquisitions = append(old.Acquisitions, sessionFrame{ID: 1})

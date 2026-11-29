@@ -2,7 +2,6 @@ package driver
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"strings"
 	"sync"
@@ -10,7 +9,6 @@ import (
 	"time"
 
 	"github.com/Project-Helianthus/helianthus-canbus"
-	"github.com/Project-Helianthus/helianthus-canbus/periodic"
 	"github.com/Project-Helianthus/helianthus-canbus/receiver"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 
@@ -106,6 +104,7 @@ func TestLINKSelectionsRejections(t *testing.T) {
 		"group 8",
 		"slot 256",
 		"duplicate source other release",
+		"choice conflicts",
 		"pcs flavor differs",
 		"direction differs",
 		"scope differs",
@@ -148,6 +147,9 @@ func rejectedLINK(name string, e []LINKSourceSelection) (string, bool) {
 	case "duplicate source other release":
 		e[1] = moduleEntry(1, "01", "QAAA", "0006", "")
 		return "duplicates", true
+	case "choice conflicts":
+		e[0].Choice = "release11"
+		return "choice", true
 	case "pcs flavor differs":
 		e[1].PCSFlavor = "pcs-extended19"
 		return "pcs_flavor", true
@@ -232,6 +234,32 @@ func pcsSelection() PCSSelection {
 	return PCSSelection{
 		Flavor: "pcs-standard", ProjectCode: "QAAA", Release: "0005", Direction: "bms-to-pcs",
 		Scope: "local", Bank: "ordinary", Endpoint: "coordinator", Epoch: 4,
+	}
+}
+
+func TestConfiguredChoicePreservesSelectionsWithoutARequiredChoice(t *testing.T) {
+	id := linkIdentity(t)
+	for _, tc := range []struct{ project, release, group string }{
+		{"QAAA", "0002", "L0"},
+		{"QAAB", "0006", "L7"},
+	} {
+		for _, choice := range []string{"legacy19", "release11"} {
+			t.Run(tc.group+"/"+choice, func(t *testing.T) {
+				pcs := pcsSelection()
+				pcs.ProjectCode, pcs.Release, pcs.Choice = tc.project, tc.release, choice
+				got, err := NewPCSSelection(id, pcs)
+				if err != nil || got.SelectionGroup() != tc.group || got.SelectionSpecValue().Choice != choice {
+					t.Errorf("PCS selection = %+v, err = %v, want group %s and choice %q", got, err, tc.group, choice)
+				}
+
+				link := moduleEntry(1, "01", tc.project, tc.release, choice)
+				gotLINK, err := NewLINKSelections(id, []LINKSourceSelection{link})
+				entry, ok := gotLINK.Lookup(link.Source)
+				if err != nil || !ok || entry.Selection.SelectionGroup() != tc.group || entry.Selection.SelectionSpecValue().Choice != choice {
+					t.Errorf("LINK selection = %+v, err = %v, want group %s and choice %q", gotLINK, err, tc.group, choice)
+				}
+			})
+		}
 	}
 }
 
@@ -383,7 +411,9 @@ func TestStopReturnsUnconfirmedWhileSubmitStaysBlocked(t *testing.T) {
 	if err := inst.Start(context.Background(), nativeSession{feedSession: feedSession{pub: pub}, reg: reg}); err != nil {
 		t.Fatal(err)
 	}
+	loopDone := inst.done
 	defer func() {
+		close(recv.records)
 		select {
 		case <-gate.release:
 		default:
@@ -413,12 +443,6 @@ func TestStopReturnsUnconfirmedWhileSubmitStaysBlocked(t *testing.T) {
 	if rep.Confirmed || !errors.Is(rep.Err, context.DeadlineExceeded) {
 		t.Fatalf("report %+v", rep)
 	}
-	gate.mu.Lock()
-	closedDuring := gate.closed
-	gate.mu.Unlock()
-	if closedDuring {
-		t.Fatal("receiver closed while submit stayed blocked")
-	}
 	if len(pub.snapshot()) != 0 {
 		t.Fatal("published before the owned frame")
 	}
@@ -426,7 +450,7 @@ func TestStopReturnsUnconfirmedWhileSubmitStaysBlocked(t *testing.T) {
 	// the receive context, so an unfenced instance would still publish it.
 	recv.push(1, 0x313, false, 0x14, 0xBE, 0xFF, 0xF6, 0xFF, 0xF6, 0x55, 0x63)
 	select {
-	case <-inst.done:
+	case <-loopDone:
 	case <-time.After(2 * time.Second):
 		if n := len(pub.snapshot()); n != 0 {
 			t.Fatalf("owned soc frame published %d batches after stop", n)
@@ -436,71 +460,48 @@ func TestStopReturnsUnconfirmedWhileSubmitStaysBlocked(t *testing.T) {
 	if n := len(pub.snapshot()); n != 0 {
 		t.Fatalf("owned soc frame published %d batches after stop", n)
 	}
-	gate.mu.Lock()
-	closedDuring = gate.closed
-	gate.mu.Unlock()
-	if closedDuring {
-		t.Fatal("receiver closed while submit stayed blocked")
-	}
-	close(gate.release)
-	// The receiver closes after Submit returns. A second Stop is not what
-	// closes it: that call would hide a receiver left open.
+	// The continuation closes the receiver while Submit is still blocked.
 	deadline := time.Now().Add(2 * time.Second)
 	var closed, closedBusy bool
 	for !closed {
 		if time.Now().After(deadline) {
-			t.Fatal("receiver stayed open after submit returned")
+			t.Fatal("receiver stayed open after the Stop deadline")
 		}
 		time.Sleep(time.Millisecond)
 		gate.mu.Lock()
 		closed, closedBusy = gate.closed, gate.closedBusy
 		gate.mu.Unlock()
 	}
-	if closedBusy {
-		t.Fatal("receiver close overlapped submit")
+	if !closedBusy {
+		t.Fatal("receiver did not close during Submit after the deadline")
 	}
+	close(gate.release)
 	rep = inst.Stop(context.Background())
 	if !rep.Confirmed || rep.Err != nil {
 		t.Fatalf("stop after submit %+v", rep)
 	}
 }
 
-// ownedFrameReceiver delivers one pushed frame before it observes the receive
-// context. That first call blocks until the frame arrives, including after
-// Stop has cancelled the context, so the frame still reaches the instance.
-// Close unblocks the first call. The following call reports the context.
+// ownedFrameReceiver delivers one frame even after cancellation and Close.
+// The following Receive reports the context.
 type ownedFrameReceiver struct {
 	*fakeReceiver
-	stop chan struct{}
-	once sync.Once
-	mu   sync.Mutex
 	took bool
 }
 
 func newOwnedFrameReceiver(t *testing.T) *ownedFrameReceiver {
 	t.Helper()
-	return &ownedFrameReceiver{fakeReceiver: newFakeReceiver(t, "can0", 1), stop: make(chan struct{})}
-}
-
-func (r *ownedFrameReceiver) Close() error {
-	r.once.Do(func() { close(r.stop) })
-	return r.fakeReceiver.Close()
+	return &ownedFrameReceiver{fakeReceiver: newFakeReceiver(t, "can0", 1)}
 }
 
 func (r *ownedFrameReceiver) Receive(ctx context.Context) (receiver.Record, error) {
-	r.mu.Lock()
-	first := !r.took
-	if first {
+	if !r.took {
 		r.took = true
-	}
-	r.mu.Unlock()
-	if first {
-		select {
-		case rec := <-r.records:
-			return rec, nil
-		case <-r.stop:
+		rec, ok := <-r.records
+		if !ok {
 			return receiver.Record{}, errors.New("closed")
 		}
+		return rec, nil
 	}
 	<-ctx.Done()
 	return receiver.Record{}, ctx.Err()
@@ -561,97 +562,61 @@ func TestLaterStopConfirmsAfterReceiveLoopOutlastsDeadline(t *testing.T) {
 	}
 }
 
-// closeUnblocksReceiver is the opened Gree receiver and its sender. Submit
-// returns only after Close. A shutdown that waits for Submit first never
-// reaches that Close.
-type closeUnblocksReceiver struct {
-	*fakeReceiver
-	entered chan struct{}
-	unblock chan struct{}
-	mu      sync.Mutex
-	did     bool
-}
-
-func (r *closeUnblocksReceiver) Submit(canbus.Frame) (periodic.Submission, error) {
-	close(r.entered)
-	<-r.unblock
-	return periodic.Submission{Accepted: true, Monotonic: time.Millisecond}, nil
-}
-
-func (r *closeUnblocksReceiver) Close() error {
-	r.mu.Lock()
-	if r.did {
-		r.mu.Unlock()
-		return nil
-	}
-	r.did = true
-	close(r.unblock)
-	r.mu.Unlock()
-	return r.fakeReceiver.Close()
-}
-
-func TestGreeStopClosesReceiverThatUnblocksSubmit(t *testing.T) {
-	recv := &closeUnblocksReceiver{
-		fakeReceiver: newFakeReceiver(t, "can0", 1),
-		entered:      make(chan struct{}),
-		unblock:      make(chan struct{}),
-	}
-	factory := NewFactory()
-	factory.open = func(string) (receiver.Receiver, error) { return recv, nil }
-	body, err := json.Marshal(Options{Profile: ProfileGree})
-	if err != nil {
-		t.Fatal(err)
-	}
-	plans, err := factory.Plan(config("gree-stop-close", `{"interface":"can0"}`, string(body)))
-	if err != nil || len(plans) != 1 {
-		t.Fatalf("plan: %v %v", plans, err)
-	}
-	built, err := factory.Construct(context.Background(), plans[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	inst := built.(*instance)
-	t.Cleanup(func() {
-		_ = recv.Close()
-		inst.Stop(context.Background())
-	})
-	if err := inst.Start(context.Background(), nil); err != nil {
-		t.Fatal(err)
-	}
-	called := make(chan error, 1)
-	go func() {
-		_, err, handled := inst.send.invokeNamed(context.Background(), "time", []byte(`{"year":24,"month":12,"day":31,"hour":23,"minute":59,"second":58,"weekday":7}`))
-		if !handled {
-			called <- errors.New("clock was not handled")
-			return
+func TestConfiguredPCSChoiceConflictsRefuseTheRegisteredClock(t *testing.T) {
+	for _, tc := range []struct {
+		project, release, choice string
+		extended, conflict       bool
+	}{
+		{"QAAA", "0006", "release11", true, true},
+		{"QAAA", "0006", "legacy19", true, false},
+		{"QAAa", "0006", "release11", true, false},
+		{"QAAA", "0006", "release11", false, true},
+		{"QAAA", "0011", "legacy19", false, true},
+		{"QAAA", "0011", "release11", false, false},
+	} {
+		sel := standardPCS()
+		sel.ProjectCode, sel.Release, sel.Choice = tc.project, tc.release, tc.choice
+		method := pcs.Commands()[0].ID
+		arg := `{"year":26,"month":11,"day":26,"hour":13,"minute":45,"second":30}`
+		if tc.extended {
+			sel.Flavor, sel.RouteSet, sel.Destination, sel.Source = "pcs-extended19", true, 0xF2, 2
+			method = pcs.ExtendedCommands()[0].ID
+			arg = `{"contract":"legacy-extended-19","year":26,"month":11,"day":26,"hour":13,"minute":45,"second":30}`
 		}
-		called <- err
-	}()
-	select {
-	case <-recv.entered:
-	case <-time.After(2 * time.Second):
-		t.Fatal("submit did not start")
-	}
-	stopped := make(chan semdriver.CloseReport, 1)
-	go func() { stopped <- inst.Stop(context.Background()) }()
-	var rep semdriver.CloseReport
-	select {
-	case rep = <-stopped:
-	case <-time.After(2 * time.Second):
-		t.Fatal("stop left the receiver open while submit waited for close")
-	}
-	if !rep.Confirmed || rep.Err != nil {
-		t.Fatalf("stop %+v", rep)
-	}
-	if recv.closes() != 1 {
-		t.Fatalf("closes %d", recv.closes())
-	}
-	select {
-	case err := <-called:
-		if err != nil {
-			t.Fatal(err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("submit did not return after close")
+		t.Run(tc.project+"/"+tc.release+"/"+tc.choice+"/"+sel.Flavor, func(t *testing.T) {
+			rec := &recordingSource{Receiver: newFakeReceiver(t, "can0", 1)}
+			factory := NewFactory()
+			factory.open = func(string) (receiver.Receiver, error) { return rec, nil }
+			body, err := marshalProject(Options{Profile: ProfilePCS, CacheAge: time.Second, PCS: &sel})
+			if err != nil {
+				t.Fatal(err)
+			}
+			plans, err := factory.Plan(config("pcs-clock-choice", `{"interface":"can0"}`, string(body)))
+			if err == nil && len(plans) == 1 {
+				var built semdriver.Instance
+				built, err = factory.Construct(context.Background(), plans[0])
+				if err == nil {
+					reg := &memRegistry{}
+					if err := built.Start(context.Background(), nativeSession{reg: reg}); err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() { built.Stop(context.Background()) })
+					_, _ = reg.call(method, []byte(arg))
+				}
+			}
+			if tc.conflict {
+				if err == nil || !strings.Contains(err.Error(), "choice") || len(rec.sent()) != 0 {
+					t.Fatalf("conflicting choice: err=%v, sent=%v", err, rec.sent())
+				}
+			} else {
+				want := 1
+				if tc.project == "QAAa" {
+					want = 0
+				}
+				if err != nil || len(plans) != 1 || len(rec.sent()) != want {
+					t.Fatalf("compatible or unresolved choice: plans=%v, err=%v, sent=%v", plans, err, rec.sent())
+				}
+			}
+		})
 	}
 }

@@ -20,6 +20,7 @@ import (
 
 	"github.com/Project-Helianthus/helianthus-canbus"
 	"github.com/Project-Helianthus/helianthus-canbus/receiver"
+	"github.com/Project-Helianthus/helianthus-canbusreg"
 	"github.com/Project-Helianthus/helianthus-canbusreg/driver/replay"
 	semhost "github.com/Project-Helianthus/helianthus-semreg/semreg/host"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/runtime/tree"
@@ -57,10 +58,16 @@ type sessionObservation struct {
 }
 
 type sessionCase struct {
-	row, name string
+	row, name      string
+	approvedDeltas []string
 }
 
-var sessionCases = []sessionCase{{"CC03", "link-two-sources"}, {"CC05", "pcs-extended"}, {"CC05", "gree-candidate"}}
+// Entries may carry exact, independently approved deltas for both lifecycles.
+var sessionCases = []sessionCase{
+	{row: "CC03", name: "link-two-sources"},
+	{row: "CC05", name: "pcs-extended"},
+	{row: "CC05", name: "gree-candidate"},
+}
 
 func TestGatewayCANWholeSessionReplay(t *testing.T) {
 	donor := os.Getenv("CAN_DONOR")
@@ -181,11 +188,7 @@ func replaySessionTwice(t *testing.T, c sessionCase, config semhost.InstanceConf
 	t.Helper()
 	var runs [2]sessionObservation
 	for i := range runs {
-		if c.name == "gree-candidate" {
-			runs[i] = replayGreeCandidate(t)
-		} else {
-			runs[i] = replayProjectSession(t, c.name, config, time.Unix(int64(100+i), 0))
-		}
+		runs[i] = replayProjectSession(t, c.name, config, time.Unix(int64(100+i), 0))
 	}
 	if !reflect.DeepEqual(runs[0], runs[1]) {
 		t.Fatalf("destination lifecycles differ in %v", sessionDifferences(t, runs[0], runs[1]))
@@ -291,28 +294,66 @@ func openProjectSession(t *testing.T, config semhost.InstanceConfig, script repl
 func replayProjectSession(t *testing.T, name string, config semhost.InstanceConfig, at time.Time) sessionObservation {
 	t.Helper()
 	out := newSessionObservation()
-	script := projectSessionScript(t, name)
+	var script replay.Script
+	if name == "gree-candidate" {
+		var stimuli migrationStimuli
+		sessionDecode(t, sessionRead(t, "testdata/gateway-can/row/stimuli.json"), &stimuli)
+		e := migrationEvidence(t, stimuli.Gree)
+		options := greeUnitsJSON(t, GreeUnits{{Anchor: "sim-equipment", Unit: 8}})
+		config = hostInstance("migration-gree", e.Interface.Name(), options)
+		script = replay.Script{Name: name, Interface: e.Interface.Name(), Index: e.Interface.Index(),
+			Frames: []replay.Frame{{ID: e.Frame.ID().Value(), Extended: e.Frame.ID().Extended(),
+				Data: e.Frame.Data(), Monotonic: e.Monotonic}},
+		}
+	} else {
+		script = projectSessionScript(t, name)
+	}
 	site, tracked, recv := openProjectSession(t, config, script, at)
-	book := bookFor(tracked.take(string(config.Instance)))
-	native := captureSessionNative(t, site, book)
+	inst := tracked.take(string(config.Instance))
+	var candidate canbusreg.GreeVRFCandidateProjection
 	for _, record := range recv.records {
 		frame, err := canbus.DecodeSocketCANRecord(record.Raw)
 		if err != nil {
 			t.Fatal(err)
 		}
 		out.Acquisitions = append(out.Acquisitions, captureSessionFrame(record.Interface, frame, record.Sequence, record.Monotonic))
+		if name == "gree-candidate" {
+			e := canbusreg.Evidence{Interface: record.Interface, Sequence: record.Sequence, Monotonic: record.Monotonic, Frame: frame}
+			p, ok := canbusreg.GreeVRFCandidate().Classify(e).Projection.(canbusreg.GreeVRFCandidateProjection)
+			if !ok {
+				t.Fatal("candidate frame was refused")
+			}
+			// The candidate classifier and the register-image receiver are distinct.
+			// Feed the classified cells into the live instance's registered namespace.
+			if err := inst.noteOpaqueCells(opaqueNote{Unit: p.Unit7, Received: e.Monotonic, Cells: p.Updates}); err != nil {
+				t.Fatal(err)
+			}
+			candidate = p
+		}
 	}
+	native := captureSessionNative(t, site, bookFor(inst))
 	if len(recv.Frames()) != 0 {
 		t.Fatal("receive sent an unsolicited frame")
 	}
-	if name == "link-two-sources" {
+	switch name {
+	case "gree-candidate":
+		captureSessionGree(t, native, candidate, &out)
+	case "link-two-sources":
+		out.Outcomes["admission"] = migrationRowJSON(t, "accepted")
 		checkSessionLINK(t, native, &out)
-	} else {
+	default:
 		checkSessionReading(t, native, &out, packVoltageRow, "466")
 		checkSessionReading(t, native, &out, "growatt.bms.pcs.extended19.1907.current_fault_bit_0", "1")
+		submitSessionClock(t, site, native, recv)
+		out.Outcomes["clock"] = migrationRowJSON(t, "accepted")
+		for i, sent := range recv.Frames() {
+			out.Sends = append(out.Sends, captureSessionFrame(recv.Identity(), sent.Frame, uint64(i+1), sent.Monotonic))
+		}
 	}
-	out.Outcomes["receive"] = migrationRowJSON(t, "accepted")
-	out.Public["raw.documents"] = native.read(t, "raw.documents").Encoded
+	if name != "gree-candidate" {
+		out.Outcomes["receive"] = migrationRowJSON(t, "accepted")
+		out.Public["raw.documents"] = native.read(t, "raw.documents").Encoded
+	}
 	out.Publications = sessionGraph(t, site, false)
 	if err := site.Close(context.Background()); err != nil {
 		t.Fatal(err)
@@ -324,7 +365,7 @@ func replayProjectSession(t *testing.T, name string, config semhost.InstanceConf
 	out.Withdrawals["native"] = migrationRowJSON(t, raw.Status)
 	out.Withdrawals["semantic"] = migrationRowJSON(t, sessionGraph(t, site, true))
 	for name := range out.Public {
-		if name != "raw.documents" {
+		if name != "raw.documents" && name != "snapshot" {
 			value := native.read(t, name)
 			out.Withdrawals[name] = migrationRowJSON(t, value.Status == tree.StatusUnavailable && value.Encoded == nil)
 		}
@@ -478,12 +519,36 @@ func TestCANSessionFactoryReplaysBothLifecycles(t *testing.T) {
 	configs := sessionInstances(t, filepath.Join(sessionFixtures, "instances.json"))
 	for _, c := range sessionCases {
 		t.Run(c.name, func(t *testing.T) {
-			runs := replaySessionTwice(t, c, configs[c.name])
-			if c.name != "gree-candidate" {
-				count := len(projectSessionScript(t, c.name).Frames)
-				for _, out := range runs {
-					if len(out.Sends) != 0 || len(out.Acquisitions) != count {
-						t.Fatalf("acquisitions %v, sends %v", out.Acquisitions, out.Sends)
+			for _, run := range replaySessionTwice(t, c, configs[c.name]) {
+				if c.name != "gree-candidate" {
+					count := len(projectSessionScript(t, c.name).Frames)
+					if len(run.Acquisitions) != count {
+						t.Fatalf("acquisitions %v, sends %v", run.Acquisitions, run.Sends)
+					}
+				}
+				switch c.name {
+				case "link-two-sources":
+					if len(run.Sends) != 0 {
+						t.Errorf("LINK sent unsolicited frames: %v", run.Sends)
+					}
+				case "pcs-extended":
+					want := sessionFrame{Interface: "synthetic-ext", Index: 8, Sequence: 1, Offset: 10000000,
+						ID: 0x190bdff2, Extended: true, DLC: 8, RawDLC: 8, Data: "1a0b1a0d2d1e0000"}
+					if !slices.Equal(run.Sends, []sessionFrame{want}) {
+						t.Errorf("clock sends = %+v, want %+v", run.Sends, want)
+					}
+				case "gree-candidate":
+					for member, want := range map[string]string{"cell.unknown.08.13": "164", "cell.unknown.08.14": "165"} {
+						var body cellBody
+						if raw := run.Public[member]; raw != nil {
+							sessionDecode(t, raw, &body)
+						}
+						if body.Value != want || body.Validity != "good" || body.ReceivedAt != "1000000000" || string(run.Withdrawals[member]) != "true" {
+							t.Errorf("%s public reading = %+v, withdrawn = %s", member, body, run.Withdrawals[member])
+						}
+					}
+					if len(run.Acquisitions) != 1 || len(run.Sends) != 0 || run.Public["snapshot"] == nil {
+						t.Errorf("unexpected Gree session: %+v", run)
 					}
 				}
 			}
@@ -494,37 +559,39 @@ func TestCANSessionFactoryReplaysBothLifecycles(t *testing.T) {
 func TestCANSessionFactoryRepairs(t *testing.T) {
 	configs := sessionInstances(t, filepath.Join(sessionFixtures, "instances.json"))
 	at := time.Unix(100, 0)
-	t.Run("LINK per-source endpoints", func(t *testing.T) {
-		config := configs["link-two-sources"]
-		site, tracked, _ := openProjectSession(t, config, projectSessionScript(t, "link-two-sources"), at)
-		out := newSessionObservation()
-		checkSessionLINK(t, captureSessionNative(t, site, bookFor(tracked.take(string(config.Instance)))), &out)
+	link := configs["link-two-sources"]
+	site, tracked, _ := openProjectSession(t, link, projectSessionScript(t, "link-two-sources"), at)
+	out := newSessionObservation()
+	checkSessionLINK(t, captureSessionNative(t, site, bookFor(tracked.take(string(link.Instance)))), &out)
+
+	pcs := configs["pcs-extended"]
+	site, tracked, recv := openProjectSession(t, pcs, projectSessionScript(t, "pcs-extended"), at)
+	native := captureSessionNative(t, site, bookFor(tracked.take(string(pcs.Instance))))
+	submitSessionClock(t, site, native, recv)
+}
+
+func submitSessionClock(t *testing.T, site *semhost.Site, native sessionNative, recv *sessionSource) {
+	t.Helper()
+	ctx := context.Background()
+	call, err := site.Tree().Prepare(ctx, native.cut.ID(), native.members[sessionClockMethod], tree.Input{
+		Encoded: sessionRead(t, filepath.Join(sessionFixtures, "command.json")),
 	})
-	t.Run("PCS clock submit", func(t *testing.T) {
-		config := configs["pcs-extended"]
-		site, tracked, recv := openProjectSession(t, config, projectSessionScript(t, "pcs-extended"), at)
-		native := captureSessionNative(t, site, bookFor(tracked.take(string(config.Instance))))
-		ctx := context.Background()
-		call, err := site.Tree().Prepare(ctx, native.cut.ID(), native.members[sessionClockMethod], tree.Input{
-			Encoded: sessionRead(t, filepath.Join(sessionFixtures, "command.json")),
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		receipt, err := site.Tree().Call(ctx, call, tree.CallOptions{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		outcome, err := site.WaitOutcome(ctx, receipt.ID)
-		if err != nil || outcome.Error != "" {
-			t.Fatalf("clock: %v, %s", err, outcome.Error)
-		}
-		sent := recv.Frames()
-		if len(sent) != 1 {
-			t.Fatalf("clock sent %d frames, want 1", len(sent))
-		}
-		assertFrame(t, sent[0].Frame, true, 0x190bdff2, "1a0b1a0d2d1e0000")
-	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt, err := site.Tree().Call(ctx, call, tree.CallOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	outcome, err := site.WaitOutcome(ctx, receipt.ID)
+	if err != nil || outcome.Error != "" {
+		t.Fatalf("clock: %v, %s", err, outcome.Error)
+	}
+	sent := recv.Frames()
+	if len(sent) != 1 {
+		t.Fatalf("clock sent %d frames, want 1", len(sent))
+	}
+	assertFrame(t, sent[0].Frame, true, 0x190bdff2, "1a0b1a0d2d1e0000")
 }
 
 func TestCANSessionRefusesInconsistentLINKSelection(t *testing.T) {
@@ -537,38 +604,44 @@ func TestCANSessionRefusesInconsistentLINKSelection(t *testing.T) {
 		{"unspecified-route", "explicit LINK route", func(s *LINKSourceSelection) { s.RouteSet = false }},
 		{"different-epoch", "epoch", func(s *LINKSourceSelection) { s.Epoch++ }},
 	} {
-		t.Run(c.name, func(t *testing.T) {
-			var options map[string]json.RawMessage
-			sessionDecode(t, config.Options, &options)
-			var selections []LINKSourceSelection
-			sessionDecode(t, options["sources"], &selections)
-			c.change(&selections[1])
-			options["sources"] = migrationRowJSON(t, selections)
-			factory, err := NewFactoryWithSource(func(string) (receiver.Receiver, error) {
-				t.Fatal("opened a source before admission")
-				return nil, nil
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			plans, err := factory.Plan(semdriver.Config{Instance: string(config.Instance), Enabled: true, Transport: config.Transport, Options: migrationRowJSON(t, options)})
-			if err == nil || !strings.Contains(err.Error(), c.member) || len(plans) != 0 {
-				t.Fatalf("plans %v, error %v; want rejection naming %q", plans, err, c.member)
-			}
+		var options map[string]json.RawMessage
+		sessionDecode(t, config.Options, &options)
+		var selections []LINKSourceSelection
+		sessionDecode(t, options["sources"], &selections)
+		c.change(&selections[1])
+		options["sources"] = migrationRowJSON(t, selections)
+		factory, err := NewFactoryWithSource(func(string) (receiver.Receiver, error) {
+			t.Fatal("opened a source before admission")
+			return nil, nil
 		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		plans, err := factory.Plan(semdriver.Config{Instance: string(config.Instance), Enabled: true, Transport: config.Transport, Options: migrationRowJSON(t, options)})
+		if err == nil || !strings.Contains(err.Error(), c.member) || len(plans) != 0 {
+			t.Errorf("%s: plans %v, error %v; want rejection naming %q", c.name, plans, err, c.member)
+		}
 	}
 }
 
-func replayGreeCandidate(t *testing.T) sessionObservation {
+func captureSessionGree(t *testing.T, native sessionNative, p canbusreg.GreeVRFCandidateProjection, out *sessionObservation) {
 	t.Helper()
-	var stimuli migrationStimuli
-	sessionDecode(t, sessionRead(t, "testdata/gateway-can/row/stimuli.json"), &stimuli)
-	evidence := migrationEvidence(t, stimuli.Gree)
-	out := newSessionObservation()
-	out.Acquisitions = append(out.Acquisitions, captureSessionFrame(evidence.Interface, evidence.Frame, evidence.Sequence, evidence.Monotonic))
-	out.Public["snapshot"] = migrationRowJSON(t, migrationCandidate(t, stimuli.Gree))
+	cells := make(map[string]string, len(p.Updates))
+	for _, update := range p.Updates {
+		cell := fmt.Sprintf("%02x", update.Cell)
+		member := fmt.Sprintf("cell.unknown.%02x.%s", p.Unit7, cell)
+		raw := native.read(t, member).Encoded
+		var body cellBody
+		sessionDecode(t, raw, &body)
+		if body.Cell != cell || body.Validity != "good" {
+			t.Fatalf("invalid opaque cell %+v", body)
+		}
+		cells[body.Cell] = body.Value
+		out.Public[member] = raw
+	}
+	out.Public["snapshot"] = migrationRowJSON(t, map[string]any{"cells": cells, "identifier": p.Evidence.Frame.ID().Value(),
+		"data": hex.EncodeToString(p.Evidence.Frame.Data()), "class": p.Class8, "opaque": p.Opaque7, "unit": p.Unit7, "opcode": p.Opcode7})
 	out.Outcomes["candidate"] = migrationRowJSON(t, "admitted")
-	return out
 }
 
 func installSessionProbes(t *testing.T, donor, fixtures string) {
@@ -596,7 +669,7 @@ func TestGatewayCANRepairBefore(t *testing.T) {
 	}
 	oldTree := exportMigrationDonor(t, donor, migrationRowRevision(t, donor))
 	installSessionProbes(t, oldTree, fixtures)
-	cmd := sessionDonorCommand(t, oldTree, instances, fixtures, "", "./cmd/gateway", "^TestCANWholeSessionDonorRepairs$")
+	cmd := sessionDonorCommand(t, oldTree, instances, fixtures, "", "./cmd/gateway", "^TestCANWholeSessionDonor(Repairs|LINKOperands)$")
 	if output, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("donor repairs: %v\n%s", err, output)
 	} else {
@@ -692,22 +765,35 @@ func compareSession(t *testing.T, c sessionCase, old json.RawMessage, current [2
 	if differences := sessionDifferences(t, oldRuns[0], oldRuns[1]); len(differences) != 0 {
 		t.Errorf("%s donor lifecycles differ:\n%s", c.name, strings.Join(differences, "\n"))
 	}
+	recorded := []string{}
 	for i, replay := range current {
-		for _, difference := range sessionDifferences(t, oldRuns[i], replay) {
-			t.Errorf("%s lifecycle %d %s", c.name, i+1, difference)
-		}
+		differences := sessionDifferences(t, oldRuns[i], replay)
 		if c.name != "gree-candidate" {
 			for _, difference := range selectedSessionDifferences(t, c, oldRuns[i], replay) {
-				t.Errorf("%s lifecycle %d selected/%s", c.name, i+1, difference)
+				differences = append(differences, "selected/"+difference)
 			}
+		}
+		slices.Sort(differences)
+		if !sessionDeltasMatch(c.approvedDeltas, differences) {
+			t.Errorf("%s lifecycle %d differences:\n%s\napproved differences:\n%s",
+				c.name, i+1, strings.Join(differences, "\n"), strings.Join(c.approvedDeltas, "\n"))
+		}
+		if i == 0 {
+			recorded = append(recorded, differences...)
 		}
 	}
 	return migrationRowReceipt{
 		Repository: "canbusreg", Kind: "whole-session", Case: c.name,
 		Commit: destSHA, Donor: donorSHA, Destination: destSHA,
 		OldOutput: sessionReceiptOutput(t, oldRuns), NewOutput: sessionReceiptOutput(t, current),
-		Differences: []string{}, Compared: slices.Clone(sessionClasses),
+		Differences: recorded, Compared: slices.Clone(sessionClasses),
 	}
+}
+
+func sessionDeltasMatch(approved, observed []string) bool {
+	ordered := slices.Clone(approved)
+	slices.Sort(ordered)
+	return slices.Equal(ordered, observed)
 }
 
 var sessionClasses = []string{"acquisitions", "sends", "publications", "withdrawals", "outcomes", "public_outputs"}
@@ -1003,5 +1089,34 @@ func TestCANSessionComparesFieldsInEveryClass(t *testing.T) {
 		if !strings.Contains(strings.Join(got, "\n"), want) {
 			t.Errorf("missing difference %q in %v", want, got)
 		}
+	}
+}
+
+func TestCANSessionReceiptRecordsExactApprovedSendDelta(t *testing.T) {
+	before, after := newSessionObservation(), newSessionObservation()
+	after.Sends = append(after.Sends, sessionFrame{ID: 1})
+	const approved = `sends/0: donor=<missing> destination={"data":"","dlc":0,"extended":false,"identifier":1,"index":0,"interface":"","monotonic_ns":0,"raw_dlc":0,"sequence":0}`
+	c := sessionCase{name: "gree-candidate", approvedDeltas: []string{approved}}
+	old := migrationRowJSON(t, [2]sessionObservation{before, before})
+	receipt := compareSession(t, c, old, [2]sessionObservation{after, after}, "donor", "destination")
+	if !slices.Equal(receipt.Differences, c.approvedDeltas) {
+		t.Fatalf("receipt differences = %q, want %q", receipt.Differences, c.approvedDeltas)
+	}
+
+	const first = "sends/0/data: donor=<missing> destination=1"
+	const second = "sends/1/data: donor=1 destination=2"
+	approvals := []string{second, first}
+	for _, observed := range [][]string{
+		nil,
+		{first},
+		{first, "sends/1/data: donor=1 destination=3"},
+		{first, second, "sends/2/data: donor=1 destination=3"},
+	} {
+		if sessionDeltasMatch(approvals, observed) {
+			t.Errorf("accepted differences %q under approvals %q", observed, approvals)
+		}
+	}
+	if !sessionDeltasMatch(approvals, []string{first, second}) {
+		t.Fatal("rejected the exact approval set")
 	}
 }

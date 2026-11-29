@@ -42,9 +42,6 @@ func TestCANWholeSessionOldPath(t *testing.T) {
 	name := os.Getenv("CAN_SESSION_CASE")
 	isLink := name == "link-two-sources"
 	cfg := wholeSessionConfig(t, name)
-	if isLink {
-		cfg = wholeSessionLINKConfig(t, cfg, false)
-	}
 	var runs [2]wholeSessionRecord
 	for i := range runs {
 		runs[i] = replayWholeSession(t, name, cfg, isLink)
@@ -54,6 +51,18 @@ func TestCANWholeSessionOldPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	fmt.Printf("migration-result=%s\n", a)
+}
+
+func TestCANWholeSessionDonorLINKOperands(t *testing.T) {
+	const name = "link-two-sources"
+	cfg := wholeSessionConfig(t, name)
+	if want := readWholeSessionOperands(t, name)["growatt-bms-link-can-context"]; cfg.Context != string(want) {
+		t.Fatal("whole-session LINK probe rewrote the GB01 source contexts")
+	}
+	result := replayWholeSession(t, name, cfg, true)
+	if result.Outcomes["admission"] != "LINK selections require one common route and association identity" || len(result.Acquisitions) != 0 {
+		t.Fatalf("expected donor refusal before acquisition, got %+v", result)
+	}
 }
 
 func wholeSessionConfig(t *testing.T, name string) gateway.GrowattProjectCANConfig {
@@ -91,28 +100,9 @@ func wholeSessionConfig(t *testing.T, name string) gateway.GrowattProjectCANConf
 	return cfg
 }
 
-func wholeSessionLINKConfig(t *testing.T, cfg gateway.GrowattProjectCANConfig, perSourceEndpoints bool) gateway.GrowattProjectCANConfig {
-	t.Helper()
-	contexts, err := parseGrowattProjectContexts(cfg.Context)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// The donor's frozen heterogeneous selection fixture has one endpoint,
-	// group and slot for both sources. Retain the replay interface and route.
-	common := cx21Context(1)
-	for i := range contexts {
-		contexts[i].Endpoint, contexts[i].Group, contexts[i].Slot = common.Endpoint, common.Group, common.Slot
-		if perSourceEndpoints {
-			contexts[i].Endpoint = fmt.Sprintf("%02X", contexts[i].Source)
-		}
-	}
-	cfg.Context = cx21JSON(t, contexts)
-	return cfg
-}
-
 func TestCANWholeSessionDonorRepairs(t *testing.T) {
 	t.Run("LINK refuses per-source endpoints", func(t *testing.T) {
-		cfg := wholeSessionLINKConfig(t, wholeSessionConfig(t, "link-two-sources"), true)
+		cfg := wholeSessionConfig(t, "link-two-sources")
 		_, err := admitGrowattProject(cfg, true)
 		if err == nil || err.Error() != "LINK selections require one common route and association identity" {
 			t.Fatalf("per-source endpoint admission: %v", err)
@@ -164,9 +154,14 @@ func replayWholeSession(t *testing.T, name string, cfg gateway.GrowattProjectCAN
 	}
 	admission, err := admitGrowattProject(cfg, isLink)
 	if err != nil {
+		if isLink {
+			out.Outcomes["admission"] = err.Error()
+			return out
+		}
 		t.Fatalf("admit %s: %v", name, err)
 	}
 	if isLink {
+		out.Outcomes["admission"] = "accepted"
 		assertWholeSessionLINKSources(t, admission.selections)
 	}
 	identity := admission.selections[0].SelectionSpecValue().Interface

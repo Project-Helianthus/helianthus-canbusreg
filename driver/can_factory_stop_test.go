@@ -13,6 +13,7 @@ import (
 
 	"github.com/Project-Helianthus/helianthus-canbusreg/driver/rows/link"
 	"github.com/Project-Helianthus/helianthus-canbusreg/driver/rows/pcs"
+	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 )
 
 type closeUnblocksReceiver struct {
@@ -162,5 +163,71 @@ func TestStopDeadlineClosesReceiverBeforeWaitingForSubmit(t *testing.T) {
 				t.Fatal("Stop confirmed before the receive loop exited")
 			}
 		})
+	}
+}
+
+func TestStopWithoutDeadlineClosesReceiverBeforeWaitingForSubmit(t *testing.T) {
+	barrier := make(chan struct{})
+	release := sync.OnceFunc(func() { close(barrier) })
+	recv := &closeUnblocksReceiver{
+		fakeReceiver: newFakeReceiver(t, "can0", 1),
+		entered:      make(chan struct{}),
+		closed:       make(chan struct{}),
+		barrier:      barrier,
+	}
+	factory := NewFactory()
+	factory.open = func(string) (receiver.Receiver, error) { return recv, nil }
+	inst := startedInstance(t, factory, config("stop-close", `{"interface":"can0"}`, `{"profile":"gree-vrf-can"}`))
+	t.Cleanup(func() {
+		release()
+		recv.once.Do(func() { close(recv.closed) })
+	})
+	path, loopDone := inst.send, inst.done
+	called := make(chan error, 1)
+	go func() {
+		_, err, _ := path.invokeNamed(context.Background(), "time",
+			[]byte(`{"year":24,"month":12,"day":31,"hour":23,"minute":59,"second":58,"weekday":7}`))
+		called <- err
+	}()
+	select {
+	case <-recv.entered:
+	case err := <-called:
+		t.Fatalf("command returned before Submit: %v", err)
+	case <-time.After(time.Second):
+		t.Fatal("Submit did not start")
+	}
+	stopped := make(chan semdriver.CloseReport, 1)
+	go func() { stopped <- inst.Stop(context.Background()) }()
+	select {
+	case <-recv.closed:
+	case <-time.After(time.Second):
+		t.Fatal("Stop without a deadline did not close the receiver while Submit waited for Close")
+	}
+	wait, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	if rep := inst.Stop(wait); rep.Confirmed || !errors.Is(rep.Err, context.DeadlineExceeded) {
+		t.Errorf("Stop with Submit still held after Close = %+v", rep)
+	}
+	release()
+	select {
+	case err := <-called:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Submit did not return after Close and barrier release")
+	}
+	select {
+	case rep := <-stopped:
+		if !rep.Confirmed || rep.Err != nil || recv.closes() != 1 {
+			t.Fatalf("settled Stop = %+v, closes = %d", rep, recv.closes())
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Stop did not settle after Submit returned")
+	}
+	select {
+	case <-loopDone:
+	default:
+		t.Fatal("Stop confirmed before the receive loop exited")
 	}
 }

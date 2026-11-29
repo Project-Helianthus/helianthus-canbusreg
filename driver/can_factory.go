@@ -128,14 +128,12 @@ type instance struct {
 	err      error
 	// send is the path opened for a PCS, LINK or Gree receiver that can submit a
 	// frame. ownsSend is set only for that path, so Stop leaves a path the
-	// caller opened through OpenSend running. closeSend waits for a Submit
-	// already in flight. closeWriter releases a writer this instance opened,
-	// once, after that wait. A sender borrowed from the receiver has no
-	// closeWriter. After a Stop deadline, the receiver closes before the
-	// remaining wait so it can unblock a Submit that depends on Close.
+	// caller opened through OpenSend running. sendGate stops new submissions
+	// and tracks in-flight ones. closeWriter releases a separate writer this
+	// instance opened, once, after submissions drain.
 	send        *Path
 	ownsSend    bool
-	closeSend   func(context.Context) error
+	sendGate    *submitGate
 	closeWriter func() error
 	// stopWait is closed when the close finishes. A later Stop waits on it.
 	// stopSettled is set only after that close finishes, so a deadline that
@@ -270,7 +268,7 @@ func (i *instance) openProjectSend(identity canbus.InterfaceIdentity, recv recei
 		if err != nil {
 			return nil, false, err
 		}
-		i.closeSend = gate.finish
+		i.sendGate = gate
 		return path, true, nil
 	}
 	if i.write == nil {
@@ -286,7 +284,7 @@ func (i *instance) openProjectSend(identity canbus.InterfaceIdentity, recv recei
 		releaseWriter(sender)
 		return nil, false, err
 	}
-	i.closeSend = gate.finish
+	i.sendGate = gate
 	if c, ok := sender.(interface{ Close() error }); ok {
 		i.closeWriter = c.Close
 	}
@@ -296,9 +294,9 @@ func (i *instance) openProjectSend(identity canbus.InterfaceIdentity, recv recei
 // releaseSend finishes an in-flight Submit and closes a writer this instance
 // opened. Start calls it when registration fails before the receive loop runs.
 func (i *instance) releaseSend() {
-	if i.closeSend != nil {
-		_ = i.closeSend(context.Background())
-		i.closeSend = nil
+	if i.sendGate != nil {
+		<-i.sendGate.seal()
+		i.sendGate = nil
 	}
 	if i.closeWriter != nil {
 		_ = i.closeWriter()
@@ -327,11 +325,10 @@ func (g *submitGate) Submit(frame canbus.Frame) (periodic.Submission, error) {
 	return g.inner.Submit(frame)
 }
 
-// finish refuses later Submit calls and waits for one already inside Submit.
-// A cancelled context leaves that call running and returns without closing
-// over it. A Submit that finishes as the deadline expires is waited out.
-func (g *submitGate) finish(ctx context.Context) error {
+// seal refuses later Submit calls and signals when in-flight calls finish.
+func (g *submitGate) seal() <-chan struct{} {
 	g.mu.Lock()
+	defer g.mu.Unlock()
 	if g.drained == nil {
 		g.drained = make(chan struct{})
 		go func() {
@@ -339,19 +336,7 @@ func (g *submitGate) finish(ctx context.Context) error {
 			close(g.drained)
 		}()
 	}
-	finished := g.drained
-	g.mu.Unlock()
-	select {
-	case <-finished:
-		return nil
-	case <-ctx.Done():
-		select {
-		case <-finished:
-			return nil
-		default:
-			return ctx.Err()
-		}
-	}
+	return g.drained
 }
 
 func releaseWriter(sender periodic.Sender) {
@@ -431,8 +416,9 @@ func (i *instance) FenceWithdrawal() {
 // started was set. The call that owns shutdown does not confirm while
 // Submit is in flight or before the receive loop exits. A deadline that
 // expires first returns an unconfirmed report. Shutdown then closes the
-// receiver before waiting for Submit and the receive loop to finish. A
-// finished close is what every later Stop returns.
+// receiver before waiting for Submit and the receive loop to finish. With
+// no deadline, Stop closes a receiver that supplies the sender before
+// waiting for Submit. A finished close is what every later Stop returns.
 func (i *instance) Stop(ctx context.Context) semdriver.CloseReport {
 	for {
 		i.mu.Lock()
@@ -498,13 +484,14 @@ func (i *instance) settleStop(wait chan struct{}, report semdriver.CloseReport) 
 	close(wait)
 }
 
-// drainStop stops the owned send path and waits for an in-flight Submit
-// before closing the transport and waiting for the receive loop. A deadline
-// during either wait leaves the remaining work for continueStop. A writer
-// Close error is retained even when it matches the expired deadline.
+// drainStop stops the owned send path and drains in-flight submissions.
+// A deadline during the drain or receive wait leaves the remaining work for
+// continueStop. A writer Close error is retained even when it matches the
+// expired deadline.
 func (i *instance) drainStop(ctx context.Context) (semdriver.CloseReport, bool) {
 	i.mu.Lock()
-	path, owns, closeSend := i.send, i.ownsSend, i.closeSend
+	path, owns, sendGate := i.send, i.ownsSend, i.sendGate
+	_, receiverSends := i.recv.(periodic.Sender)
 	if owns {
 		i.send, i.ownsSend = nil, false
 	}
@@ -512,16 +499,25 @@ func (i *instance) drainStop(ctx context.Context) (semdriver.CloseReport, bool) 
 	if owns && path != nil {
 		path.Stop()
 	}
-	if closeSend != nil {
-		err := closeSend(ctx)
-		if err != nil && errors.Is(err, ctx.Err()) {
-			// Fence before returning the unconfirmed report.
+	if sendGate != nil {
+		drained := sendGate.seal()
+		if _, hasDeadline := ctx.Deadline(); !hasDeadline && receiverSends {
+			// Close can unblock a Submit on this receiver.
 			i.fencePublication()
-			return semdriver.CloseReport{Err: err}, false
+			i.closeOpenedReceiver()
 		}
-		i.noteStopErr(err)
+		select {
+		case <-drained:
+		case <-ctx.Done():
+			select {
+			case <-drained:
+			default:
+				i.fencePublication()
+				return semdriver.CloseReport{Err: ctx.Err()}, false
+			}
+		}
 		i.mu.Lock()
-		i.closeSend = nil
+		i.sendGate = nil
 		i.mu.Unlock()
 	}
 	i.mu.Lock()
@@ -583,9 +579,7 @@ func (i *instance) noteStopErr(err error) {
 	i.mu.Unlock()
 }
 
-// fencePublication stops further publication when Stop returns before Submit
-// does. Cancelling the receive context ends the loop. The receiver stays open
-// until that Submit returns.
+// fencePublication stops further publication and cancels the receive context.
 func (i *instance) fencePublication() {
 	i.mu.Lock()
 	i.fenced = true

@@ -451,6 +451,26 @@ func linkObservation(entry LINKEntry, in canbusreg.LINKInput, ctx associationCon
 	}
 }
 
+// nativeValidity is the namespace status of one native row. A refusal reason
+// is invalid, and a row with no value is absent. A vector position the hook
+// withholds carries outside_domain plus its own disposition. unconfigured and
+// absent stay those statuses; any other refusal stays invalid.
+func nativeValidity(n *roweval.Native, hasValue bool) string {
+	if n.Reason == roweval.ReasonOutsideDomain {
+		switch n.Disposition {
+		case "unconfigured", "absent":
+			return n.Disposition
+		}
+	}
+	if n.Reason != "" {
+		return "invalid"
+	}
+	if !hasValue {
+		return "absent"
+	}
+	return "good"
+}
+
 // markInvalidDisposition records a reason on a fine word the summary decoder
 // refused. The evaluator copies that refusal onto the disposition and leaves
 // the reason empty. An empty reason publishes the raw word as a good reading,

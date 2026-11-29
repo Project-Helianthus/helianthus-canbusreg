@@ -417,12 +417,7 @@ func rawDocument(e canbusreg.Evidence, common bool) nsRaw {
 }
 func rowFrom(n *roweval.Native, at time.Duration) nsRow {
 	text, ok := nativeText(n.Value)
-	validity := "good"
-	if n.Reason != "" {
-		validity = "invalid"
-	} else if !ok {
-		validity = "absent"
-	}
+	validity := nativeValidity(n, ok)
 	row := nsRow{unit: n.Unit, validity: validity, received: strconv.FormatInt(at.Nanoseconds(), 10), seen: true}
 	if ok {
 		row.value = &text

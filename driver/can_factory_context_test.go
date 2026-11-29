@@ -515,6 +515,24 @@ func TestLinkContextReachesEachSource(t *testing.T) {
 	assertDisposition(t, openCells["growatt.bms.link.cell_voltage_4.02"], "unconfigured")
 	assertDisposition(t, heldCells["growatt.bms.link.cell_voltage_1.01"], "absent")
 	assertDisposition(t, heldCells["growatt.bms.link.cell_voltage_2.01"], "absent")
+	// The registered namespace must keep those dispositions. A reason on the
+	// withheld row would otherwise serialize both cells as invalid.
+	reg := &memRegistry{}
+	if err := inst.registerNamespace(reg); err != nil {
+		t.Fatal(err)
+	}
+	inst.observeNamespace(nsEvidence(t, "can0", 1, 2, 2*time.Millisecond, 0x1810F402, true, cells))
+	inst.observeNamespace(nsEvidence(t, "can0", 1, 3, 3*time.Millisecond, 0x1810F401, true, cells))
+	assertReadingValidity(t, reg, "growatt.bms.link.cell_voltage_3.02", "unconfigured")
+	assertReadingValidity(t, reg, "growatt.bms.link.cell_voltage_1.01", "absent")
+	accepted := readReading(t, reg, "growatt.bms.link.cell_voltage_1.02")
+	if accepted.Value == nil || *accepted.Value != "32e2" || accepted.Unit != "mV" || accepted.Validity != "good" {
+		shown := ""
+		if accepted.Value != nil {
+			shown = *accepted.Value
+		}
+		t.Fatalf("accepted cell value %q unit %s validity %s", shown, accepted.Unit, accepted.Validity)
+	}
 	openSensors := linkEval(t, inst, 0x1830F402, fine)
 	assertNativeQuantity(t, openSensors["growatt.bms.link.temperature_1.02"], "30")
 	assertNativeQuantity(t, openSensors["growatt.bms.link.temperature_2.02"], "25")
@@ -640,6 +658,14 @@ func linkEval(t *testing.T, inst *instance, id uint32, payload []byte) map[strin
 		t.Fatalf("%#x: %q %v", id, reason, err)
 	}
 	return ev
+}
+
+func assertReadingValidity(t *testing.T, reg *memRegistry, local, want string) {
+	t.Helper()
+	got := readReading(t, reg, local)
+	if got.Validity != want || got.Value != nil {
+		t.Fatalf("%s validity %s value %v, want %s and no value", local, got.Validity, got.Value, want)
+	}
 }
 
 func assertDisposition(t *testing.T, ev roweval.Evaluation, want string) {

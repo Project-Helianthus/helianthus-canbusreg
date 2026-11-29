@@ -1,0 +1,192 @@
+package driver
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+
+	canbusreg "github.com/Project-Helianthus/helianthus-canbusreg"
+	"github.com/Project-Helianthus/helianthus-canbusreg/driver/rows/pcs"
+	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/roweval"
+)
+
+// requireExtendedPCSRoute refuses an extended selection whose route is unset.
+// A missing route is not assumed. Standard and parallel selections keep an
+// unset route.
+func requireExtendedPCSRoute(s PCSSelection) error {
+	if s.Flavor == "pcs-extended19" && !s.RouteSet {
+		return errors.New("options: pcs route is required")
+	}
+	return nil
+}
+
+// validatePCSRouteMembers checks source, destination and route_set on the pcs
+// object. Unknown keys stay with the strict options decoder. Omitted keys stay
+// zero. Duplicate, null and mistyped values of these three are refused; other
+// pcs members keep the decoder's own handling.
+func validatePCSRouteMembers(raw json.RawMessage) error {
+	member, ok := lastMember(raw, "pcs")
+	if !ok {
+		return nil
+	}
+	trimmed := bytes.TrimSpace(member)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	return validatePCSRouteObject(trimmed)
+}
+
+func lastMember(raw json.RawMessage, name string) (json.RawMessage, bool) {
+	dec := json.NewDecoder(bytes.NewReader(bytes.TrimSpace(raw)))
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, false
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' {
+		return nil, false
+	}
+	var found json.RawMessage
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return nil, false
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return nil, false
+		}
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			return nil, false
+		}
+		if strings.EqualFold(key, name) {
+			found = append(json.RawMessage(nil), value...)
+		}
+	}
+	return found, found != nil
+}
+
+func validatePCSRouteObject(raw json.RawMessage) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil {
+		return errors.New("options: pcs is mistyped")
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' {
+		return errors.New("options: pcs is mistyped")
+	}
+	seen := map[string]bool{}
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return errors.New("options: pcs is mistyped")
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return errors.New("options: pcs is mistyped")
+		}
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			return fmt.Errorf("options: pcs.%s is mistyped", key)
+		}
+		name, route := canonicalRouteKey(key)
+		if !route {
+			continue
+		}
+		if seen[name] {
+			return fmt.Errorf("options: pcs.%s is duplicated", name)
+		}
+		seen[name] = true
+		if err := validateRouteValue(name, value); err != nil {
+			return err
+		}
+	}
+	end, err := dec.Token()
+	if err != nil || end != json.Delim('}') {
+		return errors.New("options: pcs is mistyped")
+	}
+	return nil
+}
+
+func canonicalRouteKey(key string) (string, bool) {
+	switch {
+	case strings.EqualFold(key, "source"):
+		return "source", true
+	case strings.EqualFold(key, "destination"):
+		return "destination", true
+	case strings.EqualFold(key, "route_set"):
+		return "route_set", true
+	default:
+		return "", false
+	}
+}
+
+func validateRouteValue(name string, raw json.RawMessage) error {
+	if name == "route_set" {
+		_, err := parseBool(raw, "pcs.route_set")
+		return err
+	}
+	_, err := parseByte(raw, "pcs."+name)
+	return err
+}
+
+// evaluatePCSExtended returns the rows of the extended evaluations when the
+// selection's flavor is the extended one and the frame's route matches.
+// Another flavor, a route that does not match, and a frame neither evaluation
+// turns into rows give nothing. The decoder status is not a row.
+func (i *instance) evaluatePCSExtended(sel canbusreg.Selection, in canbusreg.PCSStandardPCSInput, e canbusreg.Evidence) (map[string]roweval.Evaluation, roweval.Reason, error) {
+	if i.config.Options.PCS == nil || i.config.Options.PCS.Flavor != "pcs-extended19" {
+		return nil, "", nil
+	}
+	linkIn := in.LINKInput
+	observed, reason, err := pcs.EvaluateExtended(sel, linkIn)
+	if err != nil {
+		return nil, "", err
+	}
+	if reason == "" && len(observed.Rows) > 0 {
+		return i.attachExtendedCandidates(sel, linkIn, e, observed.Rows, pcs.ExtendedQualifiers)
+	}
+	faults, reason, err := pcs.EvaluateExtendedFaults(sel, linkIn)
+	if err != nil {
+		return nil, "", err
+	}
+	if reason == "" && len(faults.Rows) > 0 {
+		return i.attachExtendedCandidates(sel, linkIn, e, faults.Rows, pcs.ExtendedFaultQualifiers)
+	}
+	return nil, "", nil
+}
+
+// attachExtendedCandidates keeps the evaluator's rows and attaches a candidate
+// only where the extended binding table already admits that row's selector.
+// The selector is the one the row declares, with the route bytes zero; the
+// frame identifier is not rebuilt here.
+func (i *instance) attachExtendedCandidates(sel canbusreg.Selection, in canbusreg.LINKInput, e canbusreg.Evidence, rows map[string]roweval.Evaluation, qualifiers func(canbusreg.Selection, canbusreg.LINKInput, uint32) roweval.Qualifiers) (map[string]roweval.Evaluation, roweval.Reason, error) {
+	table := pcs.BoundExtendedTable()
+	admitted := map[pcs.Selector]struct{}{}
+	var kind uint32
+	for _, row := range table.Native {
+		if row.ID == "" {
+			continue
+		}
+		if _, ok := rows[row.ID]; !ok {
+			continue
+		}
+		admitted[row.At] = struct{}{}
+		kind = row.At.Identifier >> 16
+	}
+	if len(admitted) == 0 {
+		return rows, "", nil
+	}
+	extra, err := candidatesOf(table, e, qualifiers(sel, in, kind), pcs.Descriptors(), i.projectTemplate(e, policyOf(table.Bindings), ""), projectRoles(i.key, "", table.Bindings), func(at pcs.Selector) bool {
+		_, ok := admitted[at]
+		return ok
+	})
+	if err != nil {
+		return nil, "", err
+	}
+	return mergeCandidates(rows, extra), "", nil
+}

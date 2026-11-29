@@ -53,6 +53,9 @@ func finishParse(iface string, raw json.RawMessage, o Options) (InstanceConfig, 
 	)
 	switch o.Profile {
 	case ProfilePCS:
+		if err := validatePCSRouteMembers(raw); err != nil {
+			return InstanceConfig{}, err
+		}
 		cfg, err = finishPCS(iface, o)
 	case ProfileLINK:
 		cfg, err = finishLINK(iface, o)
@@ -107,6 +110,9 @@ func finishPCS(iface string, o Options) (InstanceConfig, error) {
 	}
 	if o.PCS == nil {
 		return InstanceConfig{}, errors.New("options: pcs is required")
+	}
+	if err := requireExtendedPCSRoute(*o.PCS); err != nil {
+		return InstanceConfig{}, err
 	}
 	id, err := probeIdentity(iface)
 	if err != nil {
@@ -278,7 +284,7 @@ func (i *instance) evaluatePCS(e canbusreg.Evidence) (map[string]roweval.Evaluat
 	in := pcsInput(sel, e, ctx)
 	frame := e.Frame.ID()
 	if frame.Extended() {
-		return nil, "", nil
+		return i.evaluatePCSExtended(sel, in, e)
 	}
 	switch frame.Value() {
 	case 0x311, 0x313, 0x314:

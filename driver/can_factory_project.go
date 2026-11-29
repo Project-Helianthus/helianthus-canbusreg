@@ -416,7 +416,27 @@ func linkObservation(entry LINKEntry, in canbusreg.LINKInput, ctx associationCon
 	case 0x1810, 0x1811, 0x1812, 0x1813:
 		return link.EvaluateVector(entry.Selection, in, link.VectorState{Kind: "cells", Count: ctx.Cells.Count, CountValid: ctx.Cells.CountValid}, ctx.cellGates())
 	case 0x1830:
-		return link.EvaluateVector(entry.Selection, in, link.VectorState{Kind: "temperatures", Count: ctx.Sensors.Count, CountValid: ctx.Sensors.CountValid}, ctx.sensorGates())
+		res, reason, err := link.EvaluateVector(entry.Selection, in, link.VectorState{Kind: "temperatures", Count: ctx.Sensors.Count, CountValid: ctx.Sensors.CountValid}, ctx.sensorGates())
+		if err != nil || reason != "" || ctx.TemperatureValid {
+			return res, reason, err
+		}
+		// A false temperature assertion withholds the typed channel values.
+		// The sensor count and the channel gates do not accept them alone.
+		for id, ev := range res.Rows {
+			if ev.Native == nil || ev.Native.Value == nil {
+				continue
+			}
+			native := *ev.Native
+			native.Value = nil
+			native.Unit = ""
+			native.Disposition = "raw"
+			ev.Native = &native
+			res.Rows[id] = ev
+			if res.Grades != nil {
+				res.Grades[id] = "Unknown"
+			}
+		}
+		return res, "", nil
 	case 0x1809, 0x18fb:
 		return link.EvaluateIdentity(entry.Selection, in)
 	case 0x1850, 0x1851, 0x1852, 0x1853, 0x1861, 0x1869:

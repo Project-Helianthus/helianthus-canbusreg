@@ -208,7 +208,9 @@ func TestDuplicateContextMemberIsRefused(t *testing.T) {
 	// false in the first entry would otherwise become the true of the second
 	// before strict context validation runs.
 	first := strings.Replace(openText(1), `"publisher_resolved":true`, `"publisher_resolved":false`, 1)
-	body := `{"profile":"growatt-bms-can-pcs","cache_age":1000000000,"pcs":` + pcsSelectionJSON + `,"context":[` + first + `],"context":[` + openText(1) + `]}`
+	// The second key differs only by case. The decoder still binds it to context,
+	// so the later true would replace publisher_resolved false.
+	body := `{"profile":"growatt-bms-can-pcs","cache_age":1000000000,"pcs":` + pcsSelectionJSON + `,"context":[` + first + `],"Context":[` + openText(1) + `]}`
 	requireOptionError(t, body, "context is duplicated")
 }
 
@@ -511,6 +513,20 @@ func TestLinkContextReachesEachSource(t *testing.T) {
 	assertNativeQuantity(t, openSensors["growatt.bms.link.temperature_2.02"], "25")
 	assertDisposition(t, openSensors["growatt.bms.link.temperature_3.02"], "unconfigured")
 	assertDisposition(t, linkEval(t, inst, 0x1830F401, fine)["growatt.bms.link.temperature_1.01"], "absent")
+	// The sensor count and channel gates stay valid. Only temperature_valid flips,
+	// and that alone must leave the 0x1830 readings without typed values.
+	inst.config.Context[0].TemperatureValid = false
+	cold := linkEval(t, inst, 0x1830F402, fine)
+	for _, id := range []string{
+		"growatt.bms.link.temperature_1.02",
+		"growatt.bms.link.temperature_2.02",
+		"growatt.bms.link.temperature_3.02",
+		"growatt.bms.link.temperature_4.02",
+	} {
+		if cold[id].Native == nil || cold[id].Native.Value != nil {
+			t.Fatalf("%s carries a typed value %+v", id, cold[id].Native)
+		}
+	}
 }
 
 func linkEval(t *testing.T, inst *instance, id uint32, payload []byte) map[string]roweval.Evaluation {

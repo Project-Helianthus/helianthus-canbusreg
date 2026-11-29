@@ -182,8 +182,8 @@ func ParseConfig(transport, options json.RawMessage) (InstanceConfig, error) {
 }
 
 // rejectDuplicateContext refuses a second context member on the options object.
-// The outer decoder would otherwise keep only the last value, so a later true
-// could replace publisher_resolved false before context validation runs.
+// The decoder matches that member without regard to case and keeps the last
+// value, so a later true could replace publisher_resolved false.
 func rejectDuplicateContext(raw json.RawMessage) error {
 	dec := json.NewDecoder(bytes.NewReader(bytes.TrimSpace(raw)))
 	tok, err := dec.Token()
@@ -208,7 +208,7 @@ func rejectDuplicateContext(raw json.RawMessage) error {
 		if err := dec.Decode(&value); err != nil {
 			return nil
 		}
-		if key != "context" {
+		if !strings.EqualFold(key, "context") {
 			continue
 		}
 		if seen {

@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"math/big"
+	"reflect"
 	"sort"
 	"sync"
 
@@ -35,8 +37,10 @@ func finishGree(iface string, o Options) (InstanceConfig, error) {
 }
 
 // greeHold keeps one instance's register images apart from the instance
-// struct. The host stamps each batch's sequence, so this record has no
-// semantic-revision counter.
+// struct. issued is the last candidate handed to the host for each id, so a
+// later observation keeps that revision when nothing else changed and advances
+// it by one when the candidate changes. samples are the source readings of the
+// evaluation that is about to be staged.
 // greeTouch is one point as observed by the fragment that covered it.
 // A later fragment must not give that point its own receipt or digest.
 type greeTouch struct {
@@ -53,6 +57,8 @@ type greeHold struct {
 	touched  []greeTouch
 	seen     map[string]greeTouch
 	bindings map[semreg.NativeBindingID]semreg.ResourceID
+	issued   map[semreg.CandidateID]semreg.FactCandidate
+	samples  []semdriver.Sample
 }
 
 var greeHolds sync.Map
@@ -66,6 +72,7 @@ func greeHoldOf(i *instance) *greeHold {
 		classes:  map[string]canbusreg.GreeVRFDeviceClass{},
 		seen:     map[string]greeTouch{},
 		bindings: map[semreg.NativeBindingID]semreg.ResourceID{},
+		issued:   map[semreg.CandidateID]semreg.FactCandidate{},
 	}
 	actual, _ := greeHolds.LoadOrStore(i, h)
 	return actual.(*greeHold)
@@ -311,6 +318,7 @@ func (i *instance) greeEvaluations() (map[string]roweval.Evaluation, error) {
 	h := greeHoldOf(i)
 	h.mu.Lock()
 	h.bindings = map[semreg.NativeBindingID]semreg.ResourceID{}
+	h.samples = nil
 	touched := append([]greeTouch(nil), h.touched...)
 	bridge := h.bridge
 	classes := maps.Clone(h.classes)
@@ -379,11 +387,78 @@ func (i *instance) admitGree(out map[string]roweval.Evaluation, evidence canbusr
 	if err != nil || result.Evaluation.Candidate == nil {
 		return
 	}
-	out[string(result.Evaluation.Candidate.CandidateID)] = result.Evaluation
 	h := greeHoldOf(i)
 	h.mu.Lock()
+	issued := h.issue(*result.Evaluation.Candidate)
+	result.Evaluation.Candidate = &issued
 	h.bindings[binding] = resource
+	if result.Source != nil {
+		h.samples = append(h.samples, semdriver.Sample{
+			From: *result.Source, Candidate: issued,
+			Receipt: semdriver.ReceiptStamp{At: issued.Times.ReceiptMonotonic},
+		})
+	}
 	h.mu.Unlock()
+	out[string(issued.CandidateID)] = result.Evaluation
+}
+
+// issue assigns the candidate revision the host accepts: the first observation
+// is 1, an unchanged observation keeps its revision, and a changed observation
+// advances by one. The frame sequence is not a candidate revision.
+func (h *greeHold) issue(fact semreg.FactCandidate) semreg.FactCandidate {
+	prev, ok := h.issued[fact.CandidateID]
+	if !ok {
+		fact.Revision = "1"
+		h.issued[fact.CandidateID] = fact
+		return fact
+	}
+	kept := prev.Revision
+	prev.Revision = "0"
+	fact.Revision = "0"
+	if reflect.DeepEqual(prev, fact) {
+		fact.Revision = kept
+	} else {
+		fact.Revision = nextGreeRevision(kept)
+	}
+	h.issued[fact.CandidateID] = fact
+	return fact
+}
+
+func nextGreeRevision(v semreg.Uint64) semreg.Uint64 {
+	n := new(big.Int)
+	if _, ok := n.SetString(string(v), 10); !ok {
+		return "1"
+	}
+	return semreg.Uint64(n.Add(n, big.NewInt(1)).String())
+}
+
+func (i *instance) takeGreeSamples() []semdriver.Sample {
+	if i == nil || i.config.Options.Profile != ProfileGree {
+		return nil
+	}
+	v, ok := greeHolds.Load(i)
+	if !ok {
+		return nil
+	}
+	h := v.(*greeHold)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	samples := h.samples
+	h.samples = nil
+	return samples
+}
+
+// greeReceiveAdmitted reports whether a Gree record belongs to the interface
+// opened for this instance. A direct evaluation before Start has no binding
+// and keeps the record. Any other profile is unchanged.
+func (i *instance) greeReceiveAdmitted(evidence canbusreg.Evidence) bool {
+	if i.config.Options.Profile != ProfileGree {
+		return true
+	}
+	i.mu.Lock()
+	bound := i.bound
+	i.mu.Unlock()
+	return bound.Name() == "" || evidence.Interface == bound
 }
 
 func (i *instance) greeTemplate(evidence canbusreg.Evidence, binding semreg.NativeBindingID, id semreg.CandidateID) semreg.FactCandidate {
@@ -440,7 +515,7 @@ func greeBindingID(instance, anchor, zone string, zoneSubject bool) semreg.Nativ
 }
 
 func greeCandidateID(instance, anchor, subject, zone string, point canbusreg.GreeVRFTypedPoint) semreg.CandidateID {
-	return semreg.CandidateID("candidate." + instance + "." + anchor + "." + subject + "." + zone + "." + greePointLabel(point))
+	return semreg.CandidateID("candidate/" + instance + "/" + anchor + "/" + subject + "/" + zone + "/" + greePointLabel(point))
 }
 
 func greePointLabel(point canbusreg.GreeVRFTypedPoint) string {

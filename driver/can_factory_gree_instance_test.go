@@ -4,15 +4,23 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
+	"math/big"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/Project-Helianthus/helianthus-canbus"
 	"github.com/Project-Helianthus/helianthus-canbus/periodic"
+	"github.com/Project-Helianthus/helianthus-canbus/receiver"
+	semhost "github.com/Project-Helianthus/helianthus-semreg/semreg/host"
+	"github.com/Project-Helianthus/helianthus-semreg/semreg/runtime"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
+	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/roweval"
 
 	canbusreg "github.com/Project-Helianthus/helianthus-canbusreg"
@@ -673,4 +681,440 @@ func TestConcurrentGreeSettingsKeepSeparateReports(t *testing.T) {
 	if err != nil || out.Status != canbusreg.GreeVRFReported || out.Report == nil || out.Report.Point.Key.Unit != 32 {
 		t.Fatalf("unit 32 %+v err=%v", out, err)
 	}
+}
+
+func TestGreeUnitsMemberIsRejectedWhenPresentOnAnotherProfile(t *testing.T) {
+	for _, options := range []string{
+		`{"profile":"growatt-bms-can-v104","units":[]}`,
+		`{"profile":"growatt-bms-can-v104","units":null}`,
+	} {
+		_, err := NewFactory().Plan(config("gree-plan", `{"interface":"can0"}`, options))
+		if err == nil || !strings.Contains(err.Error(), `units applies only to profile "gree-vrf-can"`) {
+			t.Fatalf("%s: %v", options, err)
+		}
+	}
+	if plans, err := NewFactory().Plan(config("v104", `{"interface":"can0"}`, `{"profile":"growatt-bms-can-v104"}`)); err != nil || len(plans) != 1 {
+		t.Fatalf("omitted units: %v %v", plans, err)
+	}
+	for _, options := range []string{
+		`{"profile":"gree-vrf-can","units":[]}`,
+		`{"profile":"gree-vrf-can","units":null}`,
+	} {
+		if plans, err := NewFactory().Plan(config("gree-empty", `{"interface":"can0"}`, options)); err != nil || len(plans) != 1 {
+			t.Fatalf("%s: %v %v", options, plans, err)
+		}
+	}
+}
+
+func TestGreeReportOfferDoesNotBlockOnASlowSubscriber(t *testing.T) {
+	q := newReportQueue()
+	t.Cleanup(q.stop)
+	first := q.subscribe()
+	second := q.subscribe()
+	id, err := canbus.NewInterfaceIdentity("can0", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q.offer(settingReport(t, id, greeDataID(32, 0x73), []byte{0, 0xe6, 0}, sendGeneration, time.Millisecond))
+	select {
+	case got := <-second:
+		if got.Point.Key.Unit != 32 {
+			t.Fatalf("report %+v", got.Point.Key)
+		}
+	default:
+		t.Fatal("a subscriber that has not read blocked delivery to the next subscriber")
+	}
+	select {
+	case <-first:
+	default:
+		t.Fatal("the first subscriber did not keep its own copy")
+	}
+}
+
+func TestGreeSettingReportOfferedDuringSubmitSurvivesTheDeadline(t *testing.T) {
+	sim := periodic.NewSimulated(liveClock().Now)
+	sender := &scriptedSender{inner: sim}
+	id, err := canbus.NewInterfaceIdentity("can0", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path, err := NewPath(InstanceConfig{Interface: "can0", Options: Options{
+		Profile: ProfileGree, Units: GreeUnits{{Anchor: "equip-one", Unit: 32}},
+	}}, id, sender, liveClock())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(path.Stop)
+	sender.after = func(sub periodic.Submission) {
+		path.OfferGreeReport(settingReport(t, path.identity, greeDataID(32, 0x73), []byte{0, 0xe6, 0}, sendGeneration, sub.Monotonic+1))
+		time.Sleep(250 * time.Millisecond)
+	}
+	deadline := time.Now().Add(80 * time.Millisecond)
+	out, err := path.ExecuteGreeSetting(context.Background(), deadline, canbusreg.GreeVRFIndoorUnit, 32, 0x73, 0, 230)
+	if err != nil || out.Status != canbusreg.GreeVRFReported || out.Report == nil || !time.Now().After(deadline) {
+		t.Fatalf("status %s err %v after deadline %v report %v", out.Status, err, time.Now().After(deadline), out.Report != nil)
+	}
+}
+
+func TestGreeCandidateIDsKeepDottedAnchorsApart(t *testing.T) {
+	point := canbusreg.GreeVRFTypedPoint{Row: canbusreg.GreeVRFDictionaryRow{Type: 0x20, Coordinate: 0, Kind: canbusreg.GreeVRFDictionaryByte}}
+	if greeCandidateID("gree-host", "room.zone.west", "zone", "main", point) == greeCandidateID("gree-host", "room", "zone", "west.zone.main", point) {
+		t.Fatal("room.zone.west/main and room/west.zone.main share a candidate id")
+	}
+	if greeCandidateID("gree-host", "a.zone.b", "zone", "c", point) == greeCandidateID("gree-host", "a", "zone", "b.zone.c", point) {
+		t.Fatal("a.zone.b/c and a/b.zone.c share a candidate id")
+	}
+	high, low := int32(2), int32(1)
+	options := greeUnitsJSON(t, GreeUnits{
+		{Anchor: "room.zone.west", Unit: 32, Zones: []GreeZoneRelation{{Zone: "main", Basis: "supply", Priority: &high}}},
+		{Anchor: "room", Unit: 33, Zones: []GreeZoneRelation{{Zone: "west.zone.main", Basis: "supply", Priority: &low}}},
+	})
+	recv := newPushReceiver(t, "can0", 1)
+	site, tracked := openPushHost(t, "gree-dots", options, recv)
+	recv.push(1, recv.identity, greeDataID(32, 0x10), []byte{0, 1, 0, 1, 0, 0x40, 0x60})
+	recv.push(2, recv.identity, greeDataID(32, 0x20), []byte{0, 20})
+	recv.push(3, recv.identity, greeDataID(33, 0x10), []byte{0, 1, 0, 1, 0, 0x40, 0x60})
+	recv.push(4, recv.identity, greeDataID(33, 0x20), []byte{0, 40})
+	waitReceived(t, tracked.take("gree-dots"), 4)
+	cut := waitGreeCut(t, site, func(cut semdriver.SemanticCut) bool {
+		temps := greeTemperatures(cut)
+		return len(temps) == 2
+	})
+	temps := greeTemperatures(cut)
+	if len(temps) != 2 || temps[0].coefficient == temps[1].coefficient || temps[0].id == temps[1].id {
+		t.Fatalf("temperatures %+v", temps)
+	}
+	var west, room bool
+	for _, temp := range temps {
+		if strings.Contains(temp.id, "/room.zone.west/") {
+			west = true
+		}
+		if strings.Contains(temp.id, "/room/zone/west.zone.main/") {
+			room = true
+		}
+	}
+	if !west || !room {
+		t.Fatalf("both zones are not in the cut: %+v", temps)
+	}
+}
+
+func TestGreeHostKeepsCandidateRevisionsContiguous(t *testing.T) {
+	t.Run("fault after interleaved frame", func(t *testing.T) {
+		priority := int32(1)
+		options := greeUnitsJSON(t, GreeUnits{{
+			Anchor: "equip-one", Unit: 32,
+			Zones: []GreeZoneRelation{{Zone: "zone-main", Basis: "supply", Priority: &priority}},
+		}})
+		recv := newPushReceiver(t, "can0", 1)
+		site, tracked := openPushHost(t, "gree-fault", options, recv)
+		inst := tracked.take("gree-fault")
+		recv.push(1, recv.identity, greeDataID(32, 0x10), []byte{0, 1, 0, 1, 0, 0x40, 0x60})
+		recv.push(2, recv.identity, greeDataID(32, 0x1e), []byte{0, 1})
+		first := waitGreeCut(t, site, func(cut semdriver.SemanticCut) bool {
+			token, _, _, ok := greeCutSymbol(cut, "thermal.status.terminal_unit_fault")
+			return ok && token == "thermal.status.terminal_unit_fault.present"
+		})
+		_, revision, semantic, _ := greeCutSymbol(first, "thermal.status.terminal_unit_fault")
+		recv.push(3, recv.identity, 0x100, []byte{1, 2, 3})
+		waitReceived(t, inst, 3)
+		mid := waitGreeCut(t, site, func(semdriver.SemanticCut) bool { return true })
+		_, _, midSemantic, _ := greeCutSymbol(mid, "thermal.status.terminal_unit_fault")
+		recv.push(4, recv.identity, greeDataID(32, 0x1e), []byte{0, 0})
+		next := waitGreeCut(t, site, func(cut semdriver.SemanticCut) bool {
+			token, _, _, ok := greeCutSymbol(cut, "thermal.status.terminal_unit_fault")
+			return ok && token == "thermal.status.terminal_unit_fault.clear"
+		})
+		_, nextRevision, nextSemantic, _ := greeCutSymbol(next, "thermal.status.terminal_unit_fault")
+		if nextRevision != nextGreeRevision(revision) || !revisionLess(midSemantic, nextSemantic) || !revisionLess(semantic, nextSemantic) {
+			t.Fatalf("present %s/%s clear %s/%s", revision, semantic, nextRevision, nextSemantic)
+		}
+	})
+	t.Run("power off reuses mode evidence", func(t *testing.T) {
+		priority := int32(1)
+		options := greeUnitsJSON(t, GreeUnits{{
+			Anchor: "equip-one", Unit: 32,
+			Zones: []GreeZoneRelation{{Zone: "zone-main", Basis: "supply", Priority: &priority}},
+		}})
+		recv := newPushReceiver(t, "can0", 1)
+		site, _ := openPushHost(t, "gree-power", options, recv)
+		recv.push(1, recv.identity, greeDataID(32, 0x10), []byte{0, 1, 0, 1, 0, 0x40, 0x60})
+		recv.push(2, recv.identity, greeDataID(32, 0x21), []byte{0, 1})
+		recv.push(3, recv.identity, greeDataID(32, 0x1f), []byte{0, 1})
+		cool := waitGreeCut(t, site, func(cut semdriver.SemanticCut) bool {
+			token, _, _, ok := greeCutSymbol(cut, "thermal.mode.terminal_unit")
+			return ok && token == "thermal.mode.terminal_unit.cool"
+		})
+		_, revision, semantic, _ := greeCutSymbol(cool, "thermal.mode.terminal_unit")
+		recv.push(4, recv.identity, greeDataID(32, 0x1f), []byte{0, 0})
+		off := waitGreeCut(t, site, func(cut semdriver.SemanticCut) bool {
+			token, _, _, ok := greeCutSymbol(cut, "thermal.mode.terminal_unit")
+			return ok && token == "thermal.mode.terminal_unit.off"
+		})
+		_, nextRevision, nextSemantic, _ := greeCutSymbol(off, "thermal.mode.terminal_unit")
+		if nextRevision != nextGreeRevision(revision) || !revisionLess(semantic, nextSemantic) {
+			t.Fatalf("cool %s/%s off %s/%s", revision, semantic, nextRevision, nextSemantic)
+		}
+	})
+}
+
+func TestGreeHostSelectsHigherPriorityZoneTemperature(t *testing.T) {
+	high, low := int32(5), int32(1)
+	options := greeUnitsJSON(t, GreeUnits{
+		{Anchor: "priority-high", Unit: 32, Zones: []GreeZoneRelation{{Zone: "zone-main", Basis: "supply", Priority: &high}}},
+		{Anchor: "priority-low", Unit: 33, Zones: []GreeZoneRelation{{Zone: "zone-main", Basis: "supply", Priority: &low}}},
+	})
+	recv := newPushReceiver(t, "can0", 1)
+	site, tracked := openPushHost(t, "gree-sources", options, recv)
+	recv.push(1, recv.identity, greeDataID(32, 0x10), []byte{0, 1, 0, 1, 0, 0x40, 0x60})
+	recv.push(2, recv.identity, greeDataID(32, 0x20), []byte{0, 20})
+	recv.push(3, recv.identity, greeDataID(33, 0x10), []byte{0, 1, 0, 1, 0, 0x40, 0x60})
+	recv.push(4, recv.identity, greeDataID(33, 0x20), []byte{0, 40})
+	waitReceived(t, tracked.take("gree-sources"), 4)
+	cut := waitGreeCut(t, site, func(cut semdriver.SemanticCut) bool {
+		return len(greeTemperatures(cut)) == 2
+	})
+	temps := greeTemperatures(cut)
+	var highCoefficient, lowCoefficient string
+	for _, temp := range temps {
+		switch {
+		case strings.Contains(temp.id, "/priority-high/"):
+			highCoefficient = temp.coefficient
+		case strings.Contains(temp.id, "/priority-low/"):
+			lowCoefficient = temp.coefficient
+		}
+	}
+	if highCoefficient == "" || lowCoefficient == "" || highCoefficient == lowCoefficient {
+		t.Fatalf("temperatures %+v", temps)
+	}
+	view, err := hostRuntimeService(site).CaptureView(context.Background(), semdriver.Filter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var element semdriver.Element
+	var priorities []int32
+	found := false
+	for _, src := range view.Sources {
+		if string(src.For.Key.FactID) != "thermal.measurement.air_temperature" {
+			continue
+		}
+		priorities = append(priorities, src.Priority)
+		if src.Priority == high {
+			element, found = src.For, true
+		}
+	}
+	if !found || !samePriorities(priorities, high, low) {
+		t.Fatalf("sources %+v", view.Sources)
+	}
+	state := hostRuntimeService(site).Element(element, view)
+	if state.Value == nil || state.Value.Quantity == nil || state.Value.Quantity.Number.Coefficient != highCoefficient {
+		got := ""
+		if state.Value != nil && state.Value.Quantity != nil {
+			got = state.Value.Quantity.Number.Coefficient
+		}
+		t.Fatalf("selected %q, high %s low %s state %+v", got, highCoefficient, lowCoefficient, state.Resolution.Sources)
+	}
+}
+
+func TestGreeForeignInterfaceDoesNotChangeTheCut(t *testing.T) {
+	priority := int32(1)
+	options := greeUnitsJSON(t, GreeUnits{{
+		Anchor: "equip-one", Unit: 32,
+		Zones: []GreeZoneRelation{{Zone: "zone-main", Basis: "supply", Priority: &priority}},
+	}})
+	recv := newPushReceiver(t, "can0", 1)
+	foreign, err := canbus.NewInterfaceIdentity("can1", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	site, tracked := openPushHost(t, "gree-foreign", options, recv)
+	inst := tracked.take("gree-foreign")
+	recv.push(1, recv.identity, greeDataID(32, 0x10), []byte{0, 1, 0, 1, 0, 0x40, 0x60})
+	recv.push(2, recv.identity, greeDataID(32, 0x1e), []byte{0, 1})
+	first := waitGreeCut(t, site, func(cut semdriver.SemanticCut) bool {
+		token, _, _, ok := greeCutSymbol(cut, "thermal.status.terminal_unit_fault")
+		return ok && token == "thermal.status.terminal_unit_fault.present"
+	})
+	_, _, semantic, _ := greeCutSymbol(first, "thermal.status.terminal_unit_fault")
+	recv.push(3, foreign, greeDataID(32, 0x1e), []byte{0, 0})
+	waitReceived(t, inst, 3)
+	deadline := time.Now().Add(400 * time.Millisecond)
+	for {
+		cut, err := site.Tree().SemanticInput(semdriver.Filter{}).Capture(context.Background(), semdriver.Filter{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		token, _, got, ok := greeCutSymbol(cut, "thermal.status.terminal_unit_fault")
+		if !ok || token != "thermal.status.terminal_unit_fault.present" || got != semantic {
+			t.Fatalf("foreign fault changed the cut: token %q revision %s", token, got)
+		}
+		if time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	recv.push(4, recv.identity, greeDataID(32, 0x1e), []byte{0, 0})
+	next := waitGreeCut(t, site, func(cut semdriver.SemanticCut) bool {
+		token, _, got, ok := greeCutSymbol(cut, "thermal.status.terminal_unit_fault")
+		return ok && token == "thermal.status.terminal_unit_fault.clear" && revisionLess(semantic, got)
+	})
+	token, _, _, _ := greeCutSymbol(next, "thermal.status.terminal_unit_fault")
+	if token != "thermal.status.terminal_unit_fault.clear" {
+		t.Fatalf("local clear stayed %s", token)
+	}
+}
+
+func greeUnitsJSON(t *testing.T, units GreeUnits) string {
+	t.Helper()
+	raw, err := json.Marshal(Options{Profile: ProfileGree, Units: units})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
+}
+
+type pushReceiver struct {
+	identity canbus.InterfaceIdentity
+	records  chan receiver.Record
+}
+
+func newPushReceiver(t *testing.T, name string, index int) *pushReceiver {
+	t.Helper()
+	identity, err := canbus.NewInterfaceIdentity(name, index)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &pushReceiver{identity: identity, records: make(chan receiver.Record, 32)}
+}
+
+func (r *pushReceiver) Identity() canbus.InterfaceIdentity { return r.identity }
+
+func (r *pushReceiver) Receive(ctx context.Context) (receiver.Record, error) {
+	select {
+	case rec := <-r.records:
+		return rec, nil
+	case <-ctx.Done():
+		return receiver.Record{}, ctx.Err()
+	}
+}
+
+func (r *pushReceiver) Close() error { return nil }
+
+func (r *pushReceiver) push(seq uint64, iface canbus.InterfaceIdentity, id uint32, data []byte) {
+	raw := make([]byte, canbus.SocketCANRecordSize)
+	binary.NativeEndian.PutUint32(raw[:4], id|0x80000000)
+	raw[4] = byte(len(data))
+	copy(raw[8:], data)
+	r.records <- receiver.Record{Interface: iface, Raw: raw, Sequence: seq, Monotonic: time.Duration(seq) * time.Millisecond}
+}
+
+func openPushHost(t *testing.T, key, options string, recv *pushReceiver) (*semhost.Site, *hostFactory) {
+	t.Helper()
+	factory := NewFactory()
+	factory.write = nil
+	factory.open = func(name string) (receiver.Receiver, error) {
+		if name != recv.identity.Name() {
+			return nil, fmt.Errorf("no receiver for %s", name)
+		}
+		return recv, nil
+	}
+	tracked := &hostFactory{Factory: factory, built: map[string]*instance{}}
+	calendar := "UTC"
+	site, err := semhost.Open(context.Background(), semhost.Config{
+		InstallationKey: "installation.synthetic", BridgeID: "bridge.synthetic",
+		StateDir: t.TempDir(), Clock: steadyClock{at: time.Unix(0, 0).UTC()}, Calendar: &calendar,
+		Instances: []semhost.InstanceConfig{hostInstance(key, recv.identity.Name(), options)},
+	}, tracked)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = site.Close(context.Background()) })
+	if err := site.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := site.WaitInitial(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	return site, tracked
+}
+
+func waitGreeCut(t *testing.T, site *semhost.Site, ready func(semdriver.SemanticCut) bool) semdriver.SemanticCut {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	var last error
+	for {
+		cut, err := site.Tree().SemanticInput(semdriver.Filter{}).Capture(context.Background(), semdriver.Filter{})
+		if err == nil && ready(cut) {
+			return cut
+		}
+		last = err
+		if time.Now().After(deadline) {
+			t.Fatalf("cut not ready: %v", last)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func greeCutSymbol(cut semdriver.SemanticCut, field string) (token string, revision, semantic semreg.Uint64, ok bool) {
+	for _, snap := range cut.Snapshots {
+		semantic = snap.Revisions.Semantic
+		for _, env := range snap.Facts {
+			for _, cand := range env.Candidates {
+				if string(cand.Key.FactID) != field || cand.Value == nil || cand.Value.Symbol == nil {
+					continue
+				}
+				return cand.Value.Symbol.Token, cand.Revision, semantic, true
+			}
+		}
+	}
+	return "", "", semantic, false
+}
+
+type greeTemperature struct {
+	id, coefficient string
+}
+
+func greeTemperatures(cut semdriver.SemanticCut) []greeTemperature {
+	var out []greeTemperature
+	for _, snap := range cut.Snapshots {
+		for _, env := range snap.Facts {
+			for _, cand := range env.Candidates {
+				if string(cand.Key.FactID) != "thermal.measurement.air_temperature" || cand.Value == nil || cand.Value.Quantity == nil {
+					continue
+				}
+				out = append(out, greeTemperature{id: string(cand.CandidateID), coefficient: cand.Value.Quantity.Number.Coefficient})
+			}
+		}
+	}
+	return out
+}
+
+func revisionLess(a, b semreg.Uint64) bool {
+	left, lok := new(big.Int).SetString(string(a), 10)
+	right, rok := new(big.Int).SetString(string(b), 10)
+	return lok && rok && left.Cmp(right) < 0
+}
+
+func samePriorities(got []int32, want ...int32) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	seen := map[int32]int{}
+	for _, p := range got {
+		seen[p]++
+	}
+	for _, p := range want {
+		if seen[p] == 0 {
+			return false
+		}
+		seen[p]--
+	}
+	return true
+}
+
+func hostRuntimeService(site *semhost.Site) *runtime.Service {
+	siteV := reflect.ValueOf(site).Elem()
+	rtField := siteV.FieldByName("rt")
+	rt := reflect.NewAt(rtField.Type(), unsafe.Pointer(rtField.UnsafeAddr())).Elem().Elem()
+	svcField := rt.FieldByName("svc")
+	return reflect.NewAt(svcField.Type(), unsafe.Pointer(svcField.UnsafeAddr())).Elem().Interface().(*runtime.Service)
 }

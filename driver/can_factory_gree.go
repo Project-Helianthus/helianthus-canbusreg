@@ -185,6 +185,10 @@ func (u GreeUnits) Priority(anchor, zone string) (*int32, bool) {
 	return nil, false
 }
 
+// reportBuffer is the capacity of one waiter's readback. offer delivers into
+// that buffer before it returns, and a full waiter drops only its own copy.
+const reportBuffer = 64
+
 // reportSub is one setting call's copy of the readback stream.
 type reportSub struct {
 	ch     chan canbusreg.GreeVRFSettingReport
@@ -193,30 +197,22 @@ type reportSub struct {
 }
 
 // reportQueue keeps setting reports only while at least one setting call is
-// waiting. Each waiter has its own channel, so one call cannot consume a
-// report that belongs to another.
+// waiting. Each waiter has its own buffer, so a report offered during submit
+// is already readable when submit returns, and one waiter cannot block another.
+// pending is the undelivered backlog; delivery is synchronous, so it stays empty.
 type reportQueue struct {
 	mu      sync.Mutex
 	pending []canbusreg.GreeVRFSettingReport
 	subs    []*reportSub
-	wake    chan struct{}
-	stopc   chan struct{}
-	done    chan struct{}
 	closed  bool
 }
 
 func newReportQueue() *reportQueue {
-	q := &reportQueue{
-		wake:  make(chan struct{}),
-		stopc: make(chan struct{}),
-		done:  make(chan struct{}),
-	}
-	go q.loop()
-	return q
+	return &reportQueue{}
 }
 
 func (q *reportQueue) subscribe() chan canbusreg.GreeVRFSettingReport {
-	sub := &reportSub{ch: make(chan canbusreg.GreeVRFSettingReport), gone: make(chan struct{})}
+	sub := &reportSub{ch: make(chan canbusreg.GreeVRFSettingReport, reportBuffer), gone: make(chan struct{})}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.closed {
@@ -250,9 +246,17 @@ func (q *reportQueue) offer(report canbusreg.GreeVRFSettingReport) {
 	if q.closed || len(q.subs) == 0 {
 		return
 	}
-	q.pending = append(q.pending, report)
-	close(q.wake)
-	q.wake = make(chan struct{})
+	for _, sub := range q.subs {
+		select {
+		case <-sub.gone:
+			continue
+		default:
+		}
+		select {
+		case sub.ch <- report:
+		default:
+		}
+	}
 }
 
 func (q *reportQueue) stop() {
@@ -260,19 +264,17 @@ func (q *reportQueue) stop() {
 		return
 	}
 	q.mu.Lock()
+	defer q.mu.Unlock()
 	if q.closed {
-		q.mu.Unlock()
 		return
 	}
 	q.closed = true
-	close(q.stopc)
+	q.pending = nil
 	subs := q.subs
 	q.subs = nil
 	for _, sub := range subs {
 		q.closeGone(sub)
 	}
-	q.mu.Unlock()
-	<-q.done
 }
 
 func (q *reportQueue) closeGone(sub *reportSub) {
@@ -281,44 +283,4 @@ func (q *reportQueue) closeGone(sub *reportSub) {
 	}
 	sub.closed = true
 	close(sub.gone)
-}
-
-func (q *reportQueue) loop() {
-	defer close(q.done)
-	for {
-		q.mu.Lock()
-		var report canbusreg.GreeVRFSettingReport
-		has := len(q.pending) > 0
-		if has {
-			report = q.pending[0]
-		}
-		subs := append([]*reportSub(nil), q.subs...)
-		wake := q.wake
-		q.mu.Unlock()
-		if !has {
-			select {
-			case <-wake:
-			case <-q.stopc:
-				return
-			}
-			continue
-		}
-		stopped := false
-		for _, sub := range subs {
-			select {
-			case <-sub.gone:
-			case <-q.stopc:
-				stopped = true
-			case sub.ch <- report:
-			}
-			if stopped {
-				return
-			}
-		}
-		q.mu.Lock()
-		if len(q.pending) > 0 {
-			q.pending = q.pending[1:]
-		}
-		q.mu.Unlock()
-	}
 }

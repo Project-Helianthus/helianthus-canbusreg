@@ -166,7 +166,22 @@ func ParseConfig(transport, options json.RawMessage) (InstanceConfig, error) {
 			return InstanceConfig{}, fmt.Errorf("options: %w", err)
 		}
 	}
+	if o.Profile != ProfileGree && unitsMemberSet(options) {
+		return InstanceConfig{}, fmt.Errorf("options: units applies only to profile %q", ProfileGree)
+	}
 	return finishParse(t.Interface, o)
+}
+
+// unitsMemberSet reports whether the options operand carries a units member,
+// including an empty array and null. An omitted member is absent.
+func unitsMemberSet(options json.RawMessage) bool {
+	var probe struct {
+		Units json.RawMessage `json:"units"`
+	}
+	if json.Unmarshal(options, &probe) != nil {
+		return false
+	}
+	return len(bytes.TrimSpace(probe.Units)) != 0
 }
 
 func (o Options) commonProjector(identity canbus.InterfaceIdentity, name string) (*canbusreg.GrowattLowVoltageBMSCommonProjector, error) {

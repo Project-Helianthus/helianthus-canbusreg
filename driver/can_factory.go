@@ -117,6 +117,7 @@ type instance struct {
 	mu       sync.Mutex
 	started  bool
 	fenced   bool
+	bound    canbus.InterfaceIdentity
 	session  semdriver.Session
 	cancel   context.CancelFunc
 	recv     receiver.Receiver
@@ -223,6 +224,7 @@ func (i *instance) Start(ctx context.Context, session semdriver.Session) error {
 	}
 	loopCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	i.started, i.cancel, i.recv, i.done, i.session = true, cancel, recv, make(chan struct{}), session
+	i.bound = identity
 	i.send, i.ownsSend, i.suppressRaw = path, owns, !i.rawDocumentsBound()
 	if i.config.Options.Profile == ProfileGree {
 		i.noteBridge(session)
@@ -350,10 +352,15 @@ func (i *instance) run(ctx context.Context, recv receiver.Receiver, decode decod
 		}
 		session := i.session
 		i.mu.Unlock()
-		i.retainGree(evidence)
-		i.offerGreeReports(evidence)
+		admitted := i.greeReceiveAdmitted(evidence)
+		if admitted {
+			i.retainGree(evidence)
+			i.offerGreeReports(evidence)
+		}
 		i.observeNamespace(evidence)
-		i.publishReceived(ctx, session, evidence)
+		if admitted {
+			i.publishReceived(ctx, session, evidence)
+		}
 	}
 }
 

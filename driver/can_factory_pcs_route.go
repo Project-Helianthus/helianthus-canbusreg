@@ -12,11 +12,17 @@ import (
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/roweval"
 )
 
-// requireExtendedPCSRoute refuses an extended selection whose route is unset.
-// A missing route is not assumed. Standard and parallel selections keep an
-// unset route.
-func requireExtendedPCSRoute(s PCSSelection) error {
-	if s.Flavor == "pcs-extended19" && !s.RouteSet {
+// requireExtendedPCSRoute refuses an extended selection whose route is unset
+// or whose source or destination member is omitted. An omitted address stays
+// zero on the decoded selection and is not a route: that zero would plan the
+// selection and admit its clock command while the local selection decodes no
+// telemetry. routeSeen is the route members still present after the options
+// walk. Standard and parallel selections keep an unset route.
+func requireExtendedPCSRoute(s PCSSelection, routeSeen map[string]bool) error {
+	if s.Flavor != "pcs-extended19" {
+		return nil
+	}
+	if !s.RouteSet || !routeSeen["source"] || !routeSeen["destination"] {
 		return errors.New("options: pcs route is required")
 	}
 	return nil
@@ -27,32 +33,33 @@ func requireExtendedPCSRoute(s PCSSelection) error {
 // member without regard to case and writes each object into the same value,
 // so an empty later object leaves earlier route keys in place. A null member
 // clears the selection, and objects after that null are checked on their own.
-// Unknown keys stay with the strict options decoder. Omitted keys stay zero.
+// The returned set is the route members still present. Unknown keys stay with
+// the strict options decoder. Omitted keys stay zero.
 // Duplicate, null and mistyped values of these three are refused;
 // other pcs members keep the decoder's own handling.
-func validatePCSRouteMembers(raw json.RawMessage) error {
+func validatePCSRouteMembers(raw json.RawMessage) (map[string]bool, error) {
 	dec := json.NewDecoder(bytes.NewReader(bytes.TrimSpace(raw)))
 	tok, err := dec.Token()
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	delim, ok := tok.(json.Delim)
 	if !ok || delim != '{' {
-		return nil
+		return nil, nil
 	}
 	seen := map[string]bool{}
 	for dec.More() {
 		keyTok, err := dec.Token()
 		if err != nil {
-			return nil
+			return nil, nil
 		}
 		key, ok := keyTok.(string)
 		if !ok {
-			return nil
+			return nil, nil
 		}
 		var value json.RawMessage
 		if err := dec.Decode(&value); err != nil {
-			return nil
+			return nil, nil
 		}
 		if !strings.EqualFold(key, "pcs") {
 			continue
@@ -63,10 +70,10 @@ func validatePCSRouteMembers(raw json.RawMessage) error {
 			continue
 		}
 		if err := validatePCSRouteObject(trimmed, seen); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	return nil
+	return seen, nil
 }
 
 func validatePCSRouteObject(raw json.RawMessage, seen map[string]bool) error {

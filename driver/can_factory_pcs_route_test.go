@@ -135,14 +135,23 @@ func TestExtendedPCSRouteMembersAreStrict(t *testing.T) {
 	}
 }
 
-// TestExtendedPCSPlanRequiresTheRoute covers route_set. Treating an omitted
-// or false route as set would plan the extended instance.
+// TestExtendedPCSPlanRequiresTheRoute covers route_set, source and
+// destination. Treating an omitted or false route as set, or an omitted
+// source or destination as zero, would plan the extended instance and admit
+// its clock command.
 func TestExtendedPCSPlanRequiresTheRoute(t *testing.T) {
 	body := strings.Replace(pcsSelectionJSON, `"flavor":"pcs-standard"`, `"flavor":"pcs-extended19"`, 1)
 	omitted := `{"profile":"growatt-bms-can-pcs","cache_age":1000000000,"pcs":` + body + `,"context":[` + openText(1) + `]}`
 	refuseRoute(t, omitted, "route")
 	explicit := strings.Replace(body, `"epoch":4`, `"route_set":false,"destination":242,"source":2,"epoch":4`, 1)
 	refuseRoute(t, `{"profile":"growatt-bms-can-pcs","cache_age":1000000000,"pcs":`+explicit+`,"context":[`+openText(1)+`]}`, "route")
+	for _, fragment := range []string{
+		`"route_set":true,"destination":242`,
+		`"route_set":true,"source":2`,
+	} {
+		partial := strings.Replace(body, `"epoch":4`, fragment+`,"epoch":4`, 1)
+		refuseRoute(t, `{"profile":"growatt-bms-can-pcs","cache_age":1000000000,"pcs":`+partial+`,"context":[`+openText(1)+`]}`, "route")
+	}
 	inst := planRoute(t, "extended-route-set", extendedRouteSelection())
 	if inst.config.Options.PCS == nil || !inst.config.Options.PCS.RouteSet {
 		t.Fatal("route was not kept")
@@ -152,7 +161,7 @@ func TestExtendedPCSPlanRequiresTheRoute(t *testing.T) {
 		t.Fatal(err)
 	}
 	standard.RouteSet = false
-	if err := requireExtendedPCSRoute(standard); err != nil {
+	if err := requireExtendedPCSRoute(standard, nil); err != nil {
 		t.Fatal(err)
 	}
 }

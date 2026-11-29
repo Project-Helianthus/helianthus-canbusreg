@@ -53,10 +53,11 @@ func finishParse(iface string, raw json.RawMessage, o Options) (InstanceConfig, 
 	)
 	switch o.Profile {
 	case ProfilePCS:
-		if err := validatePCSRouteMembers(raw); err != nil {
-			return InstanceConfig{}, err
+		seen, routeErr := validatePCSRouteMembers(raw)
+		if routeErr != nil {
+			return InstanceConfig{}, routeErr
 		}
-		cfg, err = finishPCS(iface, o)
+		cfg, err = finishPCS(iface, o, seen)
 	case ProfileLINK:
 		cfg, err = finishLINK(iface, o)
 	case ProfileGree:
@@ -101,7 +102,7 @@ func requireCache(age time.Duration) error {
 	return nil
 }
 
-func finishPCS(iface string, o Options) (InstanceConfig, error) {
+func finishPCS(iface string, o Options, routeSeen map[string]bool) (InstanceConfig, error) {
 	if err := requireCache(o.CacheAge); err != nil {
 		return InstanceConfig{}, err
 	}
@@ -111,7 +112,7 @@ func finishPCS(iface string, o Options) (InstanceConfig, error) {
 	if o.PCS == nil {
 		return InstanceConfig{}, errors.New("options: pcs is required")
 	}
-	if err := requireExtendedPCSRoute(*o.PCS); err != nil {
+	if err := requireExtendedPCSRoute(*o.PCS, routeSeen); err != nil {
 		return InstanceConfig{}, err
 	}
 	id, err := probeIdentity(iface)

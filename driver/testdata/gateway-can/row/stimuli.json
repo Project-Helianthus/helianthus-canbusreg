@@ -1,0 +1,68 @@
+{
+  "link": [
+    {
+      "name": "legacy-member-telemetry",
+      "project": "QAAA",
+      "release": "0005",
+      "choice": "legacy19",
+      "source": 1,
+      "destination": 244,
+      "identifier": "0x1805f401",
+      "payload": "1282E59B1082620F"
+    },
+    {
+      "name": "release-eleven-member-telemetry",
+      "project": "QAAa",
+      "release": "9011",
+      "choice": "release11",
+      "source": 2,
+      "destination": 244,
+      "identifier": "0x1805f402",
+      "payload": "1382EAA31084820F"
+    },
+    {
+      "name": "coordinator-extrema",
+      "project": "QAAA",
+      "release": "0005",
+      "choice": "legacy19",
+      "source": 244,
+      "destination": 245,
+      "identifier": "0x180ef5f4",
+      "payload": "0102030405060708"
+    },
+    {
+      "name": "truncated-member-frame",
+      "project": "QAAA",
+      "release": "0005",
+      "choice": "legacy19",
+      "source": 1,
+      "destination": 244,
+      "identifier": "0x1805f401",
+      "payload": "1282E59B108262"
+    }
+  ],
+  "pcs": "14BEFFF6FFF65563",
+  "gree": {
+    "identifier": "0x1ee04458",
+    "payload": "5DA4A5"
+  },
+  "classifier": "sim0 311#0000000000000000\nsim0 312#0000000000000000\nsim0 313#0000000000000000\n",
+  "linkRuntime": {
+    "identifier": "0x1810F401",
+    "payload": "E40C480DAC0D100E"
+  },
+  "lowVoltage": [
+    {
+      "identifier": "0x311",
+      "payload": "023800FA01F40043"
+    },
+    {
+      "identifier": "0x312",
+      "payload": "0080000002AABB10"
+    },
+    {
+      "identifier": "0x313",
+      "payload": "1400FFF6012C50FF"
+    }
+  ]
+}

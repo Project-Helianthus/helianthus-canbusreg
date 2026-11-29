@@ -146,7 +146,7 @@ func ParseConfig(transport, options json.RawMessage) (InstanceConfig, error) {
 	if !receiver.ValidInterfaceName(t.Interface) {
 		return InstanceConfig{}, fmt.Errorf("transport: invalid CAN interface name %q", t.Interface)
 	}
-	if err := rejectDuplicateContext(options); err != nil {
+	if err := rejectDuplicateProjectOptions(options); err != nil {
 		return InstanceConfig{}, err
 	}
 	var o Options
@@ -181,10 +181,10 @@ func ParseConfig(transport, options json.RawMessage) (InstanceConfig, error) {
 	return finishParse(t.Interface, options, o)
 }
 
-// rejectDuplicateContext refuses a second context member on the options object.
-// The decoder matches that member without regard to case and keeps the last
-// value, so a later true could replace publisher_resolved false.
-func rejectDuplicateContext(raw json.RawMessage) error {
+// rejectDuplicateProjectOptions checks context and cache_age before decoding.
+// A second context can overwrite the first, and a trailing null can leave an
+// earlier cache_age in effect. The decoder matches both members case-insensitively.
+func rejectDuplicateProjectOptions(raw json.RawMessage) error {
 	dec := json.NewDecoder(bytes.NewReader(bytes.TrimSpace(raw)))
 	tok, err := dec.Token()
 	if err != nil {
@@ -194,7 +194,7 @@ func rejectDuplicateContext(raw json.RawMessage) error {
 	if !ok || delim != '{' {
 		return nil
 	}
-	seen := false
+	seen := make(map[string]bool)
 	for dec.More() {
 		keyTok, err := dec.Token()
 		if err != nil {
@@ -208,13 +208,14 @@ func rejectDuplicateContext(raw json.RawMessage) error {
 		if err := dec.Decode(&value); err != nil {
 			return nil
 		}
-		if !strings.EqualFold(key, "context") {
+		key = strings.ToLower(key)
+		if key != "context" && key != "cache_age" {
 			continue
 		}
-		if seen {
-			return errors.New("options: context is duplicated")
+		if seen[key] {
+			return fmt.Errorf("options: %s is duplicated", key)
 		}
-		seen = true
+		seen[key] = true
 	}
 	return nil
 }

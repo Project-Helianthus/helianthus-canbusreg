@@ -423,7 +423,7 @@ func linkObservation(entry LINKEntry, in canbusreg.LINKInput, ctx associationCon
 		if err != nil || reason != "" {
 			return res, reason, err
 		}
-		markInvalidDisposition(res.Rows)
+		markInvalidDisposition(res.Rows, ctx)
 		return res, "", nil
 	case 0x1810, 0x1811, 0x1812, 0x1813:
 		return link.EvaluateVector(entry.Selection, in, link.VectorState{Kind: "cells", Count: ctx.Cells.Count, CountValid: ctx.Cells.CountValid}, ctx.cellGates())
@@ -482,17 +482,37 @@ func nativeValidity(n *roweval.Native, hasValue bool) string {
 // refused. The evaluator copies that refusal onto the disposition and leaves
 // the reason empty. An empty reason publishes the raw word as a good reading,
 // and the namespace retains the last accepted value only when a reason is set.
-// absent, invalid, unsupported, stale and conflict are refusals. A raw or
-// accepted word is not.
-func markInvalidDisposition(rows map[string]roweval.Evaluation) {
+// An explicitly invalid temperature assertion also refuses configured summary
+// measurements whose disposition fell back to raw.
+func markInvalidDisposition(rows map[string]roweval.Evaluation, ctx associationContext) {
 	for id, ev := range rows {
-		if ev.Native == nil || ev.Native.Reason != "" || !rejectedFineDisposition(ev.Native.Disposition) {
+		if ev.Native == nil || ev.Native.Reason != "" {
 			continue
 		}
 		native := *ev.Native
-		native.Reason = roweval.Reason(native.Disposition)
+		switch {
+		case rejectedFineDisposition(native.Disposition):
+			native.Reason = roweval.Reason(native.Disposition)
+		case native.Disposition == "raw" && !ctx.TemperatureValid && configuredSummaryMeasurement(id, ctx):
+			native.Reason = "invalid"
+		default:
+			continue
+		}
 		ev.Native = &native
 		rows[id] = ev
+	}
+}
+
+func configuredSummaryMeasurement(id string, ctx associationContext) bool {
+	switch id {
+	case "growatt.bms.link.1862.maximum":
+		return ctx.Sensors.Gates[0].Configured
+	case "growatt.bms.link.1862.minimum":
+		return ctx.Sensors.Gates[1].Configured
+	case "growatt.bms.link.1862.mean":
+		return ctx.Sensors.Gates[2].Configured
+	default:
+		return false
 	}
 }
 

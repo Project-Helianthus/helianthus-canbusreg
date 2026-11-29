@@ -178,6 +178,8 @@ func TestLowVoltageFreshnessWindow(t *testing.T) {
 		{`{"profile":"growatt-bms-can-v104"}`, "cache_age is required"},
 		{`{"profile":"growatt-bms-can-v104","cache_age":0}`, "cache_age is required"},
 		{`{"profile":"growatt-bms-can-v104","cache_age":-1}`, "cache_age is required"},
+		{`{"profile":"growatt-bms-can-v104","cache_age":2500000000,"cache_age":null}`, "cache_age is duplicated"},
+		{`{"profile":"growatt-bms-can-v104","cache_age":2500000000,"Cache_Age":1000000000}`, "cache_age is duplicated"},
 		{`{"profile":"growatt-bms-can-v104","cache_age":9223372036854775807}`, "cache_age cannot be retained"},
 		{`{"profile":"growatt-bms-can-v108","cache_age":1}`, "cache_age applies only to the V1.04, PCS and LINK profiles"},
 		{`{"profile":"growatt-bms-can-v108","cache_age":0}`, "cache_age applies only to the V1.04, PCS and LINK profiles"},
@@ -298,6 +300,39 @@ func TestContextRoundTripVariesEveryField(t *testing.T) {
 	again, err := parseContexts(raw)
 	if err != nil || len(again) != 1 || again[0] != openContext(4) {
 		t.Fatalf("open context %v %+v", err, again)
+	}
+}
+
+func TestSlotAndGroupValidityRoundTripIndependently(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		slotValid, groupValid bool
+	}{
+		{"slot-only", true, false},
+		{"group-only", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := strings.Replace(variedText(), `"slot_valid":true`, `"slot_valid":`+boolText(tc.slotValid), 1)
+			body = strings.Replace(body, `"group_valid":true`, `"group_valid":`+boolText(tc.groupValid), 1)
+			cfg, err := parseOptions(t, pcsOptions("1000000000", "["+body+"]"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := cfg.Context[0]; got.SlotValid != tc.slotValid || got.GroupValid != tc.groupValid {
+				t.Fatalf("parsed slot_valid=%t group_valid=%t, want %t %t", got.SlotValid, got.GroupValid, tc.slotValid, tc.groupValid)
+			}
+			raw, err := json.Marshal(cfg.Context)
+			if err != nil {
+				t.Fatal(err)
+			}
+			again, err := parseContexts(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if again[0].SlotValid != tc.slotValid || again[0].GroupValid != tc.groupValid {
+				t.Fatalf("marshaled context %s, want slot_valid=%t group_valid=%t", raw, tc.slotValid, tc.groupValid)
+			}
+		})
 	}
 }
 
@@ -649,6 +684,27 @@ func TestLinkStaleMaximumIsNotAGoodReading(t *testing.T) {
 			t.Fatalf("minimum value %s unit %s validity %s received %s", text(minimum), minimum.Unit, minimum.Validity, minimum.ReceivedAt)
 		}
 	})
+}
+
+func TestLinkMaximumRequiresTemperatureValidity(t *testing.T) {
+	sources := `[{"pcs_flavor":"pcs-standard","project_code":"QAAA","release":"0011","direction":"module-to-coordinator","scope":"local","bank":"ordinary","endpoint":"02","route_set":true,"destination":244,"source":2,"epoch":7}]`
+	frame := nsEvidence(t, "can0", 1, 1, 4*time.Millisecond, 0x1862F402, true, []byte{0x30, 0x02, 0x08, 0x02, 0x1c, 0x02, 0x00, 0x00})
+	const maximum = "growatt.bms.link.1862.maximum.02"
+	for _, valid := range []bool{true, false} {
+		t.Run(boolText(valid), func(t *testing.T) {
+			ctx := strings.Replace(acceptedContext(), `"temperature_valid":true`, `"temperature_valid":`+boolText(valid), 1)
+			inst, reg := registerPlanned(t, "link-maximum", "can0", linkOptions(sources, "["+ctx+"]"))
+			inst.observeNamespace(frame)
+			got := readReading(t, reg, maximum)
+			if valid {
+				if got.Validity != "good" || got.Value == nil || *got.Value != "3e1" || got.Unit != "C" {
+					t.Fatalf("maximum %+v, want good at 30 C", got)
+				}
+			} else if got.Validity != "invalid" {
+				t.Fatalf("maximum validity %q, want invalid for raw code 560", got.Validity)
+			}
+		})
+	}
 }
 
 func linkEval(t *testing.T, inst *instance, id uint32, payload []byte) map[string]roweval.Evaluation {

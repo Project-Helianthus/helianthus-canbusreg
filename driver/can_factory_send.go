@@ -787,11 +787,20 @@ func (p *Path) invokeExtended(id uint32, args commandArguments) ([]byte, error) 
 	case 0x190BDFF2:
 		err = p.SendPCSExtendedTime(contract, pcs.ExtendedTimeInput{YearOffset: year, Month: byteOf(args.Month), Day: byteOf(args.Day), Hour: byteOf(args.Hour), Minute: byteOf(args.Minute), Second: byteOf(args.Second)})
 	case 0x191ADFF2:
-		err = p.SendPCSStackState(contract, pcs.StackStateInput{CurrentCode: valueOf(args.CurrentCode), StateOfCharge: valueOf(args.StateOfCharge)})
+		if args.CurrentCode == nil || args.StateOfCharge == nil {
+			return nil, errors.New("stack state requires current_code and state_of_charge")
+		}
+		err = p.SendPCSStackState(contract, pcs.StackStateInput{CurrentCode: *args.CurrentCode, StateOfCharge: *args.StateOfCharge})
 	case 0x191CDFF2:
-		err = p.SendPCSSecondaryQuantity(contract, pcs.SecondaryQuantityInput{Percentage: valueOf(args.Percentage), ByteFour: byteOf(args.ByteFour)})
+		if args.Percentage == nil || args.ByteFour == nil {
+			return nil, errors.New("secondary quantity requires percentage and byte_four")
+		}
+		err = p.SendPCSSecondaryQuantity(contract, pcs.SecondaryQuantityInput{Percentage: *args.Percentage, ByteFour: *args.ByteFour})
 	case 0x191EDFF2:
-		err = p.SendPCSUpdateCoordination(contract, pcs.UpdateCoordinationInput{Parameter: byteOf(args.Parameter)})
+		if args.Parameter == nil {
+			return nil, errors.New("update coordination requires parameter")
+		}
+		err = p.SendPCSUpdateCoordination(contract, pcs.UpdateCoordinationInput{Parameter: *args.Parameter})
 	default:
 		err = fmt.Errorf("identifier %#x has no extended encoder", id)
 	}
@@ -799,12 +808,6 @@ func (p *Path) invokeExtended(id uint32, args commandArguments) ([]byte, error) 
 		return nil, err
 	}
 	return resultOf(periodic.Submission{Accepted: true}, "")
-}
-func valueOf(v *uint16) uint16 {
-	if v == nil {
-		return 0
-	}
-	return *v
 }
 func (p *Path) invokeLINK(args commandArguments) ([]byte, error) {
 	if args.Destination == nil || args.Source == nil || args.Year == nil || args.Month == nil || args.Day == nil || args.Hour == nil || args.Minute == nil || args.Second == nil || args.Extra == nil {

@@ -550,11 +550,20 @@ func TestStopWaitsUntilReceiverSubmitReturns(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("submit did not start")
 	}
-	stopped := make(chan semdriver.CloseReport, 1)
-	go func() { stopped <- inst.Stop(context.Background()) }()
+	first := make(chan semdriver.CloseReport, 1)
+	second := make(chan semdriver.CloseReport, 1)
+	go func() { first <- inst.Stop(context.Background()) }()
 	select {
-	case rep := <-stopped:
+	case rep := <-first:
 		t.Fatalf("stop returned while submit was in flight: %+v", rep)
+	case <-time.After(150 * time.Millisecond):
+	}
+	// A second Stop must not confirm while the first is still inside Submit
+	// or before the receiver closes.
+	go func() { second <- inst.Stop(context.Background()) }()
+	select {
+	case rep := <-second:
+		t.Fatalf("second stop returned while submit was in flight: %+v", rep)
 	case <-time.After(150 * time.Millisecond):
 	}
 	gate.mu.Lock()
@@ -564,14 +573,15 @@ func TestStopWaitsUntilReceiverSubmitReturns(t *testing.T) {
 		t.Fatal("receiver closed during submit")
 	}
 	close(gate.release)
-	var rep semdriver.CloseReport
-	select {
-	case rep = <-stopped:
-	case <-time.After(2 * time.Second):
-		t.Fatal("stop did not return after submit")
-	}
-	if !rep.Confirmed || rep.Err != nil {
-		t.Fatalf("report %+v", rep)
+	for _, done := range []chan semdriver.CloseReport{first, second} {
+		select {
+		case rep := <-done:
+			if !rep.Confirmed || rep.Err != nil {
+				t.Fatalf("report %+v", rep)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("stop did not return after submit")
+		}
 	}
 	gate.mu.Lock()
 	closedBusy := gate.closedBusy
@@ -724,4 +734,48 @@ func TestRegisteredExtendedTimeFollowsTheStatedContract(t *testing.T) {
 	if _, err := reg.call(method, refused); err == nil || len(rec.sent()) != 2 {
 		t.Fatal("refused contract submitted")
 	}
+	// Stack state, secondary quantity and update coordination are the other
+	// registered rows of this selection. A call that carries only the contract
+	// has no setter field and must submit nothing. Parameter 0 is present, so
+	// a check that treats numeric zero as missing fails that case.
+	only := []byte(`{"contract":"legacy-extended-19"}`)
+	var stack, secondary, update string
+	for _, row := range pcs.ExtendedCommands() {
+		switch row.Identifier {
+		case 0x191ADFF2:
+			stack = row.ID
+		case 0x191CDFF2:
+			secondary = row.ID
+		case 0x191EDFF2:
+			update = row.ID
+		}
+	}
+	if stack == "" || secondary == "" || update == "" {
+		t.Fatal("extended rows were not registered")
+	}
+	for _, name := range []string{stack, secondary, update} {
+		if _, err := reg.call(name, only); err == nil || len(rec.sent()) != 2 {
+			t.Fatalf("%s with only the contract err=%v sent=%d", name, err, len(rec.sent()))
+		}
+	}
+	if _, err := reg.call(update, []byte(`{"contract":"legacy-extended-19","parameter":0}`)); err != nil {
+		t.Fatal(err)
+	}
+	sent = rec.sent()
+	if len(sent) != 3 {
+		t.Fatalf("submitted %d", len(sent))
+	}
+	assertFrame(t, sent[2], true, 0x191EDFF2, "0000000000000000")
+	if _, err := reg.call(stack, []byte(`{"contract":"legacy-extended-19","current_code":1,"state_of_charge":2}`)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.call(secondary, []byte(`{"contract":"legacy-extended-19","percentage":3,"byte_four":4}`)); err != nil {
+		t.Fatal(err)
+	}
+	sent = rec.sent()
+	if len(sent) != 5 {
+		t.Fatalf("submitted %d", len(sent))
+	}
+	assertFrame(t, sent[3], true, 0x191ADFF2, "0000010002000000")
+	assertFrame(t, sent[4], true, 0x191CDFF2, "0000030004000000")
 }

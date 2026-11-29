@@ -1144,3 +1144,73 @@ func TestMixedLinkRowsKeepTheSelectionScope(t *testing.T) {
 		}
 	}
 }
+
+func TestEarlierProfilesKeepTheFirstRawRecord(t *testing.T) {
+	// Nine admitted frames must still begin with the first record. The PCS
+	// and LINK window drops that record; these profiles are outside it.
+	greeRaw, err := json.Marshal(Options{Profile: ProfileGree, Units: GreeUnits{{Anchor: "equip-one", Unit: 32}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	greeID := greeDataID(32, uint32(greeTypeWithoutDictionary(t)))
+	cases := []struct {
+		name    string
+		options string
+		id      uint32
+		ext     bool
+		data    []byte
+	}{
+		{"revision", `{"profile":"growatt-bms-can-v104","cache_age":1}`, 0x311, false, []byte{1, 2, 3, 4, 5, 6, 7, 8}},
+		{"common", commonOptions(""), 0x311, false, []byte{1, 2, 3, 4, 5, 6, 7, 8}},
+		{"gree", string(greeRaw), greeID, true, []byte{0, 1, 2}},
+	}
+	limit := rawDocumentWindow + 1
+	for _, tc := range cases {
+		inst, reg := registerPlanned(t, "raw-history-"+tc.name, "can0", tc.options)
+		for n := 1; n <= limit; n++ {
+			inst.observeNamespace(nsEvidence(t, "can0", 1, uint64(n), time.Duration(n)*time.Millisecond, tc.id, tc.ext, tc.data))
+		}
+		var seq []string
+		readJSON(t, reg, "raw.sequence", &seq)
+		if len(seq) != limit || seq[0] != "1" || seq[len(seq)-1] != strconv.Itoa(limit) {
+			t.Fatalf("%s sequences %v", tc.name, seq)
+		}
+	}
+}
+
+func TestForeignInterfaceRawDoesNotReplaceOwnedEvidence(t *testing.T) {
+	// A mismatched name and a mismatched index are not this instance's raw
+	// evidence. Admitting a full window of either drops the owned record.
+	sel := standardPCS()
+	pcsRaw, err := marshalProject(Options{Profile: ProfilePCS, CacheAge: time.Second, PCS: &sel})
+	if err != nil {
+		t.Fatal(err)
+	}
+	linkRaw, err := marshalProject(Options{
+		Profile: ProfileLINK, CacheAge: time.Second,
+		Sources: []LINKSourceSelection{moduleEntry(1, "01", "QAAA", "0005", "legacy19")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		key, options string
+	}{
+		{"owned-raw-pcs", string(pcsRaw)},
+		{"owned-raw-link", string(linkRaw)},
+	} {
+		inst, reg := registerPlanned(t, tc.key, "can0", tc.options)
+		inst.observeNamespace(nsEvidence(t, "can0", 1, 1, time.Millisecond, 0x100, false, []byte{9}))
+		for n := 0; n < rawDocumentWindow; n++ {
+			at := time.Duration(n+2) * time.Millisecond
+			inst.observeNamespace(nsEvidence(t, "can1", 1, uint64(n+2), at, 0x100, false, []byte{1}))
+			inst.observeNamespace(nsEvidence(t, "can0", 2, uint64(n+20), at, 0x100, false, []byte{2}))
+		}
+		var seq, ifaces []string
+		readJSON(t, reg, "raw.sequence", &seq)
+		readJSON(t, reg, "raw.interface", &ifaces)
+		if len(seq) != 1 || seq[0] != "1" || len(ifaces) != 1 || ifaces[0] != "can0" {
+			t.Fatalf("%s sequences %v interfaces %v", tc.key, seq, ifaces)
+		}
+	}
+}

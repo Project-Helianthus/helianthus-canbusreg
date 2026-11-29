@@ -134,10 +134,17 @@ type instance struct {
 	send      *Path
 	ownsSend  bool
 	closeSend func() error
+	// stopWait is closed when the first Stop has finished. A later Stop waits
+	// on it and returns that same report, so it cannot confirm while Submit
+	// is still inside the receiver or before that receiver closes.
+	stopWait   chan struct{}
+	stopReport semdriver.CloseReport
 	// suppressRaw drops raw retention while the receive loop is running and
-	// raw.documents is not registered. While it is registered, retention keeps
-	// at most rawDocumentWindow admitted records, including a frame that
-	// decodes to no row. A direct observation before Start uses that window.
+	// raw.documents is not registered. While it is registered, a PCS or LINK
+	// instance keeps at most rawDocumentWindow records that belong to its
+	// opened interface, including a frame that decodes to no row. Another
+	// profile keeps every admitted record. A direct observation before Start
+	// uses the same retention.
 	suppressRaw bool
 }
 
@@ -382,18 +389,39 @@ func (i *instance) FenceWithdrawal() {
 }
 
 // Stop ends the receive loop, closes the interface and reports the close.
-func (i *instance) Stop(ctx context.Context) semdriver.CloseReport {
-	defer func() {
-		namespaceBooks.Delete(i)
-		greeHolds.Delete(i)
-	}()
+// A second call waits for the first and returns that report. It does not
+// confirm while the first call is still inside Submit or before the receiver closes.
+func (i *instance) Stop(ctx context.Context) (report semdriver.CloseReport) {
 	i.mu.Lock()
+	if i.stopWait != nil {
+		wait := i.stopWait
+		i.mu.Unlock()
+		select {
+		case <-wait:
+		case <-ctx.Done():
+			return semdriver.CloseReport{Err: ctx.Err()}
+		}
+		i.mu.Lock()
+		report = i.stopReport
+		i.mu.Unlock()
+		return report
+	}
+	wait := make(chan struct{})
+	i.stopWait = wait
 	cancel, recv, done, path, owns, closeSend := i.cancel, i.recv, i.done, i.send, i.ownsSend, i.closeSend
 	i.cancel, i.recv, i.closeSend = nil, nil, nil
 	if owns {
 		i.send, i.ownsSend = nil, false
 	}
 	i.mu.Unlock()
+	defer func() {
+		namespaceBooks.Delete(i)
+		greeHolds.Delete(i)
+		i.mu.Lock()
+		i.stopReport = report
+		i.mu.Unlock()
+		close(wait)
+	}()
 	if owns && path != nil {
 		path.Stop()
 	}
@@ -515,6 +543,21 @@ func retainRaw(docs []nsRaw, doc nsRaw) []nsRaw {
 	copy(docs, docs[1:])
 	docs[len(docs)-1] = doc
 	return docs
+}
+
+// admitRaw stores one admitted document. PCS and LINK keep the opened
+// interface's records inside rawDocumentWindow. A record whose name or index
+// differs is not evidence of that instance and does not enter the window.
+// Every other profile keeps the admitted history in full.
+func (i *instance) admitRaw(docs []nsRaw, e canbusreg.Evidence) []nsRaw {
+	profile := i.config.Options.Profile
+	if profile == ProfilePCS || profile == ProfileLINK {
+		if !i.ownsRecord(e) {
+			return docs
+		}
+		return retainRaw(docs, rawDocument(e, false))
+	}
+	return append(docs, rawDocument(e, profile == ProfileCommon))
 }
 
 // rawDocumentsBound reports whether this instance registered raw.documents.

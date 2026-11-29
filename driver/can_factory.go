@@ -125,7 +125,7 @@ type instance struct {
 	latest   any
 	received uint64
 	skipped  uint64
-	err      error
+	failure  chan struct{}
 	// send is the path opened for a PCS, LINK or Gree receiver that can submit a
 	// frame. ownsSend is set only for that path, so Stop leaves a path the
 	// caller opened through OpenSend running. sendGate stops new submissions
@@ -242,6 +242,7 @@ func (i *instance) Start(ctx context.Context, session semdriver.Session) error {
 	}
 	loopCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	i.started, i.cancel, i.recv, i.done, i.session = true, cancel, recv, make(chan struct{}), session
+	i.failure = make(chan struct{})
 	i.bound = identity
 	i.send, i.ownsSend, i.suppressRaw = path, owns, !i.rawDocumentsBound()
 	if i.config.Options.Profile == ProfileGree {
@@ -250,6 +251,13 @@ func (i *instance) Start(ctx context.Context, session semdriver.Session) error {
 	}
 	go i.run(loopCtx, recv, decode, i.done)
 	return nil
+}
+
+// TerminalFailure signals a terminal receive failure for this generation.
+func (i *instance) TerminalFailure() <-chan struct{} {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return i.failure
 }
 
 // openProjectSend opens a command path for a PCS, LINK or Gree instance. The pinned
@@ -364,11 +372,11 @@ func (i *instance) run(ctx context.Context, recv receiver.Receiver, decode decod
 	for {
 		record, err := recv.Receive(ctx)
 		if err != nil {
-			if ctx.Err() == nil {
-				i.mu.Lock()
-				i.err = err
-				i.mu.Unlock()
+			i.mu.Lock()
+			if !i.stopping && !i.fenced && !errors.Is(err, context.Canceled) {
+				close(i.failure)
 			}
+			i.mu.Unlock()
 			return
 		}
 		frame, ferr := canbus.DecodeSocketCANRecord(record.Raw)

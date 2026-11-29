@@ -1,0 +1,27 @@
+{
+  "scripts": [
+    {
+      "name": "link-two-sources",
+      "interface": "synthetic-link",
+      "index": 9,
+      "frames": [
+        {"id": "180bf401", "extended": true, "data": "34127856bc9a0201", "monotonic_ns": 1000000},
+        {"id": "180bf402", "extended": true, "data": "34127856bc9a0201", "monotonic_ns": 2000000},
+        {"id": "180bf403", "extended": true, "data": "0102030405060708", "monotonic_ns": 3000000},
+        {"id": "180bf502", "extended": true, "data": "0102030405060708", "monotonic_ns": 4000000},
+        {"id": "1805f402", "extended": true, "data": "1382eaa31084820f", "monotonic_ns": 5000000}
+      ]
+    },
+    {
+      "name": "pcs-extended",
+      "interface": "synthetic-ext",
+      "index": 8,
+      "frames": [
+        {"id": "1902f202", "extended": true, "data": "341200007856e803", "monotonic_ns": 1000000},
+        {"id": "1907f202", "extended": true, "data": "0102040810204080", "monotonic_ns": 2000000},
+        {"id": "1902f203", "extended": true, "data": "0102030405060708", "monotonic_ns": 3000000},
+        {"id": "1902f302", "extended": true, "data": "0807060504030201", "monotonic_ns": 4000000}
+      ]
+    }
+  ]
+}

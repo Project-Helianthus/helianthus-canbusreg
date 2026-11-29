@@ -1,0 +1,332 @@
+package main
+
+import (
+	"encoding/hex"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strconv"
+	"testing"
+	"time"
+
+	"github.com/Project-Helianthus/helianthus-canbus"
+	"github.com/Project-Helianthus/helianthus-canbusreg"
+	gateway "github.com/Project-Helianthus/helianthus-ebusgateway"
+)
+
+type wholeSessionAcquisition struct {
+	Interface string `json:"interface"`
+	Index     int    `json:"index"`
+	Sequence  uint64 `json:"sequence"`
+	Offset    int64  `json:"monotonic_ns"`
+	ID        uint32 `json:"identifier"`
+	Extended  bool   `json:"extended"`
+	DLC       uint8  `json:"dlc"`
+	RawDLC    uint8  `json:"raw_dlc"`
+	Data      string `json:"data"`
+}
+
+type wholeSessionRecord struct {
+	Acquisitions []wholeSessionAcquisition `json:"acquisitions"`
+	Sends        []wholeSessionAcquisition `json:"sends"`
+	Withdrawals  map[string]any            `json:"withdrawals"`
+	Outcomes     map[string]any            `json:"outcomes"`
+	Public       map[string]any            `json:"public_outputs"`
+}
+
+func TestCANWholeSessionOldPath(t *testing.T) {
+	name := os.Getenv("CAN_SESSION_CASE")
+	isLink := name == "link-two-sources"
+	cfg := wholeSessionConfig(t, name)
+	if isLink {
+		cfg = wholeSessionSharedLINK(t, cfg)
+	}
+	var runs [2]wholeSessionRecord
+	for i := range runs {
+		runs[i] = replayWholeSession(t, name, cfg, isLink)
+	}
+	a, err := json.Marshal(runs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fmt.Printf("migration-result=%s\n", a)
+}
+
+func wholeSessionSharedLINK(t *testing.T, cfg gateway.GrowattProjectCANConfig) gateway.GrowattProjectCANConfig {
+	t.Helper()
+	contexts, err := parseGrowattProjectContexts(cfg.Context)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The donor takes a shared selection identity. Preserve each source's
+	// selector and native measurement context.
+	for i := range contexts {
+		contexts[i].Endpoint = "synthetic"
+		contexts[i].Group = contexts[0].Group
+		contexts[i].Slot = contexts[0].Slot
+	}
+	raw, err := json.Marshal(contexts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Context = string(raw)
+	return cfg
+}
+
+func TestCANWholeSessionDonorLINKOperands(t *testing.T) {
+	const name = "link-two-sources"
+	cfg := wholeSessionConfig(t, name)
+	if want := readWholeSessionOperands(t, name)["growatt-bms-link-can-context"]; cfg.Context != string(want) {
+		t.Fatal("whole-session LINK probe rewrote the GB01 source contexts")
+	}
+	result := replayWholeSession(t, name, cfg, true)
+	if result.Outcomes["admission"] != "LINK selections require one common route and association identity" || len(result.Acquisitions) != 0 {
+		t.Fatalf("expected donor refusal before acquisition, got %+v", result)
+	}
+}
+
+func wholeSessionConfig(t *testing.T, name string) gateway.GrowattProjectCANConfig {
+	t.Helper()
+	operands := readWholeSessionOperands(t, name)
+	var configs gateway.Config
+	flags := flag.NewFlagSet("project", flag.ContinueOnError)
+	bindGrowattProjectFlags(flags, &configs)
+	for key, operand := range operands {
+		f := flags.Lookup(key)
+		if f == nil {
+			t.Fatalf("unknown gateway operand %q", key)
+		}
+		var value any
+		if err := json.Unmarshal(operand, &value); err != nil {
+			t.Fatal(err)
+		}
+		switch v := value.(type) {
+		case string:
+			value = v
+		case bool:
+			value = strconv.FormatBool(v)
+		default:
+			value = string(operand)
+		}
+		if err := flags.Set(key, value.(string)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := configs.GrowattPCSCANConfig
+	if name == "link-two-sources" {
+		cfg = configs.GrowattLINKCANConfig
+	}
+	cfg.ListenOnlyConfirmed = true
+	return cfg
+}
+
+func TestCANWholeSessionDonorRepairs(t *testing.T) {
+	t.Run("LINK refuses per-source endpoints", func(t *testing.T) {
+		cfg := wholeSessionConfig(t, "link-two-sources")
+		_, err := admitGrowattProject(cfg, true)
+		if err == nil || err.Error() != "LINK selections require one common route and association identity" {
+			t.Fatalf("per-source endpoint admission: %v", err)
+		}
+	})
+	t.Run("PCS receiver has no submit surface", func(t *testing.T) {
+		receiver := reflect.TypeOf((*growattPCSReceiver)(nil))
+		for _, name := range []string{"Send", "Submit"} {
+			if _, ok := receiver.MethodByName(name); ok {
+				t.Fatalf("donor PCS receiver exposes %s", name)
+			}
+		}
+	})
+}
+
+func readWholeSessionOperands(t *testing.T, name string) map[string]json.RawMessage {
+	t.Helper()
+	var rows []struct {
+		Name    string
+		Options map[string]json.RawMessage `json:"gateway_options"`
+	}
+	readWholeSessionJSON(t, os.Getenv("CAN_HOST_INSTANCES"), &rows)
+	for _, row := range rows {
+		if row.Name == name {
+			return row.Options
+		}
+	}
+	t.Fatalf("missing gateway operands for %q", name)
+	return nil
+}
+
+func readWholeSessionJSON(t *testing.T, path string, value any) {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(raw, value); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func replayWholeSession(t *testing.T, name string, cfg gateway.GrowattProjectCANConfig, isLink bool) wholeSessionRecord {
+	t.Helper()
+	out := wholeSessionRecord{
+		Acquisitions: []wholeSessionAcquisition{}, Sends: []wholeSessionAcquisition{},
+		Withdrawals: map[string]any{},
+		Outcomes:    map[string]any{}, Public: map[string]any{},
+	}
+	admission, err := admitGrowattProject(cfg, isLink)
+	if err != nil {
+		if isLink {
+			out.Outcomes["admission"] = err.Error()
+			return out
+		}
+		t.Fatalf("admit %s: %v", name, err)
+	}
+	out.Outcomes["admission"] = "accepted"
+	if isLink {
+		assertWholeSessionLINKSources(t, admission.selections)
+	}
+	identity := admission.selections[0].SelectionSpecValue().Interface
+	recv := &cx22Receiver{id: identity, records: make(chan growattProjectRecord), fail: make(chan error)}
+	provider, err := newGrowattProjectProvider(admission.selections, cfg.StaleAfter, cfg.ListenOnlyConfirmed,
+		func(name string) (growattProjectReceiver, error) {
+			if name != identity.Name() {
+				return nil, fmt.Errorf("unexpected interface %q", name)
+			}
+			return recv, nil
+		}, admission.associate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := provider.Start(1); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := provider.Stop(); err != nil {
+			t.Error(err)
+		}
+	})
+	now := feedWholeSession(t, name, recv, provider)
+	snapshot := provider.Snapshot(now)
+	if snapshot.ReceiveError == nil {
+		out.Outcomes["receive"] = "accepted"
+	} else {
+		out.Outcomes["receive"] = snapshot.ReceiveError.Error()
+	}
+	for _, raw := range snapshot.Raw {
+		r := raw.Record
+		frame, err := canbus.DecodeSocketCANRecord(r.Raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out.Acquisitions = append(out.Acquisitions, wholeSessionAcquisition{
+			r.Interface.Name(), r.Interface.Index(), r.Sequence, r.Monotonic.Nanoseconds(),
+			frame.ID().Value(), frame.ID().Extended(), frame.DLC(), frame.RawDLC(), hex.EncodeToString(frame.Data()),
+		})
+	}
+	for _, p := range snapshot.Providers {
+		out.Public[wholeSessionProviderKey(p.Selection)] = p.Current
+	}
+	if err := provider.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range provider.Snapshot(now).Providers {
+		out.Withdrawals[wholeSessionProviderKey(p.Selection)] = p.Current
+	}
+	return out
+}
+
+func assertWholeSessionLINKSources(t *testing.T, selected []canbusreg.Selection) {
+	t.Helper()
+	want := []struct {
+		source                   uint8
+		project, release, choice string
+	}{{1, "QAAA", "0005", "legacy19"}, {2, "QAAa", "9011", "release11"}}
+	if len(selected) != len(want) {
+		t.Fatalf("LINK selected %d sources, want %d", len(selected), len(want))
+	}
+	for i, selection := range selected {
+		spec := selection.SelectionSpecValue()
+		w := want[i]
+		if spec.Source != w.source || spec.ProjectCode != w.project || spec.Release != w.release || spec.Choice != w.choice {
+			t.Fatalf("LINK selection %d: %v, want %+v", i, spec, w)
+		}
+	}
+}
+
+func wholeSessionProviderKey(selection canbusreg.Selection) string {
+	spec := selection.SelectionSpecValue()
+	if spec.Flavor == "link" {
+		return fmt.Sprintf("%02X", spec.Source)
+	}
+	return "pcs"
+}
+
+func feedWholeSession(t *testing.T, name string, recv *cx22Receiver, provider *growattProjectProvider) time.Duration {
+	t.Helper()
+	var catalog struct {
+		Scripts []struct {
+			Name, Interface string
+			Index           int
+			Frames          []struct {
+				ID, Data string
+				Extended bool
+				Offset   time.Duration `json:"monotonic_ns"`
+			}
+		}
+	}
+	readWholeSessionJSON(t, filepath.Join(os.Getenv("CAN_SESSION_FIXTURES"), "frames.json"), &catalog)
+	for _, script := range catalog.Scripts {
+		if script.Name != name {
+			continue
+		}
+		if script.Interface != recv.id.Name() || script.Index != recv.id.Index() {
+			t.Fatal("script and configured receiver identity differ")
+		}
+		var now time.Duration
+		for i, f := range script.Frames {
+			id, err := strconv.ParseUint(f.ID, 16, 32)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if f.Extended {
+				id |= 0x80000000
+			}
+			now = f.Offset
+			seq := uint64(i + 1)
+			r := cx22Record(t, recv.id, uint32(id), seq, now, f.Data)
+			recv.put(t, r)
+			cx22Wait(t, func() bool {
+				s := provider.Snapshot(r.Monotonic)
+				// An unselected LINK source reaches diagnostic retention only.
+				selected := false
+				for _, selection := range provider.selections {
+					spec := selection.SelectionSpecValue()
+					if spec.Flavor != "link" || (f.Extended && uint8(id) == spec.Source) {
+						selected = true
+						break
+					}
+				}
+				if !selected {
+					for _, raw := range s.Raw {
+						if raw.Record.Sequence == seq {
+							return true
+						}
+					}
+				}
+				for _, p := range s.Providers {
+					for _, raw := range p.Raw {
+						if raw.Input.Evidence.Sequence == seq {
+							return true
+						}
+					}
+				}
+				return false
+			})
+		}
+		return now
+	}
+	t.Fatalf("missing frame script %q", name)
+	return 0
+}

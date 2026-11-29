@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/Project-Helianthus/helianthus-canbus"
+
 	canbusreg "github.com/Project-Helianthus/helianthus-canbusreg"
 	"github.com/Project-Helianthus/helianthus-canbusreg/driver/rows/pcs"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/roweval"
@@ -138,6 +140,41 @@ func validateRouteValue(name string, raw json.RawMessage) error {
 	}
 	_, err := parseByte(raw, "pcs."+name)
 	return err
+}
+
+// extendedRouteDecodes reports whether DecodePCSExtended accepts a frame
+// addressed to the selection's own route. An ordinary record and the state
+// record are enough: every ordinary kind shares the route gate, and the
+// state record is the only other kind the decoder can accept. Eight zero
+// bytes are still accepted when the route matches and rejected when it does
+// not. A route that matches neither admits no extended clock.
+func extendedRouteDecodes(sel canbusreg.Selection) bool {
+	c := sel.SelectionSpecValue()
+	var payload [8]byte
+	for _, kind := range []uint32{0x1902, 0x1910} {
+		id, err := canbus.NewExtendedID(kind<<16 | uint32(c.Destination)<<8 | uint32(c.Source))
+		if err != nil {
+			continue
+		}
+		frame, err := canbus.NewFrame(id, payload[:])
+		if err != nil {
+			continue
+		}
+		in := canbusreg.LINKInput{
+			Evidence:  canbusreg.Evidence{Frame: frame, Interface: c.Interface, Sequence: 1},
+			Epoch:     c.Epoch,
+			Direction: c.Direction,
+			Scope:     c.Scope,
+			Bank:      c.Bank,
+			Endpoint:  c.Endpoint,
+			Group:     c.Group,
+			Slot:      c.Slot,
+		}
+		if canbusreg.DecodePCSExtended(sel, in).Status == "accepted" {
+			return true
+		}
+	}
+	return false
 }
 
 // evaluatePCSExtended returns the rows of the extended evaluations when the

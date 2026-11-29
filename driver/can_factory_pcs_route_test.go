@@ -409,6 +409,31 @@ func TestZeroDestinationExtendedClockSubmitsNothing(t *testing.T) {
 	}
 }
 
+// TestRejectedDestinationExtendedClockSubmitsNothing covers a local QAAA/0006
+// selection with route_set, source 2 and destination 0xF3. The registered
+// clock would submit 0x190BDFF2 if that destination still counted as a route.
+// The extended decoder rejects every frame on it, so the recording sender
+// stays empty.
+func TestRejectedDestinationExtendedClockSubmitsNothing(t *testing.T) {
+	sel := extendedRouteSelection()
+	sel.Destination = 0xF3
+	if sel.ProjectCode != "QAAA" || sel.Release != "0006" || sel.Scope != "local" || !sel.RouteSet || sel.Destination != 0xF3 || sel.Source != 2 {
+		t.Fatalf("selection %+v", sel)
+	}
+	_, reg, rec := startRecordingPCS(t, "pcs-rejected-destination-clock", sel)
+	method := pcs.ExtendedCommands()[0].ID
+	if !reg.hasMethod(method) {
+		t.Fatal("extended clock is not registered")
+	}
+	if _, err := reg.call(method, []byte(`{"contract":"legacy-extended-19","year":26,"month":11,"day":26,"hour":13,"minute":45,"second":30}`)); err == nil || len(rec.sent()) != 0 {
+		id := uint32(0)
+		if sent := rec.sent(); len(sent) > 0 {
+			id = sent[0].ID().Value()
+		}
+		t.Fatalf("destination rejected err=%v sent=%d id=%#x", err, len(rec.sent()), id)
+	}
+}
+
 // TestExtendedContractNeedsTheRoute covers route_set and the release. Admitting
 // the contract when route_set is false, or when the release leaves the group
 // empty, would report a contract for a selection that has neither.

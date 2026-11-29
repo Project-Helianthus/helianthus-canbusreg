@@ -185,21 +185,27 @@ func (u GreeUnits) Priority(anchor, zone string) (*int32, bool) {
 	return nil, false
 }
 
-// reportBuffer is the capacity of one waiter's readback. offer delivers into
-// that buffer before it returns, and a full waiter drops only its own copy.
+// reportBuffer is the capacity of one waiter's channel. offer delivers into
+// that buffer before it returns. Reports past the buffer stay on that waiter
+// and move onto the channel as it drains, so a full waiter neither blocks
+// another call nor drops a report received while submit is still returning.
 const reportBuffer = 64
 
 // reportSub is one setting call's copy of the readback stream.
+// pending is that waiter's overflow. pumping is set while a goroutine moves
+// pending onto ch; the move does not hold the queue lock.
 type reportSub struct {
-	ch     chan canbusreg.GreeVRFSettingReport
-	gone   chan struct{}
-	closed bool
+	ch      chan canbusreg.GreeVRFSettingReport
+	pending []canbusreg.GreeVRFSettingReport
+	pumping bool
+	gone    chan struct{}
+	closed  bool
 }
 
 // reportQueue keeps setting reports only while at least one setting call is
 // waiting. Each waiter has its own buffer, so a report offered during submit
 // is already readable when submit returns, and one waiter cannot block another.
-// pending is the undelivered backlog; delivery is synchronous, so it stays empty.
+// pending is the undelivered backlog; delivery is per waiter, so it stays empty.
 type reportQueue struct {
 	mu      sync.Mutex
 	pending []canbusreg.GreeVRFSettingReport
@@ -247,14 +253,62 @@ func (q *reportQueue) offer(report canbusreg.GreeVRFSettingReport) {
 		return
 	}
 	for _, sub := range q.subs {
+		q.enqueue(sub, report)
+	}
+}
+
+// enqueue gives one waiter its own copy. A channel that still has room receives
+// the report before offer returns. A full channel keeps the report on that
+// waiter and does not wait for the waiter to read.
+func (q *reportQueue) enqueue(sub *reportSub, report canbusreg.GreeVRFSettingReport) {
+	select {
+	case <-sub.gone:
+		return
+	default:
+	}
+	if len(sub.pending) > 0 {
+		sub.pending = append(sub.pending, report)
+		q.startPump(sub)
+		return
+	}
+	select {
+	case sub.ch <- report:
+	default:
+		sub.pending = append(sub.pending, report)
+		q.startPump(sub)
+	}
+}
+
+func (q *reportQueue) startPump(sub *reportSub) {
+	if sub.pumping {
+		return
+	}
+	sub.pumping = true
+	go q.pump(sub)
+}
+
+func (q *reportQueue) pump(sub *reportSub) {
+	for {
+		q.mu.Lock()
+		if sub.closed || len(sub.pending) == 0 {
+			sub.pumping = false
+			q.mu.Unlock()
+			return
+		}
+		report := sub.pending[0]
+		q.mu.Unlock()
 		select {
 		case <-sub.gone:
-			continue
-		default:
-		}
-		select {
+			q.mu.Lock()
+			sub.pumping = false
+			q.mu.Unlock()
+			return
 		case sub.ch <- report:
-		default:
+			q.mu.Lock()
+			if len(sub.pending) > 0 {
+				sub.pending = sub.pending[1:]
+			}
+			q.mu.Unlock()
 		}
 	}
 }

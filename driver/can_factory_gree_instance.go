@@ -37,16 +37,20 @@ func finishGree(iface string, o Options) (InstanceConfig, error) {
 }
 
 // greeHold keeps one instance's register images apart from the instance
-// struct. issued is the last candidate handed to the host for each id, so a
+// struct. issued is the last candidate the host committed for each id, so a
 // later observation keeps that revision when nothing else changed and advances
-// it by one when the candidate changes. samples are the source readings of the
-// evaluation that is about to be staged.
+// it by one when the candidate changes. A rejected commit leaves it unchanged.
+// samples are the source readings of the evaluation that is about to be staged.
 // greeTouch is one point as observed by the fragment that covered it.
 // A later fragment must not give that point its own receipt or digest.
 type greeTouch struct {
 	key, anchor string
 	evidence    canbusreg.Evidence
 	point       canbusreg.GreeVRFTypedPoint
+	// cause is a second observation the candidate cites. hasCause is set when a
+	// cleared power bit forces the retained mode to off.
+	cause    canbusreg.Evidence
+	hasCause bool
 }
 
 type greeHold struct {
@@ -229,6 +233,8 @@ func greeFragmentCovers(evidence canbusreg.Evidence, point canbusreg.GreeVRFType
 
 // includeRetainedMode adds the retained indoor mode when this fragment covers
 // its power bit. The mode keeps the evidence of the frame that observed it.
+// A cleared power bit is the observation that publishes off, so that result
+// also cites this frame. The retained mode record itself stays unchanged.
 func (h *greeHold) includeRetainedMode(anchor string, family canbusreg.GreeVRFIdentifierFamily, evidence canbusreg.Evidence, fresh []greeTouch) []greeTouch {
 	power := canbusreg.GreeVRFTypedPoint{Row: canbusreg.GreeVRFDictionaryRow{Coordinate: 0, Width: 1, Kind: canbusreg.GreeVRFDictionaryBit}}
 	if !greeFragmentCovers(evidence, power, true) {
@@ -252,7 +258,28 @@ func (h *greeHold) includeRetainedMode(anchor string, family canbusreg.GreeVRFId
 			return fresh
 		}
 	}
+	if cause, off := clearedPowerCause(fresh, evidence); off {
+		mode.hasCause = true
+		mode.cause = cause
+	}
 	return append(fresh, mode)
+}
+
+// clearedPowerCause reports the power frame when this fragment's indoor power
+// bit is present and clear. The mode frame does not carry that state.
+func clearedPowerCause(fresh []greeTouch, evidence canbusreg.Evidence) (canbusreg.Evidence, bool) {
+	for _, item := range fresh {
+		point := item.point
+		if point.Key.Type != 0x1f || point.Row.Kind != canbusreg.GreeVRFDictionaryBit || point.Row.Coordinate != 0 || !point.Present {
+			continue
+		}
+		on, ok := point.Value.Bits[0]
+		if !ok || on {
+			return canbusreg.Evidence{}, false
+		}
+		return evidence, true
+	}
+	return canbusreg.Evidence{}, false
 }
 
 func (h *greeHold) image(key canbusreg.GreeVRFRegisterKey) *canbusreg.GreeVRFRegisterImage {
@@ -333,7 +360,7 @@ func (i *instance) greeEvaluations() (map[string]roweval.Evaluation, error) {
 		if !ok || !bound || !greeSubject(row.Subject) {
 			continue
 		}
-		i.evaluateGreePoint(out, item.evidence, item.point, row, anchor, classes[anchor], bridge)
+		i.evaluateGreePoint(out, item, row, anchor, classes[anchor], bridge)
 	}
 	return out, nil
 }
@@ -352,7 +379,8 @@ func greeReadBinding(point canbusreg.GreeVRFTypedPoint) (gree.ReadBinding, bool)
 	return gree.ReadBinding{}, false
 }
 
-func (i *instance) evaluateGreePoint(out map[string]roweval.Evaluation, evidence canbusreg.Evidence, point canbusreg.GreeVRFTypedPoint, row gree.ReadBinding, anchor string, class canbusreg.GreeVRFDeviceClass, bridge semdriver.BridgeID) {
+func (i *instance) evaluateGreePoint(out map[string]roweval.Evaluation, item greeTouch, row gree.ReadBinding, anchor string, class canbusreg.GreeVRFDeviceClass, bridge semdriver.BridgeID) {
+	evidence, point := item.evidence, item.point
 	eq, err := i.config.Options.Units.Equipment(bridge, i.key, evidence.Interface, anchor, class)
 	if err != nil {
 		return
@@ -360,7 +388,7 @@ func (i *instance) evaluateGreePoint(out map[string]roweval.Evaluation, evidence
 	power := i.greePower(evidence, point.Key.Family, point.Key.Unit)
 	if row.Subject == "terminal_unit" {
 		priority := greeDeclaredPriority(i.config.Options.Units, anchor)
-		i.admitGree(out, evidence, point, gree.ReadInput{
+		i.admitGree(out, item, point, gree.ReadInput{
 			Equipment: eq, Subject: eq.Producer, Dimension: string(eq.Producer.ID),
 			Priority: priority, Power: power,
 		}, greeBindingID(string(i.key), anchor, "", false), eq.Producer.ID, row.Subject, "")
@@ -373,16 +401,23 @@ func (i *instance) evaluateGreePoint(out map[string]roweval.Evaluation, evidence
 		if !ok || err != nil {
 			continue
 		}
-		i.admitGree(out, evidence, point, gree.ReadInput{
+		i.admitGree(out, item, point, gree.ReadInput{
 			Equipment: eq, Subject: ref, Dimension: string(ref.ID),
 			ZoneBasis: relationBasis(unit, zone), Priority: priority, Power: power,
 		}, greeBindingID(string(i.key), anchor, zone.Zone, true), ref.ID, row.Subject, zone.Zone)
 	}
 }
 
-func (i *instance) admitGree(out map[string]roweval.Evaluation, evidence canbusreg.Evidence, point canbusreg.GreeVRFTypedPoint, in gree.ReadInput, binding semreg.NativeBindingID, resource semreg.ResourceID, subject, zone string) {
+func (i *instance) admitGree(out map[string]roweval.Evaluation, item greeTouch, point canbusreg.GreeVRFTypedPoint, in gree.ReadInput, binding semreg.NativeBindingID, resource semreg.ResourceID, subject, zone string) {
 	in.Roles = greeRoles(string(i.key), subject)
-	in.Template = i.greeTemplate(evidence, binding, greeCandidateID(string(i.key), in.Equipment.Anchor.Slot, subject, zone, point))
+	tpl := i.greeTemplate(item.evidence, binding, greeCandidateID(string(i.key), in.Equipment.Anchor.Slot, subject, zone, point))
+	if item.hasCause {
+		ref := frameEvidence(item.cause.RawRecord[:])
+		tpl.Evidence = append(tpl.Evidence, ref)
+		origin := append([]semreg.EvidenceRef(nil), tpl.Origin.Evidence...)
+		tpl.Origin.Evidence = append(origin, ref)
+	}
+	in.Template = tpl
 	result, err := gree.Evaluate(point, in)
 	if err != nil || result.Evaluation.Candidate == nil {
 		return
@@ -402,14 +437,17 @@ func (i *instance) admitGree(out map[string]roweval.Evaluation, evidence canbusr
 	out[string(issued.CandidateID)] = result.Evaluation
 }
 
-// issue assigns the candidate revision the host accepts: the first observation
-// is 1, an unchanged observation keeps its revision, and a changed observation
-// advances by one. The frame sequence is not a candidate revision.
+// issue assigns the candidate revision the host accepts: the first committed
+// observation is 1, an unchanged observation keeps its revision, and a changed
+// observation advances by one. The frame sequence is not a candidate revision.
+// The assigned revision is remembered in acceptGreeRevisions only after the
+// host commits it. Replayed observations of one candidate in the same
+// publication therefore share that next revision, and the publication keeps
+// the latest of them.
 func (h *greeHold) issue(fact semreg.FactCandidate) semreg.FactCandidate {
 	prev, ok := h.issued[fact.CandidateID]
 	if !ok {
 		fact.Revision = "1"
-		h.issued[fact.CandidateID] = fact
 		return fact
 	}
 	kept := prev.Revision
@@ -420,8 +458,22 @@ func (h *greeHold) issue(fact semreg.FactCandidate) semreg.FactCandidate {
 	} else {
 		fact.Revision = nextGreeRevision(kept)
 	}
-	h.issued[fact.CandidateID] = fact
 	return fact
+}
+
+// acceptGreeRevisions records the candidates a commit accepted. A rejected
+// commit leaves the previous revision in place, so the next changed reading
+// reuses it instead of skipping ahead.
+func (i *instance) acceptGreeRevisions(facts []semreg.FactCandidate) {
+	if i == nil || i.config.Options.Profile != ProfileGree || len(facts) == 0 {
+		return
+	}
+	h := greeHoldOf(i)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, fact := range facts {
+		h.issued[fact.CandidateID] = fact
+	}
 }
 
 func nextGreeRevision(v semreg.Uint64) semreg.Uint64 {

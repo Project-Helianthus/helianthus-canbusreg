@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/big"
 	"reflect"
@@ -180,6 +181,32 @@ func TestGreeSettingReachesConfiguredUnitOnce(t *testing.T) {
 	frames := bus.Frames()
 	if len(frames) != before+1 || frames[len(frames)-1].Frame.ID().Value() != 0x04820000 {
 		t.Fatalf("clock frames %d id %x", len(frames)-before, frames[len(frames)-1].Frame.ID().Value())
+	}
+}
+
+func TestGreeSettingOmitsValueSendsNothing(t *testing.T) {
+	recv := newFakeReceiver(t, "can0", 1)
+	factory := factoryWith(recv, nil)
+	bus, err := replay.NewBus(func() time.Duration { return time.Millisecond })
+	if err != nil {
+		t.Fatal(err)
+	}
+	factory.write = func(string) (periodic.Sender, error) { return bus, nil }
+	raw, err := json.Marshal(Options{Profile: ProfileGree, Units: GreeUnits{{Anchor: "equip-one", Unit: 32}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst := startedInstance(t, factory, config("gree-send", `{"interface":"can0"}`, string(raw)))
+	unit := uint8(32)
+	class := uint8(canbusreg.GreeVRFIndoorUnit)
+	deadline := time.Now().Add(300 * time.Millisecond)
+	body, err := json.Marshal(commandArguments{Unit: &unit, Class: &class, Deadline: &deadline})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err, handled := inst.send.invokeNamed(context.Background(), "setting.73:00", body)
+	if !handled || err == nil || len(bus.Frames()) != 0 {
+		t.Fatalf("omitted value handled %v err %v frames %d", handled, err, len(bus.Frames()))
 	}
 }
 
@@ -525,7 +552,7 @@ func TestGreePowerReevaluatesRetainedMode(t *testing.T) {
 	}
 	got := greeFact(unpowered, "thermal.mode.terminal_unit")
 	offDigest := frameEvidence(off.RawRecord[:]).Digest
-	if got == nil || greeSymbol(got) != "thermal.mode.terminal_unit.off" || got.Evidence[0].Digest != modeDigest || got.Evidence[0].Digest == offDigest || string(got.Times.ReceiptMonotonic.Nanoseconds) != strconv.FormatInt(modeAt.Nanoseconds(), 10) {
+	if got == nil || greeSymbol(got) != "thermal.mode.terminal_unit.off" || len(got.Evidence) != 2 || got.Evidence[0].Digest != modeDigest || got.Evidence[1].Digest != offDigest || string(got.Times.ReceiptMonotonic.Nanoseconds) != strconv.FormatInt(modeAt.Nanoseconds(), 10) {
 		t.Fatalf("power-off mode %+v symbol %s", got, greeSymbol(got))
 	}
 }
@@ -556,7 +583,7 @@ func TestGreeIdentityReplayKeepsNewerFaultClear(t *testing.T) {
 	}
 	clearDigest := frameEvidence(clear.RawRecord[:]).Digest
 	faultDigest := frameEvidence(fault.RawRecord[:]).Digest
-	if len(facts) != 1 || greeSymbol(facts[0]) != "thermal.status.terminal_unit_fault.clear" || string(facts[0].Times.ReceiptMonotonic.Nanoseconds) != strconv.FormatInt(clearAt.Nanoseconds(), 10) || len(facts[0].Evidence) != 1 || facts[0].Evidence[0].Digest != clearDigest || facts[0].Evidence[0].Digest == faultDigest {
+	if len(facts) != 1 || facts[0].Revision != "1" || greeSymbol(facts[0]) != "thermal.status.terminal_unit_fault.clear" || string(facts[0].Times.ReceiptMonotonic.Nanoseconds) != strconv.FormatInt(clearAt.Nanoseconds(), 10) || len(facts[0].Evidence) != 1 || facts[0].Evidence[0].Digest != clearDigest || facts[0].Evidence[0].Digest == faultDigest {
 		t.Fatalf("replayed fault %+v", facts)
 	}
 }
@@ -704,6 +731,81 @@ func TestGreeUnitsMemberIsRejectedWhenPresentOnAnotherProfile(t *testing.T) {
 			t.Fatalf("%s: %v %v", options, plans, err)
 		}
 	}
+}
+
+func TestGreeMatchingReportSurvivesAFullReadback(t *testing.T) {
+	sim := periodic.NewSimulated(liveClock().Now)
+	sender := &scriptedSender{inner: sim}
+	id, err := canbus.NewInterfaceIdentity("can0", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path, err := NewPath(InstanceConfig{Interface: "can0", Options: Options{
+		Profile: ProfileGree, Units: GreeUnits{{Anchor: "equip-one", Unit: 32}},
+	}}, id, sender, liveClock())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(path.Stop)
+	sender.after = func(sub periodic.Submission) {
+		for n := 0; n < reportBuffer; n++ {
+			path.OfferGreeReport(settingReport(t, path.identity, greeDataID(33, 0x73), []byte{0, 0xe6, 0}, sendGeneration, sub.Monotonic+1))
+		}
+		path.OfferGreeReport(settingReport(t, path.identity, greeDataID(32, 0x73), []byte{0, 0xe6, 0}, sendGeneration, sub.Monotonic+1))
+	}
+	out, err := path.ExecuteGreeSetting(context.Background(), time.Now().Add(2*time.Second), canbusreg.GreeVRFIndoorUnit, 32, 0x73, 0, 230)
+	if err != nil || out.Status != canbusreg.GreeVRFReported || out.Report == nil || out.Report.Point.Key.Unit != 32 || len(sim.Frames()) != 1 {
+		t.Fatalf("status %s err %v report %v frames %d", out.Status, err, out.Report != nil, len(sim.Frames()))
+	}
+}
+
+func TestGreeRejectedCommitReusesTheNextRevision(t *testing.T) {
+	priority := int32(1)
+	inst := greeReady(t, GreeUnits{{
+		Anchor: "equip-one", Unit: 32,
+		Zones: []GreeZoneRelation{{Zone: "zone-main", Basis: "supply-main", Priority: &priority}},
+	}})
+	pub := &recordingPublisher{}
+	session := feedSession{pub: pub}
+	publish := func(ev canbusreg.Evidence) {
+		t.Helper()
+		inst.retainGree(ev)
+		inst.publishReceived(context.Background(), session, ev)
+	}
+	publish(greeFrame(t, 1, time.Millisecond, greeDataID(32, 0x10), []byte{0, 1, 0, 1, 0, 0x40, 0x60}))
+	publish(greeFrame(t, 2, 2*time.Millisecond, greeDataID(32, 0x1e), []byte{0, 1}))
+	token, revision, ok := greePublishedFault(pub.snapshot())
+	if !ok || token != "thermal.status.terminal_unit_fault.present" || revision != "1" {
+		t.Fatalf("committed fault %s %s", token, revision)
+	}
+	committed := len(pub.snapshot())
+	pub.mu.Lock()
+	pub.commitErr = errors.New("commit refused")
+	pub.mu.Unlock()
+	publish(greeFrame(t, 3, 3*time.Millisecond, greeDataID(32, 0x1e), []byte{0, 0}))
+	if len(pub.snapshot()) != committed {
+		t.Fatal("rejected commit was recorded")
+	}
+	pub.mu.Lock()
+	pub.commitErr = nil
+	pub.mu.Unlock()
+	publish(greeFrame(t, 4, 4*time.Millisecond, greeDataID(32, 0x1e), []byte{0, 0}))
+	token, revision, ok = greePublishedFault(pub.snapshot())
+	if !ok || token != "thermal.status.terminal_unit_fault.clear" || revision != "2" {
+		t.Fatalf("next fault %s revision %s", token, revision)
+	}
+}
+
+func greePublishedFault(batches []semreg.PublicationBatch) (token string, revision semreg.Uint64, ok bool) {
+	for i := len(batches) - 1; i >= 0; i-- {
+		for _, fact := range batches[i].FactUpserts {
+			if string(fact.Key.FactID) != "thermal.status.terminal_unit_fault" || fact.Value == nil || fact.Value.Symbol == nil {
+				continue
+			}
+			return fact.Value.Symbol.Token, fact.Revision, true
+		}
+	}
+	return "", "", false
 }
 
 func TestGreeReportOfferDoesNotBlockOnASlowSubscriber(t *testing.T) {

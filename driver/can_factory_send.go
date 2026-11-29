@@ -706,10 +706,10 @@ func (p *Path) invokeGreeSetting(ctx context.Context, row gree.CommandRow, args 
 	if args.Deadline != nil {
 		deadline = *args.Deadline
 	}
-	var raw uint16
-	if args.Value != nil {
-		raw = *args.Value
+	if args.Value == nil {
+		return nil, errors.New("setting requires a value")
 	}
+	raw := *args.Value
 	class := canbusreg.GreeVRFDeviceClass(byteOf(args.Class))
 	if !sync {
 		err := gree.SendSetting(gree.SettingCall{Setting: p.settingFrom(class, byteOf(args.Unit), row.Setting.Type, row.Setting.Start, raw), Deadline: deadline}, p.sendGree)

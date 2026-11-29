@@ -304,7 +304,10 @@ func (i *instance) stage(ctx context.Context, session semdriver.Session, evidenc
 			return
 		}
 	}
-	_ = tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return
+	}
+	i.acceptGreeRevisions(facts)
 }
 
 func publicationBatch(instance semdriver.InstanceKey, profile Profile, evidence canbusreg.Evidence, facts []semreg.FactCandidate) (semreg.PublicationBatch, error) {

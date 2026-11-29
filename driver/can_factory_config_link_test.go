@@ -237,7 +237,7 @@ func pcsSelection() PCSSelection {
 	}
 }
 
-func TestConfiguredChoicePreservesL0AndL7Selections(t *testing.T) {
+func TestConfiguredChoicePreservesSelectionsWithoutARequiredChoice(t *testing.T) {
 	id := linkIdentity(t)
 	for _, tc := range []struct{ project, release, group string }{
 		{"QAAA", "0002", "L0"},

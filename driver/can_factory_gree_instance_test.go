@@ -801,7 +801,7 @@ func TestGreeUnitsMemberIsRejectedWhenPresentOnAnotherProfile(t *testing.T) {
 			t.Fatalf("%s: %v", options, err)
 		}
 	}
-	if plans, err := NewFactory().Plan(config("v104", `{"interface":"can0"}`, `{"profile":"growatt-bms-can-v104"}`)); err != nil || len(plans) != 1 {
+	if plans, err := NewFactory().Plan(config("v104", `{"interface":"can0"}`, `{"profile":"growatt-bms-can-v104","cache_age":1}`)); err != nil || len(plans) != 1 {
 		t.Fatalf("omitted units: %v %v", plans, err)
 	}
 	for _, options := range []string{

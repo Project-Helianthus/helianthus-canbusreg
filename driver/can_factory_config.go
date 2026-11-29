@@ -65,11 +65,12 @@ type CommonSelection struct {
 }
 
 // Options is the strict options operand of an instance.
-// CacheAge is the configured freshness window of a PCS or LINK instance.
+// CacheAge is the configured freshness window of a V1.04, PCS or LINK instance.
 // PCS is that instance's one selection. Sources is a LINK instance's ordered
 // per-source selections, including the coordinator route when one is configured.
-// A value that is already a member of the typed selection is not repeated here.
-// Units is the configured equipment of a Gree instance.
+// Context is one association entry for PCS, or one entry per LINK source in
+// source order. A value that is already a member of the typed selection is not
+// repeated here. Units is the configured equipment of a Gree instance.
 type Options struct {
 	Profile   Profile               `json:"profile"`
 	V104Role  V104Role              `json:"v104_role,omitempty"`
@@ -77,13 +78,18 @@ type Options struct {
 	CacheAge  time.Duration         `json:"cache_age,omitempty"`
 	PCS       *PCSSelection         `json:"pcs,omitempty"`
 	Sources   []LINKSourceSelection `json:"sources,omitempty"`
+	Context   json.RawMessage       `json:"context,omitempty"`
 	Units     GreeUnits             `json:"units,omitempty"`
 }
 
 // InstanceConfig is one validated configured instance.
+// Context is the parsed association of a PCS or LINK instance. ConfiguredAt is
+// the monotonic time of that configuration; field and gate ages advance from it.
 type InstanceConfig struct {
-	Interface string
-	Options   Options
+	Interface    string
+	Options      Options
+	Context      []associationContext
+	ConfiguredAt time.Duration
 }
 
 func (s CommonSelection) spec(identity canbus.InterfaceIdentity) canbusreg.SelectionSpec {

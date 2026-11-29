@@ -42,7 +42,7 @@ func TestProjectProfilesPlanOneInstance(t *testing.T) {
 		{"pcs-one", pcsPlan},
 		{"link-one", linkPlan},
 	} {
-		raw, err := json.Marshal(tc.options)
+		raw, err := marshalProject(tc.options)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -70,19 +70,19 @@ func TestProjectOptionsNameTheMember(t *testing.T) {
 		Flavor: "pcs-standard", ProjectCode: "QAAA", Release: "0006", Direction: "bms-to-pcs",
 		Scope: "local", Bank: "ordinary", Endpoint: "coordinator", Group: "0", Slot: "1", Epoch: 4,
 	}}
-	body, err := json.Marshal(pcs)
+	body, err := marshalProject(pcs)
 	if err != nil {
 		t.Fatal(err)
 	}
 	dup := twoSources()
 	dup[1] = moduleEntry(1, "01", "QAAa", "9011", "release11")
-	duplicated, err := json.Marshal(Options{Profile: ProfileLINK, CacheAge: time.Second, Sources: dup})
+	duplicated, err := marshalProject(Options{Profile: ProfileLINK, CacheAge: time.Second, Sources: dup})
 	if err != nil {
 		t.Fatal(err)
 	}
 	missing := pcs
 	missing.CacheAge = 0
-	missingRaw, err := json.Marshal(missing)
+	missingRaw, err := marshalProject(missing)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -111,7 +111,7 @@ func TestLinkSourcesKeepTheirLayoutValues(t *testing.T) {
 	payloadB := []byte{0x0A, 0x00, 0x14, 0x00, 0x1E, 0x28, 0x32, 0x3C}
 	payloadC := []byte{0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}
 	sources := twoSources()
-	raw, err := json.Marshal(Options{Profile: ProfileLINK, CacheAge: time.Second, Sources: sources})
+	raw, err := marshalProject(Options{Profile: ProfileLINK, CacheAge: time.Second, Sources: sources})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -163,7 +163,7 @@ func TestPCSPublishesBoundElementsAndRows(t *testing.T) {
 		Flavor: "pcs-standard", ProjectCode: "QAAA", Release: "0006", Direction: "bms-to-pcs",
 		Scope: "local", Bank: "ordinary", Endpoint: "coordinator", Group: "0", Slot: "1", Epoch: 4,
 	}
-	raw, err := json.Marshal(Options{Profile: ProfilePCS, CacheAge: 2500000000, PCS: &sel})
+	raw, err := marshalProject(Options{Profile: ProfilePCS, CacheAge: 2500000000, PCS: &sel})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -270,6 +270,18 @@ func runRecorded(t *testing.T, key, iface, options string, script replay.Script,
 	return inst, reg
 }
 
+func marshalProject(o Options) ([]byte, error) {
+	raw, err := json.Marshal(o)
+	if err != nil || (o.Profile != ProfilePCS && o.Profile != ProfileLINK) {
+		return raw, err
+	}
+	count := 1
+	if o.Profile == ProfileLINK && len(o.Sources) > 0 {
+		count = len(o.Sources)
+	}
+	return attachContexts(raw, 1, count)
+}
+
 func linkField(t *testing.T, entry LINKSourceSelection, index int, id uint32, payload []byte, name string) string {
 	t.Helper()
 	identity, err := canbus.NewInterfaceIdentity("can0", index)
@@ -325,7 +337,7 @@ func pcsMemberIDs(t *testing.T, sel PCSSelection) map[string]bool {
 	if err != nil {
 		t.Fatal(err)
 	}
-	q := pcs.Qualifiers(selection, pcsInput(selection, canbusreg.Evidence{}))
+	q := pcs.Qualifiers(selection, pcsInput(selection, canbusreg.Evidence{}, openContext(1)))
 	keys := map[string]struct{}{
 		"flavor": {}, "bank": {}, "contract-group": {}, "layout": {},
 		"scope": {}, "direction": {}, "endpoint": {}, "group": {}, "slot": {},
@@ -364,7 +376,7 @@ func standardPCS() PCSSelection {
 
 func TestPCSNativeFamiliesReceiveValues(t *testing.T) {
 	sel := standardPCS()
-	raw, err := json.Marshal(Options{Profile: ProfilePCS, CacheAge: time.Second, PCS: &sel})
+	raw, err := marshalProject(Options{Profile: ProfilePCS, CacheAge: time.Second, PCS: &sel})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -386,7 +398,7 @@ func TestLinkTemperatureFrameStaysReadable(t *testing.T) {
 	// the 1862 words stay raw and the frame identifier and payload stay readable.
 	entry := moduleEntry(2, "02", "QAAA", "0011", "")
 	payload := mustHex(t, "300208021c020000")
-	raw, err := json.Marshal(Options{Profile: ProfileLINK, CacheAge: time.Second, Sources: []LINKSourceSelection{entry}})
+	raw, err := marshalProject(Options{Profile: ProfileLINK, CacheAge: time.Second, Sources: []LINKSourceSelection{entry}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -430,7 +442,7 @@ func TestStopDrainsWriterSubmit(t *testing.T) {
 	}
 	factory.write = func(string) (periodic.Sender, error) { return writer, nil }
 	sel := standardPCS()
-	body, err := json.Marshal(Options{Profile: ProfilePCS, CacheAge: time.Second, PCS: &sel})
+	body, err := marshalProject(Options{Profile: ProfilePCS, CacheAge: time.Second, PCS: &sel})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -494,7 +506,7 @@ func TestStopDrainsWriterSubmit(t *testing.T) {
 func TestLinkFineCapacityPublishesCharge(t *testing.T) {
 	entry := moduleEntry(2, "02", "QAAA", "0006", "")
 	payload := mustHex(t, "e803190007095802")
-	raw, err := json.Marshal(Options{Profile: ProfileLINK, CacheAge: time.Second, Sources: []LINKSourceSelection{entry}})
+	raw, err := marshalProject(Options{Profile: ProfileLINK, CacheAge: time.Second, Sources: []LINKSourceSelection{entry}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -513,7 +525,7 @@ func TestLinkFineCapacityPublishesCharge(t *testing.T) {
 func TestLinkSerialFragmentFillsIdentityRows(t *testing.T) {
 	entry := moduleEntry(2, "02", "QAAA", "0006", "")
 	payload := mustHex(t, "0f31323334353637")
-	raw, err := json.Marshal(Options{Profile: ProfileLINK, CacheAge: time.Second, Sources: []LINKSourceSelection{entry}})
+	raw, err := marshalProject(Options{Profile: ProfileLINK, CacheAge: time.Second, Sources: []LINKSourceSelection{entry}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -528,7 +540,7 @@ func TestLinkSerialFragmentFillsIdentityRows(t *testing.T) {
 func TestLinkDiagnosticFrameFillsRegisteredRow(t *testing.T) {
 	entry := moduleEntry(2, "02", "QAAA", "0006", "")
 	payload := []byte{1, 0, 0, 0, 0, 0, 0, 0}
-	raw, err := json.Marshal(Options{Profile: ProfileLINK, CacheAge: time.Second, Sources: []LINKSourceSelection{entry}})
+	raw, err := marshalProject(Options{Profile: ProfileLINK, CacheAge: time.Second, Sources: []LINKSourceSelection{entry}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -546,7 +558,7 @@ func TestLinkSourcesKeepSeparateRemainingCapacity(t *testing.T) {
 	right := moduleEntry(2, "02", "QAAA", "0006", "")
 	payloadA := []byte{0, 0, 0, 0, 0, 0, 0x64, 0x00}
 	payloadB := []byte{0, 0, 0, 0, 0, 0, 0xC8, 0x00}
-	raw, err := json.Marshal(Options{Profile: ProfileLINK, CacheAge: time.Second, Sources: []LINKSourceSelection{left, right}})
+	raw, err := marshalProject(Options{Profile: ProfileLINK, CacheAge: time.Second, Sources: []LINKSourceSelection{left, right}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -568,7 +580,7 @@ func TestLinkSourcesKeepSeparateRemainingCapacity(t *testing.T) {
 
 func TestStartRegistersProjectNamespaceAndCommand(t *testing.T) {
 	sel := standardPCS()
-	body, err := json.Marshal(Options{Profile: ProfilePCS, CacheAge: time.Second, PCS: &sel})
+	body, err := marshalProject(Options{Profile: ProfilePCS, CacheAge: time.Second, PCS: &sel})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -625,7 +637,7 @@ func TestStartRegistersProjectNamespaceAndCommand(t *testing.T) {
 
 func TestPCSSummaryBitFillsRegisteredMember(t *testing.T) {
 	sel := standardPCS()
-	raw, err := json.Marshal(Options{Profile: ProfilePCS, CacheAge: time.Second, PCS: &sel})
+	raw, err := marshalProject(Options{Profile: ProfilePCS, CacheAge: time.Second, PCS: &sel})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -650,7 +662,7 @@ func TestPCSSummaryBitFillsRegisteredMember(t *testing.T) {
 
 func TestIdentityFrameKeepsSummaryBit(t *testing.T) {
 	sel := standardPCS()
-	raw, err := json.Marshal(Options{Profile: ProfilePCS, CacheAge: time.Second, PCS: &sel})
+	raw, err := marshalProject(Options{Profile: ProfilePCS, CacheAge: time.Second, PCS: &sel})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -665,7 +677,7 @@ func TestIdentityFrameKeepsSummaryBit(t *testing.T) {
 
 func TestRejectedFieldKeepsLastReceipt(t *testing.T) {
 	sel := standardPCS()
-	raw, err := json.Marshal(Options{Profile: ProfilePCS, CacheAge: time.Second, PCS: &sel})
+	raw, err := marshalProject(Options{Profile: ProfilePCS, CacheAge: time.Second, PCS: &sel})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -732,7 +744,7 @@ func TestFencedClockSubmitsNothing(t *testing.T) {
 
 func startRecordingPCS(t *testing.T, key string, sel PCSSelection) (*instance, *memRegistry, *recordingSource) {
 	t.Helper()
-	body, err := json.Marshal(Options{Profile: ProfilePCS, CacheAge: time.Second, PCS: &sel})
+	body, err := marshalProject(Options{Profile: ProfilePCS, CacheAge: time.Second, PCS: &sel})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -770,7 +782,7 @@ func startRecordingPCS(t *testing.T, key string, sel PCSSelection) (*instance, *
 
 func TestStandardPCSExtendedCommandSubmitsNothing(t *testing.T) {
 	sel := standardPCS()
-	body, err := json.Marshal(Options{Profile: ProfilePCS, CacheAge: time.Second, PCS: &sel})
+	body, err := marshalProject(Options{Profile: ProfilePCS, CacheAge: time.Second, PCS: &sel})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -825,7 +837,7 @@ func TestStandardPCSExtendedCommandSubmitsNothing(t *testing.T) {
 func TestLinkModulesPublishDistinctPackDimensions(t *testing.T) {
 	left := moduleEntry(1, "01", "QAAA", "0006", "")
 	right := moduleEntry(2, "02", "QAAA", "0006", "")
-	raw, err := json.Marshal(Options{Profile: ProfileLINK, CacheAge: time.Second, Sources: []LINKSourceSelection{left, right}})
+	raw, err := marshalProject(Options{Profile: ProfileLINK, CacheAge: time.Second, Sources: []LINKSourceSelection{left, right}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -858,7 +870,7 @@ func TestLinkModulesPublishDistinctPackDimensions(t *testing.T) {
 
 func TestCanceledPCSClockSubmitsNothing(t *testing.T) {
 	sel := standardPCS()
-	body, err := json.Marshal(Options{Profile: ProfilePCS, CacheAge: time.Second, PCS: &sel})
+	body, err := marshalProject(Options{Profile: ProfilePCS, CacheAge: time.Second, PCS: &sel})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -930,7 +942,7 @@ func TestDefaultFactoryUsesPinnedWriter(t *testing.T) {
 	}
 	factory.write = func(string) (periodic.Sender, error) { return sent, nil }
 	sel := standardPCS()
-	body, err := json.Marshal(Options{Profile: ProfilePCS, CacheAge: time.Second, PCS: &sel})
+	body, err := marshalProject(Options{Profile: ProfilePCS, CacheAge: time.Second, PCS: &sel})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1037,7 +1049,7 @@ func pcsNative(t *testing.T, sel PCSSelection, id uint32, payload []byte) string
 		t.Fatal(err)
 	}
 	evidence := nsEvidence(t, "can0", 1, 1, time.Millisecond, id, false, payload)
-	in := pcsInput(selection, evidence)
+	in := pcsInput(selection, evidence, openContext(1))
 	var rows map[string]roweval.Evaluation
 	var reason roweval.Reason
 	switch id {

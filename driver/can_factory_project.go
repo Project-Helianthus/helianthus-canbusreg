@@ -36,16 +36,47 @@ func finishParse(iface string, o Options) (InstanceConfig, error) {
 	if len(o.Units) != 0 && o.Profile != ProfileGree {
 		return InstanceConfig{}, fmt.Errorf("options: units applies only to profile %q", ProfileGree)
 	}
+	if contextPresent(o.Context) && o.Profile != ProfilePCS && o.Profile != ProfileLINK {
+		return InstanceConfig{}, errors.New("options: context applies only to the PCS and LINK profiles")
+	}
+	switch o.Profile {
+	case ProfilePCS, ProfileLINK, ProfileV104:
+	default:
+		if o.CacheAge != 0 {
+			return InstanceConfig{}, errors.New("options: cache_age applies only to the V1.04, PCS and LINK profiles")
+		}
+	}
+	var (
+		cfg InstanceConfig
+		err error
+	)
 	switch o.Profile {
 	case ProfilePCS:
-		return finishPCS(iface, o)
+		cfg, err = finishPCS(iface, o)
 	case ProfileLINK:
-		return finishLINK(iface, o)
+		cfg, err = finishLINK(iface, o)
 	case ProfileGree:
-		return finishGree(iface, o)
+		cfg, err = finishGree(iface, o)
+	case ProfileV104:
+		cfg, err = finishLowVoltage(iface, o)
+	default:
+		if o.PCS != nil {
+			return InstanceConfig{}, errors.New("options: pcs applies only to the PCS profile")
+		}
+		if len(o.Sources) != 0 {
+			return InstanceConfig{}, errors.New("options: sources applies only to the LINK profile")
+		}
+		cfg = InstanceConfig{Interface: iface, Options: o}
 	}
-	if o.CacheAge != 0 {
-		return InstanceConfig{}, errors.New("options: cache_age applies only to the PCS and LINK profiles")
+	if err != nil {
+		return InstanceConfig{}, err
+	}
+	return noteConfigured(cfg), nil
+}
+
+func finishLowVoltage(iface string, o Options) (InstanceConfig, error) {
+	if err := requireCache(o.CacheAge); err != nil {
+		return InstanceConfig{}, err
 	}
 	if o.PCS != nil {
 		return InstanceConfig{}, errors.New("options: pcs applies only to the PCS profile")
@@ -83,7 +114,21 @@ func finishPCS(iface string, o Options) (InstanceConfig, error) {
 	if _, err := NewPCSSelection(id, *o.PCS); err != nil {
 		return InstanceConfig{}, fmt.Errorf("options: %w", err)
 	}
-	return InstanceConfig{Interface: iface, Options: o}, nil
+	contexts, err := parseContexts(o.Context)
+	if err != nil {
+		return InstanceConfig{}, err
+	}
+	if len(contexts) != 1 {
+		return InstanceConfig{}, errors.New("options: context requires one entry")
+	}
+	id, err = canbus.NewInterfaceIdentity(iface, contexts[0].InterfaceIndex)
+	if err != nil {
+		return InstanceConfig{}, err
+	}
+	if _, err := NewPCSSelection(id, *o.PCS); err != nil {
+		return InstanceConfig{}, fmt.Errorf("options: %w", err)
+	}
+	return InstanceConfig{Interface: iface, Options: o, Context: contexts}, nil
 }
 
 func finishLINK(iface string, o Options) (InstanceConfig, error) {
@@ -103,7 +148,26 @@ func finishLINK(iface string, o Options) (InstanceConfig, error) {
 	if _, err := NewLINKSelections(id, o.Sources); err != nil {
 		return InstanceConfig{}, fmt.Errorf("options: %w", err)
 	}
-	return InstanceConfig{Interface: iface, Options: o}, nil
+	contexts, err := parseContexts(o.Context)
+	if err != nil {
+		return InstanceConfig{}, err
+	}
+	if len(contexts) != len(o.Sources) {
+		return InstanceConfig{}, errors.New("options: context requires one entry per source")
+	}
+	for n := 1; n < len(contexts); n++ {
+		if contexts[n].InterfaceIndex != contexts[0].InterfaceIndex {
+			return InstanceConfig{}, fmt.Errorf("options: context[%d].interface_index differs from context[0]", n)
+		}
+	}
+	id, err = canbus.NewInterfaceIdentity(iface, contexts[0].InterfaceIndex)
+	if err != nil {
+		return InstanceConfig{}, err
+	}
+	if _, err := NewLINKSelections(id, o.Sources); err != nil {
+		return InstanceConfig{}, fmt.Errorf("options: %w", err)
+	}
+	return InstanceConfig{Interface: iface, Options: o, Context: contexts}, nil
 }
 
 func projectCommandIDs(profile Profile) []string {
@@ -170,17 +234,21 @@ func (i *instance) projectProfileEvaluation(e canbusreg.Evidence) (map[string]ro
 	}
 }
 
-// pcsInput carries the configured selection as the observation context.
-// PublisherResolved is the caller's selection of this instance. MeasurementValid
-// is the admission the standard rows require before a bound element exists.
-// Temperature, count and topology assertions are not options and stay unset.
-func pcsInput(sel canbusreg.Selection, e canbusreg.Evidence) canbusreg.PCSStandardPCSInput {
-	c := sel.SelectionSpecValue()
-	return canbusreg.PCSStandardPCSInput{
-		LINKInput:         linkContext(c, e),
-		PublisherResolved: true,
-		MeasurementValid:  true,
+// pcsInput carries the configured selection and its association context.
+// The context supplies the publisher, measurement, temperature and sensor-count
+// assertions. Topology association is retained on the context and is not an
+// input of the row evaluators.
+func pcsInput(sel canbusreg.Selection, e canbusreg.Evidence, ctx associationContext) canbusreg.PCSStandardPCSInput {
+	in := canbusreg.PCSStandardPCSInput{
+		LINKInput:         linkContext(sel.SelectionSpecValue(), e),
+		PublisherResolved: ctx.PublisherResolved,
+		MeasurementValid:  ctx.MeasurementValid,
+		TemperatureValid:  ctx.TemperatureValid,
+		CountValid:        ctx.Sensors.CountValid,
+		Count:             uint16(ctx.Sensors.Count),
 	}
+	in.FieldAge = ctx.FieldAge
+	return in
 }
 
 func linkContext(c canbusreg.SelectionSpec, e canbusreg.Evidence) canbusreg.LINKInput {
@@ -194,30 +262,38 @@ func (i *instance) evaluatePCS(e canbusreg.Evidence) (map[string]roweval.Evaluat
 	if i.config.Options.PCS == nil {
 		return nil, "", errors.New("options: pcs is required")
 	}
-	sel, err := NewPCSSelection(e.Interface, *i.config.Options.PCS)
+	if !i.ownsRecord(e) {
+		return nil, "", nil
+	}
+	id, err := i.config.receiverIdentity()
 	if err != nil {
 		return nil, "", err
 	}
-	in := pcsInput(sel, e)
-	id := e.Frame.ID()
-	if id.Extended() {
+	sel, err := NewPCSSelection(id, *i.config.Options.PCS)
+	if err != nil {
+		return nil, "", err
+	}
+	ctx := i.contextAt(0)
+	in := pcsInput(sel, e, ctx)
+	frame := e.Frame.ID()
+	if frame.Extended() {
 		return nil, "", nil
 	}
-	switch id.Value() {
+	switch frame.Value() {
 	case 0x311, 0x313, 0x314:
 		return i.evaluatePCSBasic(sel, in, e)
 	case 0x312:
 		return i.evaluatePCSSummary(sel, in, e)
 	case 0x315, 0x316, 0x317, 0x318:
-		res, reason, err := pcs.EvaluateGauge(sel, canbusreg.PCSIdentityPCSInput{PCSStandardPCSInput: in})
+		res, reason, err := pcs.EvaluateGauge(sel, identityInput(in, ctx))
 		return res.Rows, reason, err
 	case 0x319, 0x322, 0x330:
 		res, reason, err := pcs.EvaluateExtrema(sel, in)
 		return res.Rows, reason, err
 	case 0x320, 0x321, 0x323, 0x324, 0x325:
-		return i.evaluatePCSIdentity(sel, in, e)
+		return i.evaluatePCSIdentity(sel, identityInput(in, ctx), e)
 	case 0x326, 0x327, 0x333, 0x334:
-		res, reason, err := pcs.EvaluateSlots(sel, canbusreg.PCSSlotPCSInput{PCSIdentityPCSInput: canbusreg.PCSIdentityPCSInput{PCSStandardPCSInput: in}})
+		res, reason, err := pcs.EvaluateSlots(sel, slotInput(in, ctx))
 		return res.Rows, reason, err
 	default:
 		return nil, "", nil
@@ -256,12 +332,12 @@ func (i *instance) evaluatePCSSummary(sel canbusreg.Selection, in canbusreg.PCSS
 
 // evaluatePCSIdentity keeps the identity rows. Frame 0x323 also carries the
 // summary bits. A bit rejection leaves those identity rows and an empty reason.
-func (i *instance) evaluatePCSIdentity(sel canbusreg.Selection, in canbusreg.PCSStandardPCSInput, e canbusreg.Evidence) (map[string]roweval.Evaluation, roweval.Reason, error) {
-	res, reason, err := pcs.EvaluateIdentity(sel, canbusreg.PCSIdentityPCSInput{PCSStandardPCSInput: in})
+func (i *instance) evaluatePCSIdentity(sel canbusreg.Selection, in canbusreg.PCSIdentityPCSInput, e canbusreg.Evidence) (map[string]roweval.Evaluation, roweval.Reason, error) {
+	res, reason, err := pcs.EvaluateIdentity(sel, in)
 	if err != nil || reason != "" || e.Frame.ID().Value() != 0x323 {
 		return res.Rows, reason, err
 	}
-	bits, bitReason, bitErr := pcs.EvaluateSummaryBits(sel, canbusreg.PCSSummaryPCSInput{PCSStandardPCSInput: in})
+	bits, bitReason, bitErr := pcs.EvaluateSummaryBits(sel, canbusreg.PCSSummaryPCSInput{PCSStandardPCSInput: in.PCSStandardPCSInput})
 	if bitErr != nil {
 		return nil, "", bitErr
 	}
@@ -272,16 +348,33 @@ func (i *instance) evaluatePCSIdentity(sel canbusreg.Selection, in canbusreg.PCS
 }
 
 func (i *instance) evaluateLINK(e canbusreg.Evidence) (map[string]roweval.Evaluation, roweval.Reason, error) {
-	sels, err := NewLINKSelections(e.Interface, i.config.Options.Sources)
+	if !i.ownsRecord(e) {
+		return nil, "", nil
+	}
+	id, err := i.config.receiverIdentity()
 	if err != nil {
 		return nil, "", err
 	}
-	entry, ok := sels.Lookup(uint8(e.Frame.ID().Value()))
+	sels, err := NewLINKSelections(id, i.config.Options.Sources)
+	if err != nil {
+		return nil, "", err
+	}
+	address := uint8(e.Frame.ID().Value())
+	entry, ok := sels.Lookup(address)
 	if !ok {
 		return nil, "", nil
 	}
+	idx := 0
+	for n, item := range sels.Entries {
+		if item.Source == address {
+			idx = n
+			break
+		}
+	}
+	ctx := i.contextAt(idx)
 	in := linkContext(entry.Selection.SelectionSpecValue(), e)
-	res, reason, err := linkObservation(entry, in)
+	in.FieldAge = ctx.FieldAge
+	res, reason, err := linkObservation(entry, in, ctx)
 	if err != nil || reason != "" {
 		return qualifySource(res.Rows, entry.Source), reason, err
 	}
@@ -293,7 +386,7 @@ func (i *instance) evaluateLINK(e canbusreg.Evidence) (map[string]roweval.Evalua
 	q := link.Qualifiers(entry.Selection, in)
 	if family == 0x1862 || family == 0x180b {
 		table = link.BoundFineTable()
-		q = link.FineQualifiers(entry.Selection, in, canbusreg.SummaryGates{})
+		q = link.FineQualifiers(entry.Selection, in, ctx.summaryGates())
 	}
 	source := fmt.Sprintf("%02X", entry.Source)
 	extra, err := candidatesOf(table, e, q, link.Descriptors(), i.projectTemplate(e, policyOf(table.Bindings), source), projectRoles(i.key, source, table.Bindings), func(at link.Selector) bool {
@@ -307,13 +400,17 @@ func (i *instance) evaluateLINK(e canbusreg.Evidence) (map[string]roweval.Evalua
 	return rows, "", nil
 }
 
-func linkObservation(entry LINKEntry, in canbusreg.LINKInput) (link.Result, roweval.Reason, error) {
+func linkObservation(entry LINKEntry, in canbusreg.LINKInput, ctx associationContext) (link.Result, roweval.Reason, error) {
 	if entry.Coordinator {
 		return link.EvaluateAggregate(entry.Selection, in)
 	}
 	switch uint16(in.Evidence.Frame.ID().Value() >> 16) {
 	case 0x1862, 0x180b:
-		return link.EvaluateFine(entry.Selection, in, canbusreg.SummaryGates{})
+		return link.EvaluateFine(entry.Selection, in, ctx.summaryGates())
+	case 0x1810, 0x1811, 0x1812, 0x1813:
+		return link.EvaluateVector(entry.Selection, in, link.VectorState{Kind: "cells", Count: ctx.Cells.Count, CountValid: ctx.Cells.CountValid}, ctx.cellGates())
+	case 0x1830:
+		return link.EvaluateVector(entry.Selection, in, link.VectorState{Kind: "temperatures", Count: ctx.Sensors.Count, CountValid: ctx.Sensors.CountValid}, ctx.sensorGates())
 	case 0x1809, 0x18fb:
 		return link.EvaluateIdentity(entry.Selection, in)
 	case 0x1850, 0x1851, 0x1852, 0x1853, 0x1861, 0x1869:
@@ -460,11 +557,11 @@ func (b *nsBook) bindInstanceRows(node semdriver.NodeRef) error {
 }
 
 func (b *nsBook) bindProjectRows(node semdriver.NodeRef) error {
-	id, err := probeIdentity(b.inst.config.Interface)
+	id, err := b.inst.config.receiverIdentity()
 	if err != nil {
 		return err
 	}
-	rows, err := projectNativeRows(b.inst.config.Options, id)
+	rows, err := projectNativeRows(b.inst.config, id)
 	if err != nil {
 		return err
 	}
@@ -498,7 +595,8 @@ type namedRow struct {
 	id, unit string
 }
 
-func projectNativeRows(o Options, id canbus.InterfaceIdentity) ([]namedRow, error) {
+func projectNativeRows(cfg InstanceConfig, id canbus.InterfaceIdentity) ([]namedRow, error) {
+	o := cfg.Options
 	switch o.Profile {
 	case ProfilePCS:
 		if o.PCS == nil {
@@ -508,7 +606,11 @@ func projectNativeRows(o Options, id canbus.InterfaceIdentity) ([]namedRow, erro
 		if err != nil {
 			return nil, err
 		}
-		return admitRows(pcs.CombinedTable().Native, []roweval.Qualifiers{pcs.Qualifiers(sel, pcsInput(sel, canbusreg.Evidence{}))}), nil
+		ctx := associationContext{}
+		if len(cfg.Context) > 0 {
+			ctx = cfg.Context[0]
+		}
+		return admitRows(pcs.CombinedTable().Native, []roweval.Qualifiers{pcs.Qualifiers(sel, pcsInput(sel, canbusreg.Evidence{}, ctx))}), nil
 	case ProfileLINK:
 		sels, err := NewLINKSelections(id, o.Sources)
 		if err != nil {
@@ -516,9 +618,14 @@ func projectNativeRows(o Options, id canbus.InterfaceIdentity) ([]namedRow, erro
 		}
 		frame := quietFrame()
 		var rows []namedRow
-		for _, entry := range sels.Entries {
+		for n, entry := range sels.Entries {
+			ctx := associationContext{}
+			if n < len(cfg.Context) {
+				ctx = cfg.Context[n]
+			}
 			in := linkContext(entry.Selection.SelectionSpecValue(), canbusreg.Evidence{Frame: frame})
-			q := link.FineQualifiers(entry.Selection, in, canbusreg.SummaryGates{})
+			in.FieldAge = ctx.FieldAge
+			q := link.FineQualifiers(entry.Selection, in, ctx.summaryGates())
 			suffix := fmt.Sprintf(".%02X", entry.Source)
 			for _, row := range admitRows(link.AllTable().Native, []roweval.Qualifiers{q}) {
 				row.id += suffix

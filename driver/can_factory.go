@@ -201,6 +201,10 @@ func (i *instance) Start(ctx context.Context, session semdriver.Session) error {
 		_ = recv.Close()
 		return fmt.Errorf("receiver bound %q, configured %q", identity.Name(), i.config.Interface)
 	}
+	if len(i.config.Context) > 0 && identity.Index() != i.config.Context[0].InterfaceIndex {
+		_ = recv.Close()
+		return fmt.Errorf("receiver bound index %d, configured index %d", identity.Index(), i.config.Context[0].InterfaceIndex)
+	}
 	decode, err := i.newDecoder(identity)
 	if err != nil {
 		_ = recv.Close()
@@ -479,7 +483,7 @@ func (p *Path) extendedContract() (pcs.ExtendedContract, bool) {
 	if p == nil || p.config.Options.PCS == nil || p.config.Options.PCS.Flavor != "pcs-extended19" {
 		return "", false
 	}
-	id, err := probeIdentity(p.config.Interface)
+	id, err := p.config.receiverIdentity()
 	if err != nil {
 		return "", false
 	}

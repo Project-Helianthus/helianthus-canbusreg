@@ -151,7 +151,7 @@ func (i *instance) registerNamespace(reg semdriver.NativeRegistry) error {
 func (i *instance) namespaceState() (closed bool, received, skipped uint64, stale bool) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	return i.started && (i.recv == nil || i.cancel == nil), i.received, i.skipped, i.fenced
+	return i.started && (i.stopping || i.recv == nil || i.cancel == nil), i.received, i.skipped, i.fenced
 }
 func (b *nsBook) install(reg semdriver.NativeRegistry) error {
 	b.mu.Lock()
@@ -212,7 +212,7 @@ func (i *instance) observeNamespace(e canbusreg.Evidence) {
 	decoded := reason == "" && len(ev) > 0
 	keep, status := rawAdmission(i.config.Options.Profile, e, decoded)
 	if keep && !i.suppressRaw {
-		b.raw = append(b.raw, rawDocument(e, i.config.Options.Profile == ProfileCommon))
+		b.raw = i.admitRaw(b.raw, e)
 	}
 	if decoded {
 		for id, one := range ev {

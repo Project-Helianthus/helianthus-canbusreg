@@ -1,13 +1,21 @@
 package driver
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/Project-Helianthus/helianthus-canbus"
+	"github.com/Project-Helianthus/helianthus-canbus/periodic"
+	"github.com/Project-Helianthus/helianthus-canbus/receiver"
+	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 
 	canbusreg "github.com/Project-Helianthus/helianthus-canbusreg"
+	"github.com/Project-Helianthus/helianthus-canbusreg/driver/rows/pcs"
 )
 
 func linkIdentity(t *testing.T) canbus.InterfaceIdentity {
@@ -90,43 +98,77 @@ func TestLINKSelectionsKeepNewSelectionResult(t *testing.T) {
 
 func TestLINKSelectionsRejections(t *testing.T) {
 	id := linkIdentity(t)
-	cases := []struct {
-		name   string
-		mutate func([]LINKSourceSelection) []LINKSourceSelection
-		want   string
-	}{
-		{"endpoint differs from source", func(e []LINKSourceSelection) []LINKSourceSelection { e[1].Endpoint = "01"; return e }, "must equal its own source"},
-		{"lowercase endpoint", func(e []LINKSourceSelection) []LINKSourceSelection {
-			e[0] = moduleEntry(0x0A, "0a", "QAAA", "0005", "legacy19")
-			return e
-		}, "uppercase hexadecimal"},
-		{"FF endpoint", func(e []LINKSourceSelection) []LINKSourceSelection {
-			e[1] = moduleEntry(0xFF, "FF", "QAAa", "9011", "release11")
-			return e
-		}, "other than FF"},
-		{"synthetic endpoint", func(e []LINKSourceSelection) []LINKSourceSelection { e[1].Endpoint = "synthetic"; return e }, "uppercase hexadecimal"},
-		{"group 8", func(e []LINKSourceSelection) []LINKSourceSelection { e[0].Group = "8"; return e }, "0 to 7"},
-		{"slot 256", func(e []LINKSourceSelection) []LINKSourceSelection { e[0].Slot = "256"; return e }, "0 to 255"},
-		{"duplicate source other release", func(e []LINKSourceSelection) []LINKSourceSelection {
-			e[1] = moduleEntry(1, "01", "QAAA", "0006", "")
-			return e
-		}, "duplicates"},
-		{"pcs flavor differs", func(e []LINKSourceSelection) []LINKSourceSelection { e[1].PCSFlavor = "pcs-extended19"; return e }, "pcs_flavor"},
-		{"direction differs", func(e []LINKSourceSelection) []LINKSourceSelection { e[1].Direction = "bms-to-pcs"; return e }, "direction"},
-		{"scope differs", func(e []LINKSourceSelection) []LINKSourceSelection { e[1].Scope = "aggregate"; return e }, "scope"},
-		{"bank differs", func(e []LINKSourceSelection) []LINKSourceSelection {
-			e[1].PCSFlavor, e[0].PCSFlavor = "pcs-parallel", "pcs-parallel"
-			e[1].Bank = "parallel"
-			return e
-		}, "bank"},
-		{"destination differs", func(e []LINKSourceSelection) []LINKSourceSelection { e[1].Destination = 0xF5; return e }, "destination"},
-		{"epoch differs", func(e []LINKSourceSelection) []LINKSourceSelection { e[1].Epoch = 8; return e }, "epoch"},
-	}
-	for _, c := range cases {
-		got, err := NewLINKSelections(id, c.mutate(twoSources()))
-		if err == nil || !strings.Contains(err.Error(), c.want) || len(got.Entries) != 0 {
-			t.Errorf("%s: err=%v entries=%d, want error containing %q", c.name, err, len(got.Entries), c.want)
+	for _, name := range []string{
+		"endpoint differs from source",
+		"lowercase endpoint",
+		"FF endpoint",
+		"synthetic endpoint",
+		"group 8",
+		"slot 256",
+		"duplicate source other release",
+		"pcs flavor differs",
+		"direction differs",
+		"scope differs",
+		"bank differs",
+		"destination differs",
+		"epoch differs",
+	} {
+		entries := twoSources()
+		want, ok := rejectedLINK(name, entries)
+		if !ok {
+			t.Fatalf("unknown rejection %s", name)
 		}
+		got, err := NewLINKSelections(id, entries)
+		if err == nil || !strings.Contains(err.Error(), want) || len(got.Entries) != 0 {
+			t.Errorf("%s: err=%v entries=%d, want error containing %q", name, err, len(got.Entries), want)
+		}
+	}
+}
+
+func rejectedLINK(name string, e []LINKSourceSelection) (string, bool) {
+	switch name {
+	case "endpoint differs from source":
+		e[1].Endpoint = "01"
+		return "must equal its own source", true
+	case "lowercase endpoint":
+		e[0] = moduleEntry(0x0A, "0a", "QAAA", "0005", "legacy19")
+		return "uppercase hexadecimal", true
+	case "FF endpoint":
+		e[1] = moduleEntry(0xFF, "FF", "QAAa", "9011", "release11")
+		return "other than FF", true
+	case "synthetic endpoint":
+		e[1].Endpoint = "synthetic"
+		return "uppercase hexadecimal", true
+	case "group 8":
+		e[0].Group = "8"
+		return "0 to 7", true
+	case "slot 256":
+		e[0].Slot = "256"
+		return "0 to 255", true
+	case "duplicate source other release":
+		e[1] = moduleEntry(1, "01", "QAAA", "0006", "")
+		return "duplicates", true
+	case "pcs flavor differs":
+		e[1].PCSFlavor = "pcs-extended19"
+		return "pcs_flavor", true
+	case "direction differs":
+		e[1].Direction = "bms-to-pcs"
+		return "direction", true
+	case "scope differs":
+		e[1].Scope = "aggregate"
+		return "scope", true
+	case "bank differs":
+		e[1].PCSFlavor, e[0].PCSFlavor = "pcs-parallel", "pcs-parallel"
+		e[1].Bank = "parallel"
+		return "bank", true
+	case "destination differs":
+		e[1].Destination = 0xF5
+		return "destination", true
+	case "epoch differs":
+		e[1].Epoch = 8
+		return "epoch", true
+	default:
+		return "", false
 	}
 }
 
@@ -284,5 +326,332 @@ func TestLINKDirectionAndFlavorUnresolved(t *testing.T) {
 		if err != nil || got.Entries[0].Selection.SelectionGroup() != "" {
 			t.Errorf("%s: %v", name, err)
 		}
+	}
+}
+
+func TestStopBeforeStartDoesNotCacheTheClose(t *testing.T) {
+	r := newFakeReceiver(t, "can0", 3)
+	f := factoryWith(r, nil)
+	plans, err := f.Plan(config("stop-before-start", `{"interface":"can0"}`, `{"profile":"growatt-bms-can-common"}`))
+	if err != nil || len(plans) != 1 {
+		t.Fatalf("plan: %v %v", plans, err)
+	}
+	built, err := f.Construct(context.Background(), plans[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst := built.(*instance)
+	if rep := inst.Stop(context.Background()); !rep.Confirmed || rep.Err != nil || r.closes() != 0 {
+		t.Fatalf("stop before start %+v closes %d", rep, r.closes())
+	}
+	if err := inst.Start(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
+	if rep := inst.Stop(context.Background()); !rep.Confirmed || rep.Err != nil || r.closes() != 1 {
+		t.Fatalf("stop after start %+v closes %d", rep, r.closes())
+	}
+}
+
+func TestStopReturnsUnconfirmedWhileSubmitStaysBlocked(t *testing.T) {
+	gate := &gatedWriter{entered: make(chan struct{}), release: make(chan struct{})}
+	recv := newOwnedFrameReceiver(t)
+	factory, err := NewFactoryWithSource(func(name string) (receiver.Receiver, error) {
+		if name != "can0" {
+			return nil, errors.New("no recorded frames")
+		}
+		return &blockingReceiver{Receiver: recv, gatedWriter: gate}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sel := standardPCS()
+	body, err := marshalProject(Options{Profile: ProfilePCS, CacheAge: time.Second, PCS: &sel})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plans, err := factory.Plan(config("pcs-stop-deadline", `{"interface":"can0"}`, string(body)))
+	if err != nil || len(plans) != 1 {
+		t.Fatalf("plan: %v %v", plans, err)
+	}
+	built, err := factory.Construct(context.Background(), plans[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst := built.(*instance)
+	reg := &memRegistry{}
+	pub := &recordingPublisher{}
+	if err := inst.Start(context.Background(), nativeSession{feedSession: feedSession{pub: pub}, reg: reg}); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		select {
+		case <-gate.release:
+		default:
+			close(gate.release)
+		}
+		inst.Stop(context.Background())
+	}()
+	go func() {
+		_, _ = reg.call(pcs.Commands()[0].ID, []byte(`{"year":26,"month":11,"day":26,"hour":13,"minute":45,"second":30}`))
+	}()
+	select {
+	case <-gate.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("submit did not start")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	first := make(chan semdriver.CloseReport, 1)
+	go func() { first <- inst.Stop(ctx) }()
+	var rep semdriver.CloseReport
+	select {
+	case rep = <-first:
+	case <-time.After(2 * time.Second):
+		close(gate.release)
+		t.Fatal("stop did not return while submit stayed blocked")
+	}
+	if rep.Confirmed || !errors.Is(rep.Err, context.DeadlineExceeded) {
+		t.Fatalf("report %+v", rep)
+	}
+	gate.mu.Lock()
+	closedDuring := gate.closed
+	gate.mu.Unlock()
+	if closedDuring {
+		t.Fatal("receiver closed while submit stayed blocked")
+	}
+	if len(pub.snapshot()) != 0 {
+		t.Fatal("published before the owned frame")
+	}
+	// The first receive returns this frame even though Stop already cancelled
+	// the receive context, so an unfenced instance would still publish it.
+	recv.push(1, 0x313, false, 0x14, 0xBE, 0xFF, 0xF6, 0xFF, 0xF6, 0x55, 0x63)
+	select {
+	case <-inst.done:
+	case <-time.After(2 * time.Second):
+		if n := len(pub.snapshot()); n != 0 {
+			t.Fatalf("owned soc frame published %d batches after stop", n)
+		}
+		t.Fatal("receive context stayed live after the unconfirmed stop")
+	}
+	if n := len(pub.snapshot()); n != 0 {
+		t.Fatalf("owned soc frame published %d batches after stop", n)
+	}
+	gate.mu.Lock()
+	closedDuring = gate.closed
+	gate.mu.Unlock()
+	if closedDuring {
+		t.Fatal("receiver closed while submit stayed blocked")
+	}
+	close(gate.release)
+	// The receiver closes after Submit returns. A second Stop is not what
+	// closes it: that call would hide a receiver left open.
+	deadline := time.Now().Add(2 * time.Second)
+	var closed, closedBusy bool
+	for !closed {
+		if time.Now().After(deadline) {
+			t.Fatal("receiver stayed open after submit returned")
+		}
+		time.Sleep(time.Millisecond)
+		gate.mu.Lock()
+		closed, closedBusy = gate.closed, gate.closedBusy
+		gate.mu.Unlock()
+	}
+	if closedBusy {
+		t.Fatal("receiver close overlapped submit")
+	}
+	rep = inst.Stop(context.Background())
+	if !rep.Confirmed || rep.Err != nil {
+		t.Fatalf("stop after submit %+v", rep)
+	}
+}
+
+// ownedFrameReceiver delivers one pushed frame before it observes the receive
+// context. That first call blocks until the frame arrives, including after
+// Stop has cancelled the context, so the frame still reaches the instance.
+// Close unblocks the first call. The following call reports the context.
+type ownedFrameReceiver struct {
+	*fakeReceiver
+	stop chan struct{}
+	once sync.Once
+	mu   sync.Mutex
+	took bool
+}
+
+func newOwnedFrameReceiver(t *testing.T) *ownedFrameReceiver {
+	t.Helper()
+	return &ownedFrameReceiver{fakeReceiver: newFakeReceiver(t, "can0", 1), stop: make(chan struct{})}
+}
+
+func (r *ownedFrameReceiver) Close() error {
+	r.once.Do(func() { close(r.stop) })
+	return r.fakeReceiver.Close()
+}
+
+func (r *ownedFrameReceiver) Receive(ctx context.Context) (receiver.Record, error) {
+	r.mu.Lock()
+	first := !r.took
+	if first {
+		r.took = true
+	}
+	r.mu.Unlock()
+	if first {
+		select {
+		case rec := <-r.records:
+			return rec, nil
+		case <-r.stop:
+			return receiver.Record{}, errors.New("closed")
+		}
+	}
+	<-ctx.Done()
+	return receiver.Record{}, ctx.Err()
+}
+
+// heldReceiver keeps Receive blocked after Close until release is closed, so
+// Stop can time out between the receiver close and the receive loop exit.
+type heldReceiver struct {
+	*fakeReceiver
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (r *heldReceiver) Receive(context.Context) (receiver.Record, error) {
+	close(r.entered)
+	<-r.release
+	return receiver.Record{}, errors.New("released")
+}
+
+func TestLaterStopConfirmsAfterReceiveLoopOutlastsDeadline(t *testing.T) {
+	release := make(chan struct{})
+	var once sync.Once
+	letGo := func() { once.Do(func() { close(release) }) }
+	r := &heldReceiver{fakeReceiver: newFakeReceiver(t, "can0", 3), entered: make(chan struct{}), release: release}
+	f := NewFactory()
+	f.open = func(string) (receiver.Receiver, error) { return r, nil }
+	plans, err := f.Plan(config("stop-loop-deadline", `{"interface":"can0"}`, `{"profile":"growatt-bms-can-common"}`))
+	if err != nil || len(plans) != 1 {
+		t.Fatalf("plan: %v %v", plans, err)
+	}
+	built, err := f.Construct(context.Background(), plans[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst := built.(*instance)
+	defer func() {
+		letGo()
+		inst.Stop(context.Background())
+	}()
+	if err := inst.Start(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-r.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("receive loop did not start")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	rep := inst.Stop(ctx)
+	if rep.Confirmed || !errors.Is(rep.Err, context.DeadlineExceeded) || r.closes() != 1 {
+		t.Fatalf("first stop %+v closes %d", rep, r.closes())
+	}
+	letGo()
+	rep = inst.Stop(context.Background())
+	if !rep.Confirmed || rep.Err != nil || r.closes() != 1 {
+		t.Fatalf("later stop %+v closes %d", rep, r.closes())
+	}
+}
+
+// closeUnblocksReceiver is the opened Gree receiver and its sender. Submit
+// returns only after Close. A shutdown that waits for Submit first never
+// reaches that Close.
+type closeUnblocksReceiver struct {
+	*fakeReceiver
+	entered chan struct{}
+	unblock chan struct{}
+	mu      sync.Mutex
+	did     bool
+}
+
+func (r *closeUnblocksReceiver) Submit(canbus.Frame) (periodic.Submission, error) {
+	close(r.entered)
+	<-r.unblock
+	return periodic.Submission{Accepted: true, Monotonic: time.Millisecond}, nil
+}
+
+func (r *closeUnblocksReceiver) Close() error {
+	r.mu.Lock()
+	if r.did {
+		r.mu.Unlock()
+		return nil
+	}
+	r.did = true
+	close(r.unblock)
+	r.mu.Unlock()
+	return r.fakeReceiver.Close()
+}
+
+func TestGreeStopClosesReceiverThatUnblocksSubmit(t *testing.T) {
+	recv := &closeUnblocksReceiver{
+		fakeReceiver: newFakeReceiver(t, "can0", 1),
+		entered:      make(chan struct{}),
+		unblock:      make(chan struct{}),
+	}
+	factory := NewFactory()
+	factory.open = func(string) (receiver.Receiver, error) { return recv, nil }
+	body, err := json.Marshal(Options{Profile: ProfileGree})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plans, err := factory.Plan(config("gree-stop-close", `{"interface":"can0"}`, string(body)))
+	if err != nil || len(plans) != 1 {
+		t.Fatalf("plan: %v %v", plans, err)
+	}
+	built, err := factory.Construct(context.Background(), plans[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst := built.(*instance)
+	t.Cleanup(func() {
+		_ = recv.Close()
+		inst.Stop(context.Background())
+	})
+	if err := inst.Start(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
+	called := make(chan error, 1)
+	go func() {
+		_, err, handled := inst.send.invokeNamed(context.Background(), "time", []byte(`{"year":24,"month":12,"day":31,"hour":23,"minute":59,"second":58,"weekday":7}`))
+		if !handled {
+			called <- errors.New("clock was not handled")
+			return
+		}
+		called <- err
+	}()
+	select {
+	case <-recv.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("submit did not start")
+	}
+	stopped := make(chan semdriver.CloseReport, 1)
+	go func() { stopped <- inst.Stop(context.Background()) }()
+	var rep semdriver.CloseReport
+	select {
+	case rep = <-stopped:
+	case <-time.After(2 * time.Second):
+		t.Fatal("stop left the receiver open while submit waited for close")
+	}
+	if !rep.Confirmed || rep.Err != nil {
+		t.Fatalf("stop %+v", rep)
+	}
+	if recv.closes() != 1 {
+		t.Fatalf("closes %d", recv.closes())
+	}
+	select {
+	case err := <-called:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("submit did not return after close")
 	}
 }

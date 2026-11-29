@@ -126,17 +126,37 @@ type instance struct {
 	received uint64
 	skipped  uint64
 	err      error
-	// send is the path opened for a PCS or LINK receiver that can submit a
+	// send is the path opened for a PCS, LINK or Gree receiver that can submit a
 	// frame. ownsSend is set only for that path, so Stop leaves a path the
-	// caller opened through OpenSend running. closeSend releases a writer
-	// this instance opened; a sender borrowed from the receiver stays with it.
-	send      *Path
-	ownsSend  bool
-	closeSend func() error
+	// caller opened through OpenSend running. closeSend waits for a Submit
+	// already in flight. closeWriter releases a writer this instance opened,
+	// once, after that wait. A sender borrowed from the receiver has no
+	// closeWriter. PCS and LINK close that receiver after the wait. Gree
+	// closes it first: its Submit returns only after Close. A deadline during
+	// Submit leaves both in place.
+	send        *Path
+	ownsSend    bool
+	closeSend   func(context.Context) error
+	closeWriter func() error
+	// stopWait is closed when the close finishes. A later Stop waits on it.
+	// stopSettled is set only after that close finishes, so a deadline that
+	// expires while Submit or the receive loop is still running is not
+	// replayed as the final report. That close keeps running after the
+	// deadline: the instance is dropped after the unconfirmed report, and
+	// nothing else closes the receiver. stopping makes the namespace answer
+	// unavailable from the moment the close begins. A Stop before Start
+	// records none of this.
+	stopWait    chan struct{}
+	stopSettled bool
+	stopReport  semdriver.CloseReport
+	stopErr     error
+	stopping    bool
 	// suppressRaw drops raw retention while the receive loop is running and
-	// raw.documents has no reader. A registered reader keeps every admitted
-	// record, including a frame that decodes to no row. A direct observation
-	// before Start still keeps the history a reader holds.
+	// raw.documents is not registered. While it is registered, a PCS or LINK
+	// instance keeps at most rawDocumentWindow records that belong to its
+	// opened interface, including a frame that decodes to no row. Another
+	// profile keeps every admitted record. A direct observation before Start
+	// uses the same retention.
 	suppressRaw bool
 }
 
@@ -219,10 +239,7 @@ func (i *instance) Start(ctx context.Context, session semdriver.Session) error {
 		if owns {
 			path.Stop()
 		}
-		if i.closeSend != nil {
-			_ = i.closeSend()
-			i.closeSend = nil
-		}
+		i.releaseSend()
 		_ = recv.Close()
 		return err
 	}
@@ -249,10 +266,12 @@ func (i *instance) openProjectSend(identity canbus.InterfaceIdentity, recv recei
 	}
 	clock := Clock{Now: func() time.Duration { return receiver.MonotonicAt(time.Now()) }}
 	if sender, ok := recv.(periodic.Sender); ok {
-		path, err := NewPath(i.config, identity, sender, clock)
+		gate := &submitGate{inner: sender}
+		path, err := NewPath(i.config, identity, gate, clock)
 		if err != nil {
 			return nil, false, err
 		}
+		i.closeSend = gate.finish
 		return path, true, nil
 	}
 	if i.write == nil {
@@ -269,12 +288,23 @@ func (i *instance) openProjectSend(identity canbus.InterfaceIdentity, recv recei
 		return nil, false, err
 	}
 	if c, ok := sender.(interface{ Close() error }); ok {
-		i.closeSend = func() error {
-			gate.finish()
-			return c.Close()
-		}
+		i.closeSend = gate.finish
+		i.closeWriter = c.Close
 	}
 	return path, true, nil
+}
+
+// releaseSend finishes an in-flight Submit and closes a writer this instance
+// opened. Start calls it when registration fails before the receive loop runs.
+func (i *instance) releaseSend() {
+	if i.closeSend != nil {
+		_ = i.closeSend(context.Background())
+		i.closeSend = nil
+	}
+	if i.closeWriter != nil {
+		_ = i.closeWriter()
+		i.closeWriter = nil
+	}
 }
 
 // submitGate counts submissions on a writer this instance owns. Stop finishes
@@ -298,11 +328,29 @@ func (g *submitGate) Submit(frame canbus.Frame) (periodic.Submission, error) {
 	return g.inner.Submit(frame)
 }
 
-func (g *submitGate) finish() {
+// finish refuses later Submit calls and waits for one already inside Submit.
+// A cancelled context leaves that call running and returns without closing
+// over it. A Submit that finishes as the deadline expires is waited out.
+func (g *submitGate) finish(ctx context.Context) error {
 	g.mu.Lock()
 	g.shut = true
 	g.mu.Unlock()
-	g.live.Wait()
+	finished := make(chan struct{})
+	go func() {
+		g.live.Wait()
+		close(finished)
+	}()
+	select {
+	case <-finished:
+		return nil
+	case <-ctx.Done():
+		select {
+		case <-finished:
+			return nil
+		default:
+			return ctx.Err()
+		}
+	}
 }
 
 func releaseWriter(sender periodic.Sender) {
@@ -376,14 +424,101 @@ func (i *instance) FenceWithdrawal() {
 }
 
 // Stop ends the receive loop, closes the interface and reports the close.
+// A call before Start records nothing, so Start can still open the receiver
+// and the following Stop closes it. Registration that attached a namespace
+// and then failed leaves that book here, because Start returned before
+// started was set. The call that owns shutdown does not confirm while
+// Submit is in flight or before the receive loop exits. A deadline that
+// expires first returns an unconfirmed report, and the close finishes when
+// that Submit or the receive loop ends without another Stop. A finished
+// close is what every later Stop returns.
 func (i *instance) Stop(ctx context.Context) semdriver.CloseReport {
-	defer func() {
-		namespaceBooks.Delete(i)
-		greeHolds.Delete(i)
-	}()
+	for {
+		i.mu.Lock()
+		if i.stopSettled {
+			report := i.stopReport
+			i.mu.Unlock()
+			return report
+		}
+		if !i.started && i.stopWait == nil {
+			i.mu.Unlock()
+			namespaceBooks.Delete(i)
+			return semdriver.CloseReport{Confirmed: true}
+		}
+		if i.stopWait == nil {
+			return i.leadStopLocked(ctx)
+		}
+		wait := i.stopWait
+		i.mu.Unlock()
+		select {
+		case <-wait:
+		case <-ctx.Done():
+			return semdriver.CloseReport{Err: ctx.Err()}
+		}
+	}
+}
+
+// leadStopLocked owns i.mu. It runs one shutdown attempt and wakes every Stop
+// that waited for it. The attempt is settled only when the close finished.
+// A deadline returns the unconfirmed report and leaves the attempt running.
+func (i *instance) leadStopLocked(ctx context.Context) semdriver.CloseReport {
+	wait := make(chan struct{})
+	i.stopWait = wait
+	i.stopping = true
+	i.mu.Unlock()
+	report, settled := i.drainStop(ctx)
+	if settled {
+		i.settleStop(wait, report)
+		return report
+	}
+	namespaceBooks.Delete(i)
+	greeHolds.Delete(i)
+	go i.continueStop(wait)
+	return report
+}
+
+// continueStop finishes a close whose deadline expired. The instance is
+// dropped after that unconfirmed report, so the receiver still closes when
+// Submit or the receive loop ends.
+func (i *instance) continueStop(wait chan struct{}) {
+	report, settled := i.drainStop(context.Background())
+	if !settled {
+		i.mu.Lock()
+		if i.stopWait == wait {
+			i.stopWait = nil
+		}
+		i.mu.Unlock()
+		close(wait)
+		return
+	}
+	i.settleStop(wait, report)
+}
+
+func (i *instance) settleStop(wait chan struct{}, report semdriver.CloseReport) {
+	namespaceBooks.Delete(i)
+	greeHolds.Delete(i)
 	i.mu.Lock()
-	cancel, recv, done, path, owns, closeSend := i.cancel, i.recv, i.done, i.send, i.ownsSend, i.closeSend
-	i.cancel, i.recv, i.closeSend = nil, nil, nil
+	i.stopSettled = true
+	i.stopReport = report
+	i.stopWait = nil
+	i.mu.Unlock()
+	close(wait)
+}
+
+// drainStop stops publication, waits for an in-flight Submit, closes the
+// receiver and waits for the receive loop. A Gree receiver that is also the
+// sender is closed before that wait, because its Submit returns only after
+// Close. PCS and LINK still wait, then close. A deadline that expires while
+// Submit or the loop is still running returns an unconfirmed report and
+// leaves the remaining work for continueStop. A writer Close error is
+// finished work: it is kept, including when it matches the expired deadline,
+// and Close runs once.
+func (i *instance) drainStop(ctx context.Context) (semdriver.CloseReport, bool) {
+	i.mu.Lock()
+	path, owns, closeSend, closeWriter := i.send, i.ownsSend, i.closeSend, i.closeWriter
+	// The borrowed receiver has no closeWriter. Waiting for its Submit before
+	// Close never reaches Close when Submit itself blocks on Close.
+	greeReceiver := i.config.Options.Profile == ProfileGree && closeSend != nil && closeWriter == nil
 	if owns {
 		i.send, i.ownsSend = nil, false
 	}
@@ -391,21 +526,102 @@ func (i *instance) Stop(ctx context.Context) semdriver.CloseReport {
 	if owns && path != nil {
 		path.Stop()
 	}
-	var err error
+	if greeReceiver {
+		i.closeOpenedReceiver()
+	}
 	if closeSend != nil {
-		err = closeSend()
+		err := closeSend(ctx)
+		if err != nil && errors.Is(err, ctx.Err()) {
+			// Submit is still inside the writer. Fence before Stop returns so
+			// a later owned frame is not published. PCS and LINK leave the
+			// receiver open until that Submit returns.
+			i.fencePublication()
+			return semdriver.CloseReport{Err: err}, false
+		}
+		i.noteStopErr(err)
+		i.mu.Lock()
+		i.closeSend = nil
+		i.mu.Unlock()
 	}
-	if recv == nil {
-		return semdriver.CloseReport{Confirmed: err == nil, Err: err}
+	i.mu.Lock()
+	closeWriter = i.closeWriter
+	i.closeWriter = nil
+	i.mu.Unlock()
+	if closeWriter != nil {
+		i.noteStopErr(closeWriter())
 	}
-	cancel()
-	err = errors.Join(err, recv.Close())
-	select {
-	case <-done:
-	case <-ctx.Done():
-		return semdriver.CloseReport{Err: errors.Join(err, ctx.Err())}
+	i.mu.Lock()
+	recv, cancel, done := i.recv, i.cancel, i.done
+	i.mu.Unlock()
+	if recv != nil {
+		if cancel != nil {
+			cancel()
+		}
+		i.noteStopErr(recv.Close())
+		i.mu.Lock()
+		i.recv, i.cancel = nil, nil
+		i.mu.Unlock()
 	}
-	return semdriver.CloseReport{Confirmed: err == nil, Err: err}
+	if done != nil {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			select {
+			case <-done:
+			default:
+				i.mu.Lock()
+				err := errors.Join(i.stopErr, ctx.Err())
+				i.mu.Unlock()
+				return semdriver.CloseReport{Err: err}, false
+			}
+		}
+		i.mu.Lock()
+		i.done = nil
+		i.mu.Unlock()
+	}
+	i.mu.Lock()
+	err := i.stopErr
+	i.mu.Unlock()
+	return semdriver.CloseReport{Confirmed: err == nil, Err: err}, true
+}
+
+// closeOpenedReceiver closes the receiver this instance opened and drops the
+// handle so a later step does not close it again. Cancel unblocks a receive
+// that does not wake on Close.
+func (i *instance) closeOpenedReceiver() {
+	i.mu.Lock()
+	recv, cancel := i.recv, i.cancel
+	i.recv, i.cancel = nil, nil
+	i.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if recv != nil {
+		i.noteStopErr(recv.Close())
+	}
+}
+
+func (i *instance) noteStopErr(err error) {
+	if err == nil {
+		return
+	}
+	i.mu.Lock()
+	i.stopErr = errors.Join(i.stopErr, err)
+	i.mu.Unlock()
+}
+
+// fencePublication stops further publication when Stop returns before Submit
+// does. Cancelling the receive context ends the loop. The receiver stays open
+// until that Submit returns.
+func (i *instance) fencePublication() {
+	i.mu.Lock()
+	i.fenced = true
+	cancel := i.cancel
+	i.cancel = nil
+	i.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 }
 
 func (b *nsBook) invoke(ctx context.Context, name string, arg []byte) ([]byte, error) {
@@ -474,11 +690,11 @@ func (p *Path) invokeNamed(ctx context.Context, name string, raw []byte) ([]byte
 	return nil, nil, false
 }
 
-// extendedContract is the legacy extended command contract of a resolved
-// pcs-extended19 selection that also carries a configured route. Flavor alone
-// is not that contract. A release the selection leaves unknown, including
-// QAAA/0011, has an empty group. A recognized release such as QAAA/0006 still
-// has no route on this selection, so it admits no extended command.
+// extendedContract admits the extended time method of a resolved
+// pcs-extended19 selection. Flavor alone is not that selection. A release
+// the selection leaves unknown, including QAAA/0011, has an empty group and
+// admits no extended command. This selection carries no route, and a route
+// is not required. The registered admission is that time method only.
 func (p *Path) extendedContract() (pcs.ExtendedContract, bool) {
 	if p == nil || p.config.Options.PCS == nil || p.config.Options.PCS.Flavor != "pcs-extended19" {
 		return "", false
@@ -488,10 +704,42 @@ func (p *Path) extendedContract() (pcs.ExtendedContract, bool) {
 		return "", false
 	}
 	sel, err := NewPCSSelection(id, *p.config.Options.PCS)
-	if err != nil || sel.SelectionGroup() == "" || !sel.SelectionSpecValue().RouteSet {
+	if err != nil || sel.SelectionGroup() == "" {
 		return "", false
 	}
 	return pcs.ContractLegacyExtended19, true
+}
+
+// rawDocumentWindow is the most admitted records an instance retains. The
+// bound is the unread-history limit; it is not a protocol limit. Eight is
+// above the six records the existing readers assert.
+const rawDocumentWindow = 8
+
+// retainRaw keeps at most rawDocumentWindow documents. Once that window is
+// full, the oldest document is dropped in place so the backing array does
+// not grow with the stream.
+func retainRaw(docs []nsRaw, doc nsRaw) []nsRaw {
+	if len(docs) < rawDocumentWindow {
+		return append(docs, doc)
+	}
+	copy(docs, docs[1:])
+	docs[len(docs)-1] = doc
+	return docs
+}
+
+// admitRaw stores one admitted document. PCS and LINK keep the opened
+// interface's records inside rawDocumentWindow. A record whose name or index
+// differs is not evidence of that instance and does not enter the window.
+// Every other profile keeps the admitted history in full.
+func (i *instance) admitRaw(docs []nsRaw, e canbusreg.Evidence) []nsRaw {
+	profile := i.config.Options.Profile
+	if profile == ProfilePCS || profile == ProfileLINK {
+		if !i.ownsRecord(e) {
+			return docs
+		}
+		return retainRaw(docs, rawDocument(e, false))
+	}
+	return append(docs, rawDocument(e, profile == ProfileCommon))
 }
 
 // rawDocumentsBound reports whether this instance registered raw.documents.

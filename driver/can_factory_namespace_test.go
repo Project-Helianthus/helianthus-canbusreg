@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -38,6 +39,7 @@ type memRegistry struct {
 	invoke  []semdriver.NativeMethod
 	view    semdriver.ViewSpec
 	viewed  bool
+	readErr error
 }
 
 func (m *memRegistry) Root() semdriver.NodeRef {
@@ -53,6 +55,9 @@ func (m *memRegistry) Node(spec semdriver.NodeSpec) (semdriver.NodeRef, error) {
 }
 
 func (m *memRegistry) ReadMember(node semdriver.NodeRef, spec semdriver.MemberSpec, read semdriver.NativeReader) error {
+	if m.readErr != nil {
+		return m.readErr
+	}
 	if err := spec.Validate(); err != nil {
 		return err
 	}
@@ -996,4 +1001,260 @@ func mustJSON(t *testing.T, v any) string {
 		t.Fatal(err)
 	}
 	return string(buf)
+}
+
+func pushProject(recv *fakeReceiver, n int) {
+	recv.push(uint64(n), uint32(0x100+(n%8)), n%2 == 0, byte(n))
+}
+
+func TestRunningProjectRawStaysBoundedWithoutAReader(t *testing.T) {
+	// Retained fields are sequence, monotonic time, identifier, extended flag
+	// and the payload byte. Keeping the first window, dropping the payload,
+	// ignoring the flag or growing the backing array fails. The window is the
+	// unread-history bound, not a protocol limit. raw.documents is registered
+	// and this test never reads it.
+	sel := standardPCS()
+	body, err := marshalProject(Options{Profile: ProfilePCS, CacheAge: time.Second, PCS: &sel})
+	if err != nil {
+		t.Fatal(err)
+	}
+	recv := newFakeReceiver(t, "can0", 1)
+	factory := factoryWith(recv, nil)
+	factory.write = nil
+	plans, err := factory.Plan(config("pcs-raw-bound", `{"interface":"can0"}`, string(body)))
+	if err != nil || len(plans) != 1 {
+		t.Fatalf("plan: %v %v", plans, err)
+	}
+	built, err := factory.Construct(context.Background(), plans[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst := built.(*instance)
+	reg := &memRegistry{}
+	if err := inst.Start(context.Background(), nativeSession{feedSession: feedSession{}, reg: reg}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { inst.Stop(context.Background()) })
+	if reg.find("raw.documents").read == nil {
+		t.Fatal("raw.documents was not registered")
+	}
+	for n := 1; n <= rawDocumentWindow; n++ {
+		pushProject(recv, n)
+	}
+	waitFor(t, "window", func() bool {
+		v, ok := namespaceBooks.Load(inst)
+		if !ok {
+			return false
+		}
+		b := v.(*nsBook)
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		return len(b.raw) > 0 && b.raw[len(b.raw)-1].Sequence == strconv.Itoa(rawDocumentWindow)
+	})
+	runtime.GC()
+	var before runtime.MemStats
+	runtime.ReadMemStats(&before)
+	const tail = 2000
+	total := rawDocumentWindow + tail
+	for n := rawDocumentWindow + 1; n <= total; n++ {
+		pushProject(recv, n)
+	}
+	waitFor(t, "latest raw", func() bool {
+		v, ok := namespaceBooks.Load(inst)
+		if !ok {
+			return false
+		}
+		b := v.(*nsBook)
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		return len(b.raw) > 0 && b.raw[len(b.raw)-1].Sequence == strconv.Itoa(total)
+	})
+	v, ok := namespaceBooks.Load(inst)
+	if !ok {
+		t.Fatal("registry book missing")
+	}
+	b := v.(*nsBook)
+	b.mu.Lock()
+	docs := append([]nsRaw(nil), b.raw...)
+	rawCap := cap(b.raw)
+	b.mu.Unlock()
+	if len(docs) != rawDocumentWindow || rawCap != rawDocumentWindow {
+		t.Fatalf("retained %d cap %d", len(docs), rawCap)
+	}
+	for i, doc := range docs {
+		n := total - rawDocumentWindow + 1 + i
+		wantMono := strconv.FormatInt((time.Duration(n) * time.Millisecond).Nanoseconds(), 10)
+		if doc.Sequence != strconv.Itoa(n) || doc.Monotonic != wantMono || doc.Identifier != uint32(0x100+(n%8)) || doc.Extended != (n%2 == 0) || len(doc.Data) != 1 || doc.Data[0] != int(byte(n)) || doc.Interface != "can0" {
+			t.Fatalf("record %d %+v", i, doc)
+		}
+	}
+	runtime.GC()
+	var after runtime.MemStats
+	runtime.ReadMemStats(&after)
+	if after.HeapAlloc > before.HeapAlloc && after.HeapAlloc-before.HeapAlloc > 256*1024 {
+		t.Fatalf("heap grew by %d", after.HeapAlloc-before.HeapAlloc)
+	}
+}
+
+func TestMixedLinkRowsKeepTheSelectionScope(t *testing.T) {
+	// Module scope and coordinator scope are the selection fields. Stamping
+	// every row with the module scope fails the coordinator rows. Stamping
+	// every row with the coordinator scope fails the module rows. Each
+	// aggregate frame family has to be present. The family comes from the
+	// row table because a field name does not always carry the frame.
+	module := moduleEntry(1, "01", "QAAA", "0006", "")
+	route := coordinatorEntry()
+	if module.Scope == "" || module.Scope == route.Scope {
+		t.Fatal("fixture scopes do not differ")
+	}
+	frames := map[string]uint16{}
+	for _, row := range link.AllTable().Native {
+		switch row.At.Family {
+		case 0x180D, 0x180E, 0x180F:
+			frames[row.ID] = row.At.Family
+		}
+	}
+	raw, err := marshalProject(Options{Profile: ProfileLINK, CacheAge: time.Second, Sources: []LINKSourceSelection{module, route}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, reg := registerPlanned(t, "link-mixed-scope", "can0", string(raw))
+	moduleRows, routeRows := 0, 0
+	families := map[uint16]int{}
+	for _, member := range reg.members {
+		local := string(member.spec.Local)
+		switch {
+		case strings.HasSuffix(local, ".01"):
+			moduleRows++
+			if string(member.spec.Scope) != module.Scope {
+				t.Fatalf("%s scope %s, selection %s", local, member.spec.Scope, module.Scope)
+			}
+		case strings.HasSuffix(local, ".F4"):
+			routeRows++
+			if string(member.spec.Scope) != route.Scope {
+				t.Fatalf("%s scope %s, selection %s", local, member.spec.Scope, route.Scope)
+			}
+			if family, ok := frames[strings.TrimSuffix(local, ".F4")]; ok {
+				families[family]++
+			}
+		}
+	}
+	if moduleRows == 0 || routeRows == 0 {
+		t.Fatalf("module rows %d coordinator rows %d", moduleRows, routeRows)
+	}
+	for _, family := range []uint16{0x180D, 0x180E, 0x180F} {
+		if families[family] == 0 {
+			t.Fatalf("no rows for frame %#x", family)
+		}
+	}
+}
+
+func TestEarlierProfilesKeepTheFirstRawRecord(t *testing.T) {
+	// Nine admitted frames must still begin with the first record. The PCS
+	// and LINK window drops that record; these profiles are outside it.
+	greeRaw, err := json.Marshal(Options{Profile: ProfileGree, Units: GreeUnits{{Anchor: "equip-one", Unit: 32}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	greeID := greeDataID(32, uint32(greeTypeWithoutDictionary(t)))
+	cases := []struct {
+		name    string
+		options string
+		id      uint32
+		ext     bool
+		data    []byte
+	}{
+		{"revision", `{"profile":"growatt-bms-can-v104","cache_age":1}`, 0x311, false, []byte{1, 2, 3, 4, 5, 6, 7, 8}},
+		{"common", commonOptions(""), 0x311, false, []byte{1, 2, 3, 4, 5, 6, 7, 8}},
+		{"gree", string(greeRaw), greeID, true, []byte{0, 1, 2}},
+	}
+	limit := rawDocumentWindow + 1
+	for _, tc := range cases {
+		inst, reg := registerPlanned(t, "raw-history-"+tc.name, "can0", tc.options)
+		for n := 1; n <= limit; n++ {
+			inst.observeNamespace(nsEvidence(t, "can0", 1, uint64(n), time.Duration(n)*time.Millisecond, tc.id, tc.ext, tc.data))
+		}
+		var seq []string
+		readJSON(t, reg, "raw.sequence", &seq)
+		if len(seq) != limit || seq[0] != "1" || seq[len(seq)-1] != strconv.Itoa(limit) {
+			t.Fatalf("%s sequences %v", tc.name, seq)
+		}
+	}
+}
+
+func TestForeignInterfaceRawDoesNotReplaceOwnedEvidence(t *testing.T) {
+	// A mismatched name and a mismatched index are not this instance's raw
+	// evidence. Admitting a full window of either drops the owned record.
+	sel := standardPCS()
+	pcsRaw, err := marshalProject(Options{Profile: ProfilePCS, CacheAge: time.Second, PCS: &sel})
+	if err != nil {
+		t.Fatal(err)
+	}
+	linkRaw, err := marshalProject(Options{
+		Profile: ProfileLINK, CacheAge: time.Second,
+		Sources: []LINKSourceSelection{moduleEntry(1, "01", "QAAA", "0005", "legacy19")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		key, options string
+	}{
+		{"owned-raw-pcs", string(pcsRaw)},
+		{"owned-raw-link", string(linkRaw)},
+	} {
+		inst, reg := registerPlanned(t, tc.key, "can0", tc.options)
+		inst.observeNamespace(nsEvidence(t, "can0", 1, 1, time.Millisecond, 0x100, false, []byte{9}))
+		for n := 0; n < rawDocumentWindow; n++ {
+			at := time.Duration(n+2) * time.Millisecond
+			inst.observeNamespace(nsEvidence(t, "can1", 1, uint64(n+2), at, 0x100, false, []byte{1}))
+			inst.observeNamespace(nsEvidence(t, "can0", 2, uint64(n+20), at, 0x100, false, []byte{2}))
+		}
+		var seq, ifaces []string
+		readJSON(t, reg, "raw.sequence", &seq)
+		readJSON(t, reg, "raw.interface", &ifaces)
+		if len(seq) != 1 || seq[0] != "1" || len(ifaces) != 1 || ifaces[0] != "can0" {
+			t.Fatalf("%s sequences %v interfaces %v", tc.key, seq, ifaces)
+		}
+	}
+}
+
+func TestRetirementRemovesNamespaceAfterReadMemberFailure(t *testing.T) {
+	// ReadMember fails after the book is stored and the registry is attached.
+	// Start returns before started is set. Retirement is the following Stop,
+	// and that call removes the book.
+	recv := newFakeReceiver(t, "can0", 1)
+	f := factoryWith(recv, nil)
+	plans, err := f.Plan(config("retire-read", `{"interface":"can0"}`, `{"profile":"growatt-bms-can-common"}`))
+	if err != nil || len(plans) != 1 {
+		t.Fatalf("plan: %v %v", plans, err)
+	}
+	built, err := f.Construct(context.Background(), plans[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst := built.(*instance)
+	refused := errors.New("read member refused")
+	reg := &memRegistry{readErr: refused}
+	err = inst.Start(context.Background(), nativeSession{reg: reg})
+	if !errors.Is(err, refused) {
+		t.Fatalf("start: %v", err)
+	}
+	v, ok := namespaceBooks.Load(inst)
+	if !ok {
+		t.Fatal("failed start left no namespace book")
+	}
+	book := v.(*nsBook)
+	book.mu.Lock()
+	attached := book.reg != nil
+	book.mu.Unlock()
+	if !attached || recv.closes() != 1 {
+		t.Fatalf("attached %v closes %d", attached, recv.closes())
+	}
+	if rep := inst.Stop(context.Background()); !rep.Confirmed || rep.Err != nil {
+		t.Fatalf("retirement %+v", rep)
+	}
+	if _, ok := namespaceBooks.Load(inst); ok || recv.closes() != 1 {
+		t.Fatalf("book retained closes %d", recv.closes())
+	}
 }

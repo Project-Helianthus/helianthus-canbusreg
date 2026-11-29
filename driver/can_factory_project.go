@@ -645,11 +645,13 @@ func (b *nsBook) bindProjectRows(node semdriver.NodeRef) error {
 	}
 	ids := make([]string, 0, len(rows))
 	units := map[string]string{}
+	scopes := map[string]string{}
 	for _, row := range rows {
 		if _, ok := units[row.id]; ok {
 			continue
 		}
 		units[row.id] = row.unit
+		scopes[row.id] = row.scope
 		ids = append(ids, row.id)
 	}
 	sort.Strings(ids)
@@ -660,8 +662,12 @@ func (b *nsBook) bindProjectRows(node semdriver.NodeRef) error {
 		}
 	}
 	b.mu.Unlock()
-	scope := projectScope(b.inst.config.Options)
+	fallback := projectScope(b.inst.config.Options)
 	for _, local := range ids {
+		scope := scopes[local]
+		if scope == "" {
+			scope = fallback
+		}
 		if err := b.bind(node, readingSpec(local, "canbusreg.native.row", units[local], scope)); err != nil {
 			return err
 		}
@@ -670,7 +676,7 @@ func (b *nsBook) bindProjectRows(node semdriver.NodeRef) error {
 }
 
 type namedRow struct {
-	id, unit string
+	id, unit, scope string
 }
 
 func projectNativeRows(cfg InstanceConfig, id canbus.InterfaceIdentity) ([]namedRow, error) {
@@ -705,8 +711,10 @@ func projectNativeRows(cfg InstanceConfig, id canbus.InterfaceIdentity) ([]named
 			in.FieldAge = ctx.FieldAge
 			q := link.FineQualifiers(entry.Selection, in, ctx.summaryGates())
 			suffix := fmt.Sprintf(".%02X", entry.Source)
+			scope := entry.Selection.SelectionSpecValue().Scope
 			for _, row := range admitRows(link.AllTable().Native, []roweval.Qualifiers{q}) {
 				row.id += suffix
+				row.scope = scope
 				rows = append(rows, row)
 			}
 		}

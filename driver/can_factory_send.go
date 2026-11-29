@@ -778,35 +778,30 @@ func (p *Path) invokeExtended(id uint32, args commandArguments) ([]byte, error) 
 	if _, ok := p.extendedContract(); !ok {
 		return nil, errExtendedSelection
 	}
+	// The registered admission is the extended time method. Stack-state,
+	// secondary-quantity and update-coordination are not that clock change,
+	// on a legacy identity or any other selection.
+	if id != 0x190BDFF2 {
+		return nil, errExtendedSelection
+	}
 	contract := pcs.ExtendedContract(args.Contract)
 	year, err := args.year8()
 	if err != nil {
 		return nil, err
 	}
-	switch id {
-	case 0x190BDFF2:
-		err = p.SendPCSExtendedTime(contract, pcs.ExtendedTimeInput{YearOffset: year, Month: byteOf(args.Month), Day: byteOf(args.Day), Hour: byteOf(args.Hour), Minute: byteOf(args.Minute), Second: byteOf(args.Second)})
-	case 0x191ADFF2:
-		err = p.SendPCSStackState(contract, pcs.StackStateInput{CurrentCode: valueOf(args.CurrentCode), StateOfCharge: valueOf(args.StateOfCharge)})
-	case 0x191CDFF2:
-		err = p.SendPCSSecondaryQuantity(contract, pcs.SecondaryQuantityInput{Percentage: valueOf(args.Percentage), ByteFour: byteOf(args.ByteFour)})
-	case 0x191EDFF2:
-		err = p.SendPCSUpdateCoordination(contract, pcs.UpdateCoordinationInput{Parameter: byteOf(args.Parameter)})
-	default:
-		err = fmt.Errorf("identifier %#x has no extended encoder", id)
+	// An omitted field is not numeric zero. Year offset zero encodes year 2000.
+	if args.Year == nil || args.Month == nil || args.Day == nil || args.Hour == nil || args.Minute == nil || args.Second == nil {
+		return nil, errors.New("extended time requires year, month, day, hour, minute and second")
 	}
-	if err != nil {
+	if err = p.SendPCSExtendedTime(contract, pcs.ExtendedTimeInput{YearOffset: year, Month: byteOf(args.Month), Day: byteOf(args.Day), Hour: byteOf(args.Hour), Minute: byteOf(args.Minute), Second: byteOf(args.Second)}); err != nil {
 		return nil, err
 	}
 	return resultOf(periodic.Submission{Accepted: true}, "")
 }
-func valueOf(v *uint16) uint16 {
-	if v == nil {
-		return 0
-	}
-	return *v
-}
 func (p *Path) invokeLINK(args commandArguments) ([]byte, error) {
+	if args.Destination == nil || args.Source == nil || args.Year == nil || args.Month == nil || args.Day == nil || args.Hour == nil || args.Minute == nil || args.Second == nil || args.Extra == nil {
+		return nil, errors.New("link clock requires destination, source, year, month, day, hour, minute, second and extra")
+	}
 	if err := p.SendLINKClock(link.ClockInput{
 		Destination: byteOf(args.Destination), Source: byteOf(args.Source), Year: args.year16(),
 		Month: byteOf(args.Month), Day: byteOf(args.Day), Hour: byteOf(args.Hour),

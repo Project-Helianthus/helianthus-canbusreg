@@ -2,6 +2,7 @@ package driver
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"sync"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Project-Helianthus/helianthus-canbus"
+	"github.com/Project-Helianthus/helianthus-canbus/periodic"
 	"github.com/Project-Helianthus/helianthus-canbus/receiver"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 
@@ -96,43 +98,77 @@ func TestLINKSelectionsKeepNewSelectionResult(t *testing.T) {
 
 func TestLINKSelectionsRejections(t *testing.T) {
 	id := linkIdentity(t)
-	cases := []struct {
-		name   string
-		mutate func([]LINKSourceSelection) []LINKSourceSelection
-		want   string
-	}{
-		{"endpoint differs from source", func(e []LINKSourceSelection) []LINKSourceSelection { e[1].Endpoint = "01"; return e }, "must equal its own source"},
-		{"lowercase endpoint", func(e []LINKSourceSelection) []LINKSourceSelection {
-			e[0] = moduleEntry(0x0A, "0a", "QAAA", "0005", "legacy19")
-			return e
-		}, "uppercase hexadecimal"},
-		{"FF endpoint", func(e []LINKSourceSelection) []LINKSourceSelection {
-			e[1] = moduleEntry(0xFF, "FF", "QAAa", "9011", "release11")
-			return e
-		}, "other than FF"},
-		{"synthetic endpoint", func(e []LINKSourceSelection) []LINKSourceSelection { e[1].Endpoint = "synthetic"; return e }, "uppercase hexadecimal"},
-		{"group 8", func(e []LINKSourceSelection) []LINKSourceSelection { e[0].Group = "8"; return e }, "0 to 7"},
-		{"slot 256", func(e []LINKSourceSelection) []LINKSourceSelection { e[0].Slot = "256"; return e }, "0 to 255"},
-		{"duplicate source other release", func(e []LINKSourceSelection) []LINKSourceSelection {
-			e[1] = moduleEntry(1, "01", "QAAA", "0006", "")
-			return e
-		}, "duplicates"},
-		{"pcs flavor differs", func(e []LINKSourceSelection) []LINKSourceSelection { e[1].PCSFlavor = "pcs-extended19"; return e }, "pcs_flavor"},
-		{"direction differs", func(e []LINKSourceSelection) []LINKSourceSelection { e[1].Direction = "bms-to-pcs"; return e }, "direction"},
-		{"scope differs", func(e []LINKSourceSelection) []LINKSourceSelection { e[1].Scope = "aggregate"; return e }, "scope"},
-		{"bank differs", func(e []LINKSourceSelection) []LINKSourceSelection {
-			e[1].PCSFlavor, e[0].PCSFlavor = "pcs-parallel", "pcs-parallel"
-			e[1].Bank = "parallel"
-			return e
-		}, "bank"},
-		{"destination differs", func(e []LINKSourceSelection) []LINKSourceSelection { e[1].Destination = 0xF5; return e }, "destination"},
-		{"epoch differs", func(e []LINKSourceSelection) []LINKSourceSelection { e[1].Epoch = 8; return e }, "epoch"},
-	}
-	for _, c := range cases {
-		got, err := NewLINKSelections(id, c.mutate(twoSources()))
-		if err == nil || !strings.Contains(err.Error(), c.want) || len(got.Entries) != 0 {
-			t.Errorf("%s: err=%v entries=%d, want error containing %q", c.name, err, len(got.Entries), c.want)
+	for _, name := range []string{
+		"endpoint differs from source",
+		"lowercase endpoint",
+		"FF endpoint",
+		"synthetic endpoint",
+		"group 8",
+		"slot 256",
+		"duplicate source other release",
+		"pcs flavor differs",
+		"direction differs",
+		"scope differs",
+		"bank differs",
+		"destination differs",
+		"epoch differs",
+	} {
+		entries := twoSources()
+		want, ok := rejectedLINK(name, entries)
+		if !ok {
+			t.Fatalf("unknown rejection %s", name)
 		}
+		got, err := NewLINKSelections(id, entries)
+		if err == nil || !strings.Contains(err.Error(), want) || len(got.Entries) != 0 {
+			t.Errorf("%s: err=%v entries=%d, want error containing %q", name, err, len(got.Entries), want)
+		}
+	}
+}
+
+func rejectedLINK(name string, e []LINKSourceSelection) (string, bool) {
+	switch name {
+	case "endpoint differs from source":
+		e[1].Endpoint = "01"
+		return "must equal its own source", true
+	case "lowercase endpoint":
+		e[0] = moduleEntry(0x0A, "0a", "QAAA", "0005", "legacy19")
+		return "uppercase hexadecimal", true
+	case "FF endpoint":
+		e[1] = moduleEntry(0xFF, "FF", "QAAa", "9011", "release11")
+		return "other than FF", true
+	case "synthetic endpoint":
+		e[1].Endpoint = "synthetic"
+		return "uppercase hexadecimal", true
+	case "group 8":
+		e[0].Group = "8"
+		return "0 to 7", true
+	case "slot 256":
+		e[0].Slot = "256"
+		return "0 to 255", true
+	case "duplicate source other release":
+		e[1] = moduleEntry(1, "01", "QAAA", "0006", "")
+		return "duplicates", true
+	case "pcs flavor differs":
+		e[1].PCSFlavor = "pcs-extended19"
+		return "pcs_flavor", true
+	case "direction differs":
+		e[1].Direction = "bms-to-pcs"
+		return "direction", true
+	case "scope differs":
+		e[1].Scope = "aggregate"
+		return "scope", true
+	case "bank differs":
+		e[1].PCSFlavor, e[0].PCSFlavor = "pcs-parallel", "pcs-parallel"
+		e[1].Bank = "parallel"
+		return "bank", true
+	case "destination differs":
+		e[1].Destination = 0xF5
+		return "destination", true
+	case "epoch differs":
+		e[1].Epoch = 8
+		return "epoch", true
+	default:
+		return "", false
 	}
 }
 
@@ -522,5 +558,100 @@ func TestLaterStopConfirmsAfterReceiveLoopOutlastsDeadline(t *testing.T) {
 	rep = inst.Stop(context.Background())
 	if !rep.Confirmed || rep.Err != nil || r.closes() != 1 {
 		t.Fatalf("later stop %+v closes %d", rep, r.closes())
+	}
+}
+
+// closeUnblocksReceiver is the opened Gree receiver and its sender. Submit
+// returns only after Close. A shutdown that waits for Submit first never
+// reaches that Close.
+type closeUnblocksReceiver struct {
+	*fakeReceiver
+	entered chan struct{}
+	unblock chan struct{}
+	mu      sync.Mutex
+	did     bool
+}
+
+func (r *closeUnblocksReceiver) Submit(canbus.Frame) (periodic.Submission, error) {
+	close(r.entered)
+	<-r.unblock
+	return periodic.Submission{Accepted: true, Monotonic: time.Millisecond}, nil
+}
+
+func (r *closeUnblocksReceiver) Close() error {
+	r.mu.Lock()
+	if r.did {
+		r.mu.Unlock()
+		return nil
+	}
+	r.did = true
+	close(r.unblock)
+	r.mu.Unlock()
+	return r.fakeReceiver.Close()
+}
+
+func TestGreeStopClosesReceiverThatUnblocksSubmit(t *testing.T) {
+	recv := &closeUnblocksReceiver{
+		fakeReceiver: newFakeReceiver(t, "can0", 1),
+		entered:      make(chan struct{}),
+		unblock:      make(chan struct{}),
+	}
+	factory := NewFactory()
+	factory.open = func(string) (receiver.Receiver, error) { return recv, nil }
+	body, err := json.Marshal(Options{Profile: ProfileGree})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plans, err := factory.Plan(config("gree-stop-close", `{"interface":"can0"}`, string(body)))
+	if err != nil || len(plans) != 1 {
+		t.Fatalf("plan: %v %v", plans, err)
+	}
+	built, err := factory.Construct(context.Background(), plans[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst := built.(*instance)
+	t.Cleanup(func() {
+		_ = recv.Close()
+		inst.Stop(context.Background())
+	})
+	if err := inst.Start(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
+	called := make(chan error, 1)
+	go func() {
+		_, err, handled := inst.send.invokeNamed(context.Background(), "time", []byte(`{"year":24,"month":12,"day":31,"hour":23,"minute":59,"second":58,"weekday":7}`))
+		if !handled {
+			called <- errors.New("clock was not handled")
+			return
+		}
+		called <- err
+	}()
+	select {
+	case <-recv.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("submit did not start")
+	}
+	stopped := make(chan semdriver.CloseReport, 1)
+	go func() { stopped <- inst.Stop(context.Background()) }()
+	var rep semdriver.CloseReport
+	select {
+	case rep = <-stopped:
+	case <-time.After(2 * time.Second):
+		t.Fatal("stop left the receiver open while submit waited for close")
+	}
+	if !rep.Confirmed || rep.Err != nil {
+		t.Fatalf("stop %+v", rep)
+	}
+	if recv.closes() != 1 {
+		t.Fatalf("closes %d", recv.closes())
+	}
+	select {
+	case err := <-called:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("submit did not return after close")
 	}
 }

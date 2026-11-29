@@ -428,15 +428,17 @@ func TestLinkTemperatureFrameStaysReadable(t *testing.T) {
 	}
 }
 
+func openRecordedReceiver(name string) (receiver.Receiver, error) {
+	if name != "can0" {
+		return nil, fmt.Errorf("no recorded frames for %s", name)
+	}
+	return replay.Open(replay.Script{Name: "can0", Interface: "can0", Index: 1})
+}
+
 func TestStopDrainsWriterSubmit(t *testing.T) {
 	sentinel := errors.New("writer close sentinel")
 	writer := &gatedWriter{entered: make(chan struct{}), release: make(chan struct{}), closeErr: sentinel}
-	factory, err := NewFactoryWithSource(func(name string) (receiver.Receiver, error) {
-		if name != "can0" {
-			return nil, fmt.Errorf("no recorded frames for %s", name)
-		}
-		return replay.Open(replay.Script{Name: "can0", Interface: "can0", Index: 1})
-	})
+	factory, err := NewFactoryWithSource(openRecordedReceiver)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -531,12 +533,7 @@ func (w *deadlineCloseWriter) Close() error {
 
 func TestStopKeepsWriterCloseErrorMatchingTheDeadline(t *testing.T) {
 	writer := &deadlineCloseWriter{entered: make(chan struct{}), release: make(chan struct{})}
-	factory, err := NewFactoryWithSource(func(name string) (receiver.Receiver, error) {
-		if name != "can0" {
-			return nil, fmt.Errorf("no recorded frames for %s", name)
-		}
-		return replay.Open(replay.Script{Name: "can0", Interface: "can0", Index: 1})
-	})
+	factory, err := NewFactoryWithSource(openRecordedReceiver)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -664,40 +661,7 @@ func TestLinkSourcesKeepSeparateRemainingCapacity(t *testing.T) {
 }
 
 func TestStartRegistersProjectNamespaceAndCommand(t *testing.T) {
-	sel := standardPCS()
-	body, err := marshalProject(Options{Profile: ProfilePCS, CacheAge: time.Second, PCS: &sel})
-	if err != nil {
-		t.Fatal(err)
-	}
-	rec := &recordingSource{}
-	factory, err := NewFactoryWithSource(func(name string) (receiver.Receiver, error) {
-		if name != "can0" {
-			return nil, fmt.Errorf("no recorded frames for %s", name)
-		}
-		src, err := replay.Open(replay.Script{Name: "can0", Interface: "can0", Index: 1})
-		if err != nil {
-			return nil, err
-		}
-		rec.Receiver = src
-		return rec, nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	plans, err := factory.Plan(config("pcs-start", `{"interface":"can0"}`, string(body)))
-	if err != nil || len(plans) != 1 {
-		t.Fatalf("plan: %v %v", plans, err)
-	}
-	built, err := factory.Construct(context.Background(), plans[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	inst := built.(*instance)
-	reg := &memRegistry{}
-	if err := inst.Start(context.Background(), nativeSession{feedSession: feedSession{}, reg: reg}); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { inst.Stop(context.Background()) })
+	_, reg, rec := startRecordingPCS(t, "pcs-start", standardPCS())
 	soc := readReading(t, reg, "growatt.bms.pcs.standard.313.soc")
 	if soc.Validity != "absent" {
 		t.Fatalf("soc before a frame %+v", soc)
@@ -862,40 +826,7 @@ func startRecordingPCS(t *testing.T, key string, sel PCSSelection) (*instance, *
 }
 
 func TestStandardPCSExtendedCommandSubmitsNothing(t *testing.T) {
-	sel := standardPCS()
-	body, err := marshalProject(Options{Profile: ProfilePCS, CacheAge: time.Second, PCS: &sel})
-	if err != nil {
-		t.Fatal(err)
-	}
-	rec := &recordingSource{}
-	factory, err := NewFactoryWithSource(func(name string) (receiver.Receiver, error) {
-		if name != "can0" {
-			return nil, fmt.Errorf("no recorded frames for %s", name)
-		}
-		src, err := replay.Open(replay.Script{Name: "can0", Interface: "can0", Index: 1})
-		if err != nil {
-			return nil, err
-		}
-		rec.Receiver = src
-		return rec, nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	plans, err := factory.Plan(config("pcs-standard-send", `{"interface":"can0"}`, string(body)))
-	if err != nil || len(plans) != 1 {
-		t.Fatalf("plan: %v %v", plans, err)
-	}
-	built, err := factory.Construct(context.Background(), plans[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	inst := built.(*instance)
-	reg := &memRegistry{}
-	if err := inst.Start(context.Background(), nativeSession{feedSession: feedSession{}, reg: reg}); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { inst.Stop(context.Background()) })
+	_, reg, rec := startRecordingPCS(t, "pcs-standard-send", standardPCS())
 	extended := pcs.ExtendedCommands()[0].ID
 	if !reg.hasMethod(extended) {
 		t.Fatal("extended command is not registered")
@@ -950,40 +881,7 @@ func TestLinkModulesPublishDistinctPackDimensions(t *testing.T) {
 }
 
 func TestCanceledPCSClockSubmitsNothing(t *testing.T) {
-	sel := standardPCS()
-	body, err := marshalProject(Options{Profile: ProfilePCS, CacheAge: time.Second, PCS: &sel})
-	if err != nil {
-		t.Fatal(err)
-	}
-	rec := &recordingSource{}
-	factory, err := NewFactoryWithSource(func(name string) (receiver.Receiver, error) {
-		if name != "can0" {
-			return nil, fmt.Errorf("no recorded frames for %s", name)
-		}
-		src, err := replay.Open(replay.Script{Name: "can0", Interface: "can0", Index: 1})
-		if err != nil {
-			return nil, err
-		}
-		rec.Receiver = src
-		return rec, nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	plans, err := factory.Plan(config("pcs-cancel", `{"interface":"can0"}`, string(body)))
-	if err != nil || len(plans) != 1 {
-		t.Fatalf("plan: %v %v", plans, err)
-	}
-	built, err := factory.Construct(context.Background(), plans[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	inst := built.(*instance)
-	reg := &memRegistry{}
-	if err := inst.Start(context.Background(), nativeSession{feedSession: feedSession{}, reg: reg}); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { inst.Stop(context.Background()) })
+	_, reg, rec := startRecordingPCS(t, "pcs-cancel", standardPCS())
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	clock := pcs.Commands()[0].ID
@@ -1243,7 +1141,7 @@ func nativeSpelling(t *testing.T, rows map[string]roweval.Evaluation, local stri
 	return text
 }
 
-func TestLegacyIdentitiesSubmitTheOtherExtendedWrites(t *testing.T) {
+func TestLegacyIdentitiesRefuseTheOtherExtendedWrites(t *testing.T) {
 	// The registered change is the extended clock. QAAa4010, QAAa4011 and the
 	// legacy contract of QAAa9011 do not submit stack state, secondary quantity
 	// or update coordination. Parameter 0 is present, so this is not a missing

@@ -126,12 +126,14 @@ type instance struct {
 	received uint64
 	skipped  uint64
 	err      error
-	// send is the path opened for a PCS or LINK receiver that can submit a
+	// send is the path opened for a PCS, LINK or Gree receiver that can submit a
 	// frame. ownsSend is set only for that path, so Stop leaves a path the
 	// caller opened through OpenSend running. closeSend waits for a Submit
 	// already in flight. closeWriter releases a writer this instance opened,
 	// once, after that wait. A sender borrowed from the receiver has no
-	// closeWriter. A deadline during Submit leaves both in place.
+	// closeWriter. PCS and LINK close that receiver after the wait. Gree
+	// closes it first: its Submit returns only after Close. A deadline during
+	// Submit leaves both in place.
 	send        *Path
 	ownsSend    bool
 	closeSend   func(context.Context) error
@@ -504,14 +506,19 @@ func (i *instance) settleStop(wait chan struct{}, report semdriver.CloseReport) 
 }
 
 // drainStop stops publication, waits for an in-flight Submit, closes the
-// receiver and waits for the receive loop. A deadline that expires while
+// receiver and waits for the receive loop. A Gree receiver that is also the
+// sender is closed before that wait, because its Submit returns only after
+// Close. PCS and LINK still wait, then close. A deadline that expires while
 // Submit or the loop is still running returns an unconfirmed report and
 // leaves the remaining work for continueStop. A writer Close error is
 // finished work: it is kept, including when it matches the expired deadline,
 // and Close runs once.
 func (i *instance) drainStop(ctx context.Context) (semdriver.CloseReport, bool) {
 	i.mu.Lock()
-	path, owns, closeSend := i.send, i.ownsSend, i.closeSend
+	path, owns, closeSend, closeWriter := i.send, i.ownsSend, i.closeSend, i.closeWriter
+	// The borrowed receiver has no closeWriter. Waiting for its Submit before
+	// Close never reaches Close when Submit itself blocks on Close.
+	greeReceiver := i.config.Options.Profile == ProfileGree && closeSend != nil && closeWriter == nil
 	if owns {
 		i.send, i.ownsSend = nil, false
 	}
@@ -519,12 +526,15 @@ func (i *instance) drainStop(ctx context.Context) (semdriver.CloseReport, bool) 
 	if owns && path != nil {
 		path.Stop()
 	}
+	if greeReceiver {
+		i.closeOpenedReceiver()
+	}
 	if closeSend != nil {
 		err := closeSend(ctx)
 		if err != nil && errors.Is(err, ctx.Err()) {
 			// Submit is still inside the writer. Fence before Stop returns so
-			// a later owned frame is not published, and leave the receiver
-			// open until that Submit returns.
+			// a later owned frame is not published. PCS and LINK leave the
+			// receiver open until that Submit returns.
 			i.fencePublication()
 			return semdriver.CloseReport{Err: err}, false
 		}
@@ -534,7 +544,7 @@ func (i *instance) drainStop(ctx context.Context) (semdriver.CloseReport, bool) 
 		i.mu.Unlock()
 	}
 	i.mu.Lock()
-	closeWriter := i.closeWriter
+	closeWriter = i.closeWriter
 	i.closeWriter = nil
 	i.mu.Unlock()
 	if closeWriter != nil {
@@ -573,6 +583,22 @@ func (i *instance) drainStop(ctx context.Context) (semdriver.CloseReport, bool) 
 	err := i.stopErr
 	i.mu.Unlock()
 	return semdriver.CloseReport{Confirmed: err == nil, Err: err}, true
+}
+
+// closeOpenedReceiver closes the receiver this instance opened and drops the
+// handle so a later step does not close it again. Cancel unblocks a receive
+// that does not wake on Close.
+func (i *instance) closeOpenedReceiver() {
+	i.mu.Lock()
+	recv, cancel := i.recv, i.cancel
+	i.recv, i.cancel = nil, nil
+	i.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if recv != nil {
+		i.noteStopErr(recv.Close())
+	}
 }
 
 func (i *instance) noteStopErr(err error) {

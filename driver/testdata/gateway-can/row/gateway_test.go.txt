@@ -1,0 +1,188 @@
+package main
+
+import (
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"math/big"
+	"os"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Project-Helianthus/helianthus-canbus"
+	"github.com/Project-Helianthus/helianthus-canbusreg"
+	"github.com/Project-Helianthus/helianthus-ebusgateway/internal/growattcanclassify"
+)
+
+type rowFrame struct{ Identifier, Payload string }
+
+type rowStimuli struct {
+	LINK []struct {
+		Name, Project, Release, Choice, Identifier, Payload string
+		Source, Destination                                 uint8
+	}
+	PCS, Classifier string
+	LinkRuntime     rowFrame
+	LowVoltage      []rowFrame
+}
+
+func loadRowStimuli(t *testing.T) rowStimuli {
+	t.Helper()
+	var f rowStimuli
+	input, err := os.ReadFile(os.Getenv("CAN_ROW_STIMULUS"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(input, &f); err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+func printMigrationRow(t *testing.T, value any) {
+	t.Helper()
+	raw, err := json.Marshal(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fmt.Printf("migration-result=%s\n", raw)
+}
+
+func TestMigrationLinkRows(t *testing.T) {
+	for _, v := range loadRowStimuli(t).LINK {
+		t.Run(v.Name, func(t *testing.T) {
+			identity, err := canbus.NewInterfaceIdentity("sim0", 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			endpoint := fmt.Sprintf("%02X", v.Source)
+			direction, scope := "module-to-coordinator", "local"
+			if v.Source == 0xf4 {
+				direction, scope = "coordinator-to-module", "aggregate"
+			}
+			s, err := canbusreg.NewSelection(canbusreg.SelectionSpec{
+				Interface: identity, Flavor: "link", PCSFlavor: "pcs-standard", ProjectCode: v.Project,
+				Release: v.Release, Choice: v.Choice, Direction: direction, Scope: scope, Bank: "ordinary",
+				Endpoint: endpoint, RouteSet: true, Destination: v.Destination, Source: v.Source, Epoch: 1,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			id, err := strconv.ParseUint(v.Identifier, 0, 32)
+			if err != nil {
+				t.Fatal(err)
+			}
+			identifier, err := canbus.NewExtendedID(uint32(id))
+			if err != nil {
+				t.Fatal(err)
+			}
+			payload, err := hex.DecodeString(v.Payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			frame, err := canbus.NewFrame(identifier, payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			e := canbusreg.Evidence{Frame: frame, Interface: identity, Sequence: 1, Monotonic: time.Second}
+			result := canbusreg.DecodeLINKTelemetry(s, canbusreg.LINKInput{
+				Evidence: e, Epoch: 1, Direction: direction, Scope: scope,
+				Bank: "ordinary", Endpoint: endpoint,
+			})
+			fields := map[string][3]string{}
+			for name, field := range result.Fields {
+				if field.Evidence != result.Evidence {
+					t.Fatalf("%s: evidence differs from frame evidence", name)
+				}
+				fields[name] = [3]string{big.NewRat(field.Numerator, field.Denominator).RatString(), field.Unit, field.Status}
+			}
+			printMigrationRow(t, map[string]any{"status": result.Status, "identifier": result.Evidence.Frame.ID().Value(),
+				"data": hex.EncodeToString(result.Evidence.Frame.Data()), "fields": fields})
+		})
+	}
+}
+
+func TestMigrationProjectRuntime(t *testing.T) {
+	input := loadRowStimuli(t)
+	for _, release := range []string{"0006", "0011"} {
+		t.Run("pcs-"+release, func(t *testing.T) {
+			cfg := cx22Config(t, false)
+			cfg.GrowattPCSCANConfig.Release = release
+			h := cx22New(t, cfg)
+			h.start(t, managedGrowattPCSID)
+			r := cx22Record(t, h.receivers[managedGrowattPCSID].id, 0x313, 1, time.Second, input.PCS)
+			s := h.send(t, managedGrowattPCSID, r)
+			cx22Raw(t, s, r)
+			field := s.Providers[0].Current["core/voltage"]
+			if field.Denominator == 0 || field.Status != "accepted" || field.Unit != "V" || field.PhysicalQualified {
+				t.Fatalf("invalid native voltage: %+v", field)
+			}
+			printMigrationRow(t, map[string]string{"voltage": big.NewRat(field.Numerator, field.Denominator).RatString(),
+				"unit": field.Unit, "meaning": field.Meaning, "data": hex.EncodeToString(field.Evidence.Frame.Data())})
+		})
+	}
+}
+
+func rowFrameID(t *testing.T, frame rowFrame) uint32 {
+	t.Helper()
+	id, err := strconv.ParseUint(frame.Identifier, 0, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return uint32(id)
+}
+
+func TestMigrationLinkRuntime(t *testing.T) {
+	input := loadRowStimuli(t).LinkRuntime
+	h := cx22New(t, cx22Config(t, false))
+	h.start(t, managedGrowattLINKID)
+	receiver := h.receivers[managedGrowattLINKID]
+	record := cx22Record(t, receiver.id, rowFrameID(t, input)|0x80000000, 1, time.Second, input.Payload)
+	snapshot := h.send(t, managedGrowattLINKID, record)
+	cx22Raw(t, snapshot, record)
+	var cells []string
+	var data string
+	for n := 1; n <= 4; n++ {
+		field := snapshot.Providers[0].Current[fmt.Sprintf("cells/cell_%d", n)]
+		if field.Status != "accepted" || field.Denominator == 0 || field.Unit != "mV" {
+			t.Fatalf("invalid member cell: %+v", field)
+		}
+		cells = append(cells, big.NewRat(field.Numerator, field.Denominator).RatString())
+		data = hex.EncodeToString(field.Evidence.Frame.Data())
+	}
+	printMigrationRow(t, map[string]any{"cells": cells, "unit": "mV", "data": data})
+}
+
+func TestMigrationLowVoltageRuntime(t *testing.T) {
+	h := cx22New(t, cx22Config(t, true))
+	h.start(t, managedGrowattCANID)
+	var records []growattBMSCANRecord
+	for _, input := range loadRowStimuli(t).LowVoltage {
+		payload, err := hex.DecodeString(input.Payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		record := growattBMSCANTestFrame(rowFrameID(t, input), payload...)
+		record.Interface = h.v104.Identity()
+		records = append(records, record)
+	}
+	h.v104.feed(t, records...)
+	runtime := h.b.entry(managedGrowattCANID).runtime.Runtime.(*growattBMSCANManagedDriver)
+	snapshot, err := runtime.driver.GrowattBMSV104Snapshot(context.Background())
+	if err != nil || !snapshot.Admitted || snapshot.OutboundAllowed {
+		t.Fatalf("low-voltage snapshot: %+v %v", snapshot, err)
+	}
+	printMigrationRow(t, map[string]any{"voltage_centivolts": fmt.Sprint(snapshot.Measurements.VoltageCentivolts),
+		"raw_frame_count": len(snapshot.RawEvidence)})
+}
+
+func TestMigrationClassifier(t *testing.T) {
+	result, err := growattcanclassify.Classify(strings.NewReader(loadRowStimuli(t).Classifier), growattcanclassify.Options{})
+	if err != nil || result.RuntimeAdmission || result.PhysicalQualified {
+		t.Fatalf("classifier: %+v %v", result, err)
+	}
+	printMigrationRow(t, result)
+}

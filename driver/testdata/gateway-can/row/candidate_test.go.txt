@@ -1,0 +1,84 @@
+package mcp
+
+import (
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"os"
+	"strconv"
+	"testing"
+	"time"
+
+	"github.com/Project-Helianthus/helianthus-canbus"
+	"github.com/Project-Helianthus/helianthus-canbusreg"
+)
+
+func TestMigrationGreeCandidate(t *testing.T) {
+	var input struct {
+		Gree struct{ Identifier, Payload string }
+	}
+	raw, err := os.ReadFile(os.Getenv("CAN_ROW_STIMULUS"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(raw, &input); err != nil {
+		t.Fatal(err)
+	}
+	id, err := strconv.ParseUint(input.Gree.Identifier, 0, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	identifier, err := canbus.NewExtendedID(uint32(id))
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, err := hex.DecodeString(input.Gree.Payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frame, err := canbus.NewFrame(identifier, payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	interfaceID, err := canbus.NewInterfaceIdentity("sim0", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := canbusreg.Evidence{Frame: frame, Interface: interfaceID, Sequence: 1, Monotonic: time.Second}
+	p, ok := canbusreg.GreeVRFCandidate().Classify(e).Projection.(canbusreg.GreeVRFCandidateProjection)
+	if !ok {
+		t.Fatal("candidate frame was refused")
+	}
+	snapshot := GreeVRFCANCandidateV1ProviderSnapshot{
+		Profile: GreeVRFCANCandidateV1Profile, Admitted: true,
+		Class8: p.Class8, Opaque7: p.Opaque7, Unit7: p.Unit7, Opcode7: p.Opcode7,
+		RawEvidence: []GreeVRFCANCandidateV1RawEvidence{{
+			Interface: e.Interface.Name(), Sequence: e.Sequence, MonotonicNanos: e.Monotonic.Nanoseconds(),
+			Identifier: e.Frame.ID().Value(), Extended: e.Frame.ID().Extended(), DLC: e.Frame.DLC(), RawDLC: e.Frame.RawDLC(),
+			Data: e.Frame.Bytes(),
+		}},
+	}
+	for _, cell := range p.Updates {
+		snapshot.OpaqueCells = append(snapshot.OpaqueCells, GreeVRFCANCandidateV1OpaqueCell{Cell: cell.Cell, Value: cell.Value})
+	}
+	runtime, err := NewGreeVRFCANCandidateV1Runtime(greeVRFCANCandidateV1FixtureProvider{snapshot: snapshot})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := runtime.SnapshotGet(context.Background())
+	if err != nil || !result.Admitted || result.OutboundAllowed || len(result.RawEvidence) != 1 {
+		t.Fatalf("candidate snapshot: %+v %v", result, err)
+	}
+	cells := map[string]string{}
+	for _, cell := range result.OpaqueCells {
+		cells[fmt.Sprintf("%02x", cell.Cell)] = strconv.Itoa(int(cell.Value))
+	}
+	ev := result.RawEvidence[0]
+	out, err := json.Marshal(map[string]any{"cells": cells, "identifier": ev.Identifier,
+		"data": hex.EncodeToString(ev.Data[:ev.DLC]), "class": result.Class8, "opaque": result.Opaque7, "unit": result.Unit7, "opcode": result.Opcode7})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fmt.Printf("migration-result=%s\n", out)
+}

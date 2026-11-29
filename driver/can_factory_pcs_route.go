@@ -143,11 +143,13 @@ func validateRouteValue(name string, raw json.RawMessage) error {
 }
 
 // extendedRouteDecodes reports whether DecodePCSExtended accepts a frame
-// addressed to the selection's own route. An ordinary record and the state
-// record are enough: every ordinary kind shares the route gate, and the
-// state record is the only other kind the decoder can accept. Eight zero
-// bytes are still accepted when the route matches and rejected when it does
-// not. A route that matches neither admits no extended clock.
+// addressed to the selection's own route as a write route. An ordinary
+// record and the state record are enough: every ordinary kind shares the
+// route gate, and the state record is the only other kind the decoder can
+// accept. Eight zero bytes are still accepted when the route matches and
+// rejected when it does not. A route that matches neither admits no
+// extended clock. Acceptance of the gateway-state record kept raw is not
+// that route: the record status is accepted and every field stays raw.
 func extendedRouteDecodes(sel canbusreg.Selection) bool {
 	c := sel.SelectionSpecValue()
 	var payload [8]byte
@@ -170,7 +172,23 @@ func extendedRouteDecodes(sel canbusreg.Selection) bool {
 			Group:     c.Group,
 			Slot:      c.Slot,
 		}
-		if canbusreg.DecodePCSExtended(sel, in).Status == "accepted" {
+		decoded := canbusreg.DecodePCSExtended(sel, in)
+		if decoded.Status != "accepted" {
+			continue
+		}
+		if kind == 0x1910 && !extendedStateFieldAccepted(decoded) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// extendedStateFieldAccepted reports a state-record field the decoder
+// accepted. A raw-only gateway record has none: its fields stay raw.
+func extendedStateFieldAccepted(decoded canbusreg.NativeResult) bool {
+	for _, field := range decoded.Fields {
+		if field.Status == "accepted" {
 			return true
 		}
 	}

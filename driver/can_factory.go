@@ -691,12 +691,13 @@ func (p *Path) invokeNamed(ctx context.Context, name string, raw []byte) ([]byte
 }
 
 // extendedContract admits the extended time method of a resolved
-// pcs-extended19 selection whose route DecodePCSExtended accepts. Flavor
-// alone is not that selection. A release the selection leaves unknown,
-// including QAAA/0011, has an empty group and admits no extended command.
-// A selection without its route admits none. A route the decoder rejects
-// for every frame admits none, and the clock submits nothing. The
-// registered admission is that time method only.
+// pcs-extended19 selection whose route DecodePCSExtended accepts as a
+// write route. Flavor alone is not that selection. A release the selection
+// leaves unknown, including QAAA/0011, has an empty group and admits no
+// extended command. A selection without its route admits none. A route the
+// decoder rejects for every frame admits none. A raw-only gateway record
+// is not that route, and the clock submits nothing. The registered
+// admission is that time method only.
 func (p *Path) extendedContract() (pcs.ExtendedContract, bool) {
 	if p == nil || p.config.Options.PCS == nil || p.config.Options.PCS.Flavor != "pcs-extended19" || !p.config.Options.PCS.RouteSet {
 		return "", false

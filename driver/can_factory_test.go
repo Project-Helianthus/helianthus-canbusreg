@@ -793,4 +793,17 @@ func TestRegisteredExtendedTimeFollowsTheStatedContract(t *testing.T) {
 			t.Fatalf("omitted %s err=%v sent=%d", omit, err, len(rec.sent()))
 		}
 	}
+	// The same local QAAA/0006 selection on the gateway-state route FF/F4 is
+	// not the write contract. The state probe accepts that record and leaves
+	// it raw, so the clock call is refused and submits nothing.
+	gateway := sel
+	gateway.Destination = 0xFF
+	gateway.Source = 0xF4
+	if gateway.ProjectCode != "QAAA" || gateway.Release != "0006" || gateway.Scope != "local" || !gateway.RouteSet || gateway.Destination != 0xFF || gateway.Source != 0xF4 {
+		t.Fatalf("gateway route %+v", gateway)
+	}
+	_, gwReg, gwRec := startRecordingPCS(t, "pcs-gateway-state-clock", gateway)
+	if _, err := gwReg.call(method, stated); !errors.Is(err, errExtendedSelection) || len(gwRec.sent()) != 0 {
+		t.Fatalf("gateway-state route err=%v sent=%d", err, len(gwRec.sent()))
+	}
 }

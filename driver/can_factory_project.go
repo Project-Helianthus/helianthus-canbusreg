@@ -412,7 +412,12 @@ func linkObservation(entry LINKEntry, in canbusreg.LINKInput, ctx associationCon
 	}
 	switch uint16(in.Evidence.Frame.ID().Value() >> 16) {
 	case 0x1862, 0x180b:
-		return link.EvaluateFine(entry.Selection, in, ctx.summaryGates())
+		res, reason, err := link.EvaluateFine(entry.Selection, in, ctx.summaryGates())
+		if err != nil || reason != "" {
+			return res, reason, err
+		}
+		markInvalidDisposition(res.Rows)
+		return res, "", nil
 	case 0x1810, 0x1811, 0x1812, 0x1813:
 		return link.EvaluateVector(entry.Selection, in, link.VectorState{Kind: "cells", Count: ctx.Cells.Count, CountValid: ctx.Cells.CountValid}, ctx.cellGates())
 	case 0x1830:
@@ -443,6 +448,21 @@ func linkObservation(entry LINKEntry, in canbusreg.LINKInput, ctx associationCon
 		return link.EvaluateDiagnostics(entry.Selection, in)
 	default:
 		return link.Evaluate(entry.Selection, in)
+	}
+}
+
+// markInvalidDisposition records a reason on a native word whose disposition is
+// invalid. The fine evaluator sets that disposition and leaves the reason empty,
+// and the namespace retains the last accepted value only when a reason is set.
+func markInvalidDisposition(rows map[string]roweval.Evaluation) {
+	for id, ev := range rows {
+		if ev.Native == nil || ev.Native.Reason != "" || ev.Native.Disposition != "invalid" {
+			continue
+		}
+		native := *ev.Native
+		native.Reason = "invalid"
+		ev.Native = &native
+		rows[id] = ev
 	}
 }
 

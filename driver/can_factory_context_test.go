@@ -529,6 +529,47 @@ func TestLinkContextReachesEachSource(t *testing.T) {
 	}
 }
 
+func TestLinkInvalidMaximumKeepsAcceptedTemperature(t *testing.T) {
+	// The first 1862 maximum is 30 C, stored as 3e1. The next maximum word is
+	// FFFF, which the evaluator marks invalid by disposition and leaves without
+	// a reason. The namespace must keep 3e1 C and the first receipt, report the
+	// rejection, and keep the second frame.
+	sources := `[{"pcs_flavor":"pcs-standard","project_code":"QAAA","release":"0011","direction":"module-to-coordinator","scope":"local","bank":"ordinary","endpoint":"02","route_set":true,"destination":244,"source":2,"epoch":7}]`
+	inst, reg := registerPlanned(t, "link-invalid-maximum", "can0", linkOptions(sources, "["+acceptedContext()+"]"))
+	const local = "growatt.bms.link.1862.maximum.02"
+	text := func(body readingBody) string {
+		if body.Value == nil {
+			return ""
+		}
+		return *body.Value
+	}
+	accepted := []byte{0x30, 0x02, 0x08, 0x02, 0x1c, 0x02, 0x00, 0x00}
+	rejected := []byte{0xff, 0xff, 0x08, 0x02, 0x1c, 0x02, 0x00, 0x00}
+	inst.observeNamespace(nsEvidence(t, "can0", 1, 1, 4*time.Millisecond, 0x1862F402, true, accepted))
+	first := readReading(t, reg, local)
+	if text(first) != "3e1" || first.Unit != "C" || first.Validity != "good" || first.ReceivedAt != "4000000" {
+		t.Fatalf("accepted maximum value %s unit %s validity %s received %s", text(first), first.Unit, first.Validity, first.ReceivedAt)
+	}
+	inst.observeNamespace(nsEvidence(t, "can0", 1, 2, 9*time.Millisecond, 0x1862F402, true, rejected))
+	kept := readReading(t, reg, local)
+	if text(kept) != "3e1" || kept.Unit != "C" || kept.Validity != "invalid" || kept.ReceivedAt != first.ReceivedAt {
+		t.Fatalf("invalid maximum value %s unit %s validity %s received %s", text(kept), kept.Unit, kept.Validity, kept.ReceivedAt)
+	}
+	// The minimum word is unchanged and still accepted, so its receipt moves.
+	minimum := readReading(t, reg, "growatt.bms.link.1862.minimum.02")
+	if text(minimum) != "25" || minimum.Unit != "C" || minimum.Validity != "good" || minimum.ReceivedAt != "9000000" {
+		t.Fatalf("minimum value %s unit %s validity %s received %s", text(minimum), minimum.Unit, minimum.Validity, minimum.ReceivedAt)
+	}
+	var docs []struct {
+		Identifier uint32 `json:"identifier"`
+		Data       []int  `json:"data"`
+	}
+	readJSON(t, reg, "raw.documents", &docs)
+	if len(docs) != 2 || docs[1].Identifier != 0x1862F402 || len(docs[1].Data) < 2 || docs[1].Data[0] != 255 || docs[1].Data[1] != 255 {
+		t.Fatalf("raw documents %+v", docs)
+	}
+}
+
 func linkEval(t *testing.T, inst *instance, id uint32, payload []byte) map[string]roweval.Evaluation {
 	t.Helper()
 	ev, reason, err := inst.evaluateLINK(nsEvidence(t, "can0", 1, 1, time.Millisecond, id, true, payload))

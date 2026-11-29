@@ -48,10 +48,11 @@ func (i *instance) publishReceived(ctx context.Context, session semdriver.Sessio
 		return
 	}
 	facts, err := i.boundFacts(evidence)
-	if err != nil || len(facts) == 0 {
+	samples := i.takeGreeSamples()
+	if err != nil || len(facts) == 0 && !i.greeStructureReady() {
 		return
 	}
-	i.stage(ctx, session, evidence, facts)
+	i.stage(ctx, session, evidence, facts, greeSamplesFor(facts, samples))
 	i.certify(ctx, session, evidence, facts)
 }
 
@@ -113,7 +114,7 @@ func (i *instance) boundFacts(evidence canbusreg.Evidence) ([]semreg.FactCandida
 		table := bms.MonitorTable(frame.ID().Value())
 		evals, _, err = bms.EvaluateMonitorFrame(frame, i.acquired(evidence, table.Bindings))
 	default:
-		evals, err = i.projectEvaluations(evidence)
+		evals, err = i.profileFacts(evidence)
 	}
 	if err != nil {
 		return nil, err
@@ -262,9 +263,26 @@ func packSubject(instance semdriver.InstanceKey) string {
 	return "can/" + string(instance) + "/battery"
 }
 
-func (i *instance) stage(ctx context.Context, session semdriver.Session, evidence canbusreg.Evidence, facts []semreg.FactCandidate) {
+func greeSamplesFor(facts []semreg.FactCandidate, samples []semdriver.Sample) []semdriver.Sample {
+	byID := make(map[semreg.CandidateID]semreg.FactCandidate, len(facts))
+	for _, fact := range facts {
+		byID[fact.CandidateID] = fact
+	}
+	out := make([]semdriver.Sample, 0, len(samples))
+	for _, sample := range samples {
+		fact, ok := byID[sample.Candidate.CandidateID]
+		if !ok {
+			continue
+		}
+		sample.Candidate = fact
+		out = append(out, sample)
+	}
+	return out
+}
+
+func (i *instance) stage(ctx context.Context, session semdriver.Session, evidence canbusreg.Evidence, facts []semreg.FactCandidate, samples []semdriver.Sample) {
 	facts = qualifyProjectPacks(string(i.key), i.config.Options.Profile, facts)
-	batch, err := publicationBatch(i.key, i.config.Options.Profile, evidence, facts)
+	batch, err := i.publicationBatchFor(evidence, facts)
 	if err != nil {
 		return
 	}
@@ -276,7 +294,20 @@ func (i *instance) stage(ctx context.Context, session semdriver.Session, evidenc
 		_ = tx.Abort(ctx)
 		return
 	}
-	_ = tx.Commit(ctx)
+	for _, sample := range samples {
+		if err := tx.DeclareSource(sample.From); err != nil {
+			_ = tx.Abort(ctx)
+			return
+		}
+		if err := tx.StageSample(sample); err != nil {
+			_ = tx.Abort(ctx)
+			return
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return
+	}
+	i.acceptGreeRevisions(facts)
 }
 
 func publicationBatch(instance semdriver.InstanceKey, profile Profile, evidence canbusreg.Evidence, facts []semreg.FactCandidate) (semreg.PublicationBatch, error) {

@@ -27,6 +27,7 @@ const (
 	ProfileMonitor Profile = "growatt-bms-can-monitor"
 	ProfilePCS     Profile = "growatt-bms-can-pcs"
 	ProfileLINK    Profile = "growatt-bms-can-link"
+	ProfileGree    Profile = "gree-vrf-can"
 )
 
 // V104Role is the configured transmit role of a V1.04 instance. The only
@@ -68,6 +69,7 @@ type CommonSelection struct {
 // PCS is that instance's one selection. Sources is a LINK instance's ordered
 // per-source selections, including the coordinator route when one is configured.
 // A value that is already a member of the typed selection is not repeated here.
+// Units is the configured equipment of a Gree instance.
 type Options struct {
 	Profile   Profile               `json:"profile"`
 	V104Role  V104Role              `json:"v104_role,omitempty"`
@@ -75,6 +77,7 @@ type Options struct {
 	CacheAge  time.Duration         `json:"cache_age,omitempty"`
 	PCS       *PCSSelection         `json:"pcs,omitempty"`
 	Sources   []LINKSourceSelection `json:"sources,omitempty"`
+	Units     GreeUnits             `json:"units,omitempty"`
 }
 
 // InstanceConfig is one validated configured instance.
@@ -122,7 +125,7 @@ func Owns(transport, options json.RawMessage) bool {
 		Profile string `json:"profile"`
 	}
 	if json.Unmarshal(options, &o) == nil {
-		return strings.HasPrefix(o.Profile, "growatt-bms-can-")
+		return strings.HasPrefix(o.Profile, "growatt-bms-can-") || o.Profile == string(ProfileGree)
 	}
 	return false
 }
@@ -142,7 +145,7 @@ func ParseConfig(transport, options json.RawMessage) (InstanceConfig, error) {
 		return InstanceConfig{}, fmt.Errorf("options: %w", err)
 	}
 	switch o.Profile {
-	case ProfileV104, ProfileV108, ProfileCommon, ProfileMonitor, ProfilePCS, ProfileLINK:
+	case ProfileV104, ProfileV108, ProfileCommon, ProfileMonitor, ProfilePCS, ProfileLINK, ProfileGree:
 	default:
 		return InstanceConfig{}, fmt.Errorf("options: unsupported profile %q", o.Profile)
 	}
@@ -163,7 +166,22 @@ func ParseConfig(transport, options json.RawMessage) (InstanceConfig, error) {
 			return InstanceConfig{}, fmt.Errorf("options: %w", err)
 		}
 	}
+	if o.Profile != ProfileGree && unitsMemberSet(options) {
+		return InstanceConfig{}, fmt.Errorf("options: units applies only to profile %q", ProfileGree)
+	}
 	return finishParse(t.Interface, o)
+}
+
+// unitsMemberSet reports whether the options operand carries a units member,
+// including an empty array and null. An omitted member is absent.
+func unitsMemberSet(options json.RawMessage) bool {
+	var probe struct {
+		Units json.RawMessage `json:"units"`
+	}
+	if json.Unmarshal(options, &probe) != nil {
+		return false
+	}
+	return len(bytes.TrimSpace(probe.Units)) != 0
 }
 
 func (o Options) commonProjector(identity canbus.InterfaceIdentity, name string) (*canbusreg.GrowattLowVoltageBMSCommonProjector, error) {

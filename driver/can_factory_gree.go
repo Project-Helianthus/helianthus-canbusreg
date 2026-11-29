@@ -1,8 +1,10 @@
 package driver
 
 import (
+	"context"
 	"crypto/sha256"
 	"fmt"
+	"sync"
 
 	"github.com/Project-Helianthus/helianthus-canbus"
 
@@ -182,4 +184,243 @@ func (u GreeUnits) Priority(anchor, zone string) (*int32, bool) {
 		}
 	}
 	return nil, false
+}
+
+// reportBuffer is the burst of unrelated reports one full readback offers
+// before the matching report. reportSlots is the capacity of that waiter's
+// channel. offer copies a report into the channel before it returns. The
+// setting readback counts len(channel) once when submit returns after the
+// deadline, so a report left only on a side queue is invisible. The capacity
+// therefore holds that whole burst and the matching report together. Reports
+// past the capacity stay on that waiter and move onto the channel as it
+// drains, so a full waiter neither blocks another call nor drops a report.
+const reportBuffer = 64
+
+const reportSlots = reportBuffer * 2
+
+// reportSub is one setting call's copy of the readback stream.
+// pending is that waiter's overflow. pumping is set while a goroutine moves
+// pending onto ch; the move does not hold the queue lock.
+type reportSub struct {
+	ch      chan canbusreg.GreeVRFSettingReport
+	pending []canbusreg.GreeVRFSettingReport
+	pumping bool
+	gone    chan struct{}
+	closed  bool
+}
+
+// reportQueue keeps setting reports only while at least one setting call is
+// waiting. Each waiter has its own buffer, so a report offered during submit
+// is already readable when submit returns, and one waiter cannot block another.
+// pending is the undelivered backlog; delivery is per waiter, so it stays empty.
+type reportQueue struct {
+	mu      sync.Mutex
+	pending []canbusreg.GreeVRFSettingReport
+	subs    []*reportSub
+	closed  bool
+}
+
+func newReportQueue() *reportQueue {
+	return &reportQueue{}
+}
+
+func (q *reportQueue) subscribe() chan canbusreg.GreeVRFSettingReport {
+	sub := &reportSub{ch: make(chan canbusreg.GreeVRFSettingReport, reportSlots), gone: make(chan struct{})}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.closed {
+		q.closeGone(sub)
+		close(sub.ch)
+		return sub.ch
+	}
+	q.subs = append(q.subs, sub)
+	return sub.ch
+}
+
+func (q *reportQueue) unsubscribe(ch chan canbusreg.GreeVRFSettingReport) {
+	if q == nil || ch == nil {
+		return
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for i, sub := range q.subs {
+		if sub.ch != ch {
+			continue
+		}
+		q.subs = append(q.subs[:i], q.subs[i+1:]...)
+		q.closeGone(sub)
+		return
+	}
+}
+
+func (q *reportQueue) offer(report canbusreg.GreeVRFSettingReport) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.closed || len(q.subs) == 0 {
+		return
+	}
+	for _, sub := range q.subs {
+		q.enqueue(sub, report)
+	}
+}
+
+// enqueue gives one waiter its own copy. A channel that still has room receives
+// the report before offer returns. A full channel keeps the report on that
+// waiter and does not wait for the waiter to read.
+func (q *reportQueue) enqueue(sub *reportSub, report canbusreg.GreeVRFSettingReport) {
+	select {
+	case <-sub.gone:
+		return
+	default:
+	}
+	if len(sub.pending) > 0 {
+		sub.pending = append(sub.pending, report)
+		q.startPump(sub)
+		return
+	}
+	select {
+	case sub.ch <- report:
+	default:
+		sub.pending = append(sub.pending, report)
+		q.startPump(sub)
+	}
+}
+
+func (q *reportQueue) startPump(sub *reportSub) {
+	if sub.pumping {
+		return
+	}
+	sub.pumping = true
+	go q.pump(sub)
+}
+
+func (q *reportQueue) pump(sub *reportSub) {
+	for {
+		q.mu.Lock()
+		if sub.closed || len(sub.pending) == 0 {
+			sub.pumping = false
+			q.mu.Unlock()
+			return
+		}
+		report := sub.pending[0]
+		q.mu.Unlock()
+		select {
+		case <-sub.gone:
+			q.mu.Lock()
+			sub.pumping = false
+			q.mu.Unlock()
+			return
+		case sub.ch <- report:
+			q.mu.Lock()
+			if len(sub.pending) > 0 {
+				sub.pending = sub.pending[1:]
+			}
+			q.mu.Unlock()
+		}
+	}
+}
+
+func (q *reportQueue) stop() {
+	if q == nil {
+		return
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.closed {
+		return
+	}
+	q.closed = true
+	q.pending = nil
+	subs := q.subs
+	q.subs = nil
+	for _, sub := range subs {
+		q.closeGone(sub)
+	}
+}
+
+func (q *reportQueue) closeGone(sub *reportSub) {
+	if sub == nil || sub.closed {
+		return
+	}
+	sub.closed = true
+	close(sub.gone)
+}
+
+func (p *Path) greeUnitAdmitted(unit byte) error {
+	if p == nil || p.config.Options.Profile != ProfileGree {
+		return nil
+	}
+	if p.unitConfigured(unit) {
+		return nil
+	}
+	return fmt.Errorf("gree unit coordinate %d is not configured", unit)
+}
+
+func (p *Path) greeSettingRefused(unit byte) error {
+	if err := p.callerRefused(); err != nil {
+		return err
+	}
+	return p.greeUnitAdmitted(unit)
+}
+
+func (p *Path) sendConfiguredProperty(property uint8, seed uint32, unit uint8, value uint16) error {
+	if err := p.greeUnitAdmitted(unit); err != nil {
+		return err
+	}
+	return gree.SendProperty(property, seed, unit, value, p.sendGree)
+}
+
+func (p *Path) unitConfigured(unit uint8) bool {
+	for _, one := range p.config.Options.Units {
+		if one.Unit == unit {
+			return true
+		}
+	}
+	return false
+}
+
+// offerGreeReports forwards decoded setting reports from the receive loop.
+// The queue keeps a report only while a setting call is waiting, so a report
+// that arrives during submit is kept and an idle report is not.
+func (i *instance) offerGreeReports(evidence canbusreg.Evidence) {
+	if i == nil || i.config.Options.Profile != ProfileGree {
+		return
+	}
+	reports := canbusreg.DecodeGreeVRFSettingReports(canbusreg.GreeVRFObservation{
+		Generation: sendGeneration, Evidence: evidence,
+	})
+	if len(reports) == 0 {
+		return
+	}
+	i.mu.Lock()
+	path := i.send
+	i.mu.Unlock()
+	for _, report := range reports {
+		if path != nil {
+			path.OfferGreeReport(report)
+		}
+	}
+}
+
+func (p *Path) invokeGreeNamed(ctx context.Context, name string, raw []byte) ([]byte, error, bool) {
+	if p == nil {
+		return nil, nil, false
+	}
+	for _, row := range gree.CommandRows() {
+		if row.Name != name {
+			continue
+		}
+		kind := kindGreeClock
+		switch {
+		case row.Setting != nil && row.SynchronousReadback:
+			kind = kindGreeSetting
+		case row.Setting != nil:
+			kind = kindGreeOnce
+		case row.Property != nil:
+			kind = kindGreeProperty
+		}
+		out, err := p.dispatch(ctx, kind, row, raw)
+		return out, err, true
+	}
+	return nil, nil, false
 }

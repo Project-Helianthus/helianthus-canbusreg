@@ -33,11 +33,16 @@ func probeIdentity(name string) (canbus.InterfaceIdentity, error) {
 }
 
 func finishParse(iface string, o Options) (InstanceConfig, error) {
+	if len(o.Units) != 0 && o.Profile != ProfileGree {
+		return InstanceConfig{}, fmt.Errorf("options: units applies only to profile %q", ProfileGree)
+	}
 	switch o.Profile {
 	case ProfilePCS:
 		return finishPCS(iface, o)
 	case ProfileLINK:
 		return finishLINK(iface, o)
+	case ProfileGree:
+		return finishGree(iface, o)
 	}
 	if o.CacheAge != 0 {
 		return InstanceConfig{}, errors.New("options: cache_age applies only to the PCS and LINK profiles")
@@ -118,6 +123,8 @@ func projectCommandIDs(profile Profile) []string {
 			ids = append(ids, row.ID)
 		}
 		return ids
+	case ProfileGree:
+		return greeCommandIDs()
 	default:
 		return nil
 	}
@@ -136,6 +143,8 @@ func (i *instance) projectDecoder(identity canbus.InterfaceIdentity) (decoder, e
 		if _, err := NewLINKSelections(identity, i.config.Options.Sources); err != nil {
 			return nil, err
 		}
+	case ProfileGree:
+		return i.greeDecoder(identity)
 	default:
 		return nil, fmt.Errorf("unsupported profile %q", i.config.Options.Profile)
 	}

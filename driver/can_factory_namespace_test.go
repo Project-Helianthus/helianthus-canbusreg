@@ -930,6 +930,65 @@ func TestRunningRegistryKeepsRawUntilStop(t *testing.T) {
 	}
 }
 
+func TestGreeRawRecordKeepsFrameWithoutDictionaryRow(t *testing.T) {
+	raw, err := json.Marshal(Options{Profile: ProfileGree, Units: GreeUnits{{Anchor: "equip-one", Unit: 32}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst, reg := registerPlanned(t, "gree-raw", "can0", string(raw))
+	if !reg.viewed || reg.view.Root != "raw_evidence" || len(reg.view.Records) != 2 {
+		t.Fatalf("view %+v", reg.view)
+	}
+	var names []string
+	for _, field := range reg.view.Records[1].Fields {
+		names = append(names, field.Name)
+	}
+	wantFields := []string{"interface", "sequence", "monotonic_nanos", "identifier", "extended", "rtr", "dlc", "raw_dlc", "data"}
+	if !reflect.DeepEqual(names, wantFields) {
+		t.Fatalf("fields %v", names)
+	}
+	if reg.find("raw.source").read != nil {
+		t.Fatal("gree raw record named source")
+	}
+	typ := greeTypeWithoutDictionary(t)
+	id := greeDataID(32, uint32(typ))
+	inst.observeNamespace(nsEvidence(t, "can0", 1, 4, 4*time.Millisecond, id, true, []byte{0, 1, 2}))
+	var docs []json.RawMessage
+	readJSON(t, reg, "raw.documents", &docs)
+	if len(docs) != 1 {
+		t.Fatalf("raw documents %d", len(docs))
+	}
+	var page struct {
+		Identifier uint32 `json:"identifier"`
+		Data       []int  `json:"data"`
+	}
+	if err := json.Unmarshal(docs[0], &page); err != nil {
+		t.Fatal(err)
+	}
+	if page.Identifier != id || !reflect.DeepEqual(page.Data, []int{0, 1, 2}) {
+		t.Fatalf("page %+v", page)
+	}
+}
+
+func greeTypeWithoutDictionary(t *testing.T) uint8 {
+	t.Helper()
+	iface, err := canbus.NewInterfaceIdentity("can0", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for typ := uint8(0); ; typ++ {
+		image := canbusreg.NewGreeVRFRegisterImage(canbusreg.GreeVRFRegisterKey{
+			Interface: iface, Family: canbusreg.GreeVRFData, Unit: 32, Type: typ,
+		})
+		if len(image.TypedPoints()) == 0 {
+			return typ
+		}
+		if typ == 127 {
+			t.Fatal("every gree type has a dictionary row")
+		}
+	}
+}
+
 func mustJSON(t *testing.T, v any) string {
 	t.Helper()
 	buf, err := json.Marshal(v)

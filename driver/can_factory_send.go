@@ -412,7 +412,7 @@ func (p *Path) sendGree(cmd canbusreg.GreeVRFCommand) error {
 
 // SendGreeProperty encodes one Gree property row and submits it once.
 func (p *Path) SendGreeProperty(property uint8, seed uint32, unit uint8, value uint16) error {
-	return gree.SendProperty(property, seed, unit, value, p.sendGree)
+	return p.sendConfiguredProperty(property, seed, unit, value)
 }
 
 // SendGreeClock encodes one Gree time or clock row and submits it once.
@@ -439,6 +439,13 @@ func (p *Path) SendSetTemperature(zone semdriver.NodeRef, argument semreg.Quanti
 	if !ok {
 		return errors.New("no unique declared setting owner")
 	}
+	for _, target := range targets {
+		if target.Equipment.Anchor == owner {
+			if err := p.greeUnitAdmitted(target.Equipment.Key.Unit); err != nil {
+				return err
+			}
+		}
+	}
 	return gree.SendTemperature(zone, owner, targets, argument, limits, p.sendGree)
 }
 
@@ -447,11 +454,13 @@ func (p *Path) SendSetTemperature(zone semdriver.NodeRef, argument semreg.Quanti
 // converted with the transport receive clock. A missing or expired deadline
 // sends nothing.
 func (p *Path) ExecuteGreeSetting(ctx context.Context, deadline time.Time, class canbusreg.GreeVRFDeviceClass, unit, typ uint8, coordinate, raw uint16) (canbusreg.GreeVRFWriteOutcome, error) {
-	if err := p.callerRefused(); err != nil {
+	if err := p.greeSettingRefused(unit); err != nil {
 		return canbusreg.GreeVRFWriteOutcome{}, err
 	}
+	reports := p.reports.subscribe()
+	defer p.reports.unsubscribe(reports)
 	call := gree.SettingCall{Setting: p.settingFrom(class, unit, typ, coordinate, raw), Deadline: deadline}
-	return call.Execute(ctx, p.reports.out, p.submitSetting, receiver.MonotonicAt)
+	return call.Execute(ctx, reports, p.submitSetting, receiver.MonotonicAt)
 }
 func (p *Path) settingFrom(class canbusreg.GreeVRFDeviceClass, unit, typ uint8, coordinate, raw uint16) canbusreg.GreeVRFAddressedSetting {
 	return canbusreg.GreeVRFAddressedSetting{
@@ -484,9 +493,9 @@ func publicationFrame(cmd canbusreg.GreeVRFCommand) (canbus.Frame, error) {
 	return canbus.NewFrame(id, cmd.Data)
 }
 
-// OfferGreeReport queues one decoded setting report. The queue is installed
-// before any send and does not drop a report offered while a submit callback
-// is still running.
+// OfferGreeReport queues one decoded setting report for each setting call
+// already waiting. A report offered while that call's submit is still
+// returning is kept. A report with no waiter is discarded.
 func (p *Path) OfferGreeReport(report canbusreg.GreeVRFSettingReport) {
 	if p == nil || p.reports == nil {
 		return
@@ -690,14 +699,17 @@ func (p *Path) invokeGreeSetting(ctx context.Context, row gree.CommandRow, args 
 	if row.Setting == nil {
 		return nil, errors.New("setting row has no coordinate")
 	}
+	if err := p.greeUnitAdmitted(byteOf(args.Unit)); err != nil {
+		return nil, err
+	}
 	var deadline time.Time
 	if args.Deadline != nil {
 		deadline = *args.Deadline
 	}
-	var raw uint16
-	if args.Value != nil {
-		raw = *args.Value
+	if args.Value == nil {
+		return nil, errors.New("setting requires a value")
 	}
+	raw := *args.Value
 	class := canbusreg.GreeVRFDeviceClass(byteOf(args.Class))
 	if !sync {
 		err := gree.SendSetting(gree.SettingCall{Setting: p.settingFrom(class, byteOf(args.Unit), row.Setting.Type, row.Setting.Start, raw), Deadline: deadline}, p.sendGree)
@@ -716,13 +728,16 @@ func (p *Path) invokeGreeProperty(row gree.CommandRow, args commandArguments) ([
 	if row.Property == nil {
 		return nil, errors.New("property row has no property")
 	}
+	if err := p.greeUnitAdmitted(byteOf(args.Unit)); err != nil {
+		return nil, err
+	}
 	if args.Property != nil && *args.Property != *row.Property {
 		return nil, errors.New("property does not match the registered row")
 	}
-	var value uint16
-	if args.Value != nil {
-		value = *args.Value
+	if args.Value == nil {
+		return nil, errors.New("property requires a value")
 	}
+	value := *args.Value
 	var seed uint32
 	if args.Seed != nil {
 		seed = *args.Seed
@@ -917,75 +932,4 @@ func (p *Path) RegisterSetTemperature(reg settingRegistrar, route semdriver.Sett
 		return nil, errors.New("route owner is not a configured unit of the zone")
 	}
 	return reg.RegisterExecutor(route, temperatureExec{path: p, zone: route.For.Subject, owner: owner, limits: route.Limits})
-}
-
-type reportQueue struct {
-	mu      sync.Mutex
-	pending []canbusreg.GreeVRFSettingReport
-	wake    chan struct{}
-	stopc   chan struct{}
-	out     chan canbusreg.GreeVRFSettingReport
-	done    chan struct{}
-	closed  bool
-}
-
-func newReportQueue() *reportQueue {
-	q := &reportQueue{
-		wake:  make(chan struct{}),
-		stopc: make(chan struct{}),
-		out:   make(chan canbusreg.GreeVRFSettingReport),
-		done:  make(chan struct{}),
-	}
-	go q.loop()
-	return q
-}
-func (q *reportQueue) offer(report canbusreg.GreeVRFSettingReport) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if q.closed {
-		return
-	}
-	q.pending = append(q.pending, report)
-	close(q.wake)
-	q.wake = make(chan struct{})
-}
-func (q *reportQueue) stop() {
-	q.mu.Lock()
-	if !q.closed {
-		q.closed = true
-		close(q.stopc)
-	}
-	q.mu.Unlock()
-	<-q.done
-}
-func (q *reportQueue) loop() {
-	defer close(q.done)
-	for {
-		q.mu.Lock()
-		var report canbusreg.GreeVRFSettingReport
-		has := len(q.pending) > 0
-		if has {
-			report = q.pending[0]
-		}
-		wake := q.wake
-		q.mu.Unlock()
-		if has {
-			select {
-			case q.out <- report:
-				q.mu.Lock()
-				if len(q.pending) > 0 {
-					q.pending = q.pending[1:]
-				}
-				q.mu.Unlock()
-			case <-q.stopc:
-				return
-			}
-			continue
-		}
-		select {
-		case <-wake:
-		case <-q.stopc:
-			return
-		}
-	}
 }

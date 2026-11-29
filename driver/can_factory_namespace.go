@@ -377,7 +377,7 @@ func (i *instance) profileEvaluation(e canbusreg.Evidence) (map[string]roweval.E
 		table := bms.MonitorTable(frame.ID().Value())
 		return bms.EvaluateMonitorFrame(frame, i.acquired(e, table.Bindings))
 	default:
-		return i.projectProfileEvaluation(e)
+		return i.otherProfileEvaluation(e)
 	}
 }
 func rawAdmission(profile Profile, e canbusreg.Evidence, decoded bool) (bool, string) {
@@ -394,7 +394,7 @@ func rawAdmission(profile Profile, e canbusreg.Evidence, decoded bool) (bool, st
 		return true, "decoded"
 	default:
 		if decoded {
-			return false, "decoded"
+			return profile == ProfileGree, "decoded"
 		}
 		return false, "rejected"
 	}
@@ -696,7 +696,7 @@ func (b *nsBook) memberKey(node semdriver.NodeRef, local string) semdriver.Membe
 func rawFieldNames(profile Profile) []string {
 	fields := []string{"interface", "sequence", "monotonic_nanos", "identifier", "extended", "rtr", "dlc", "raw_dlc", "data"}
 	switch profile {
-	case ProfileV104, ProfilePCS, ProfileLINK:
+	case ProfileV104, ProfilePCS, ProfileLINK, ProfileGree:
 		return fields
 	case ProfileCommon:
 		return append(append([]string{}, fields...), "source")

@@ -341,3 +341,178 @@ func TestInstallationCutKeepsProjectPacks(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 }
+
+func TestRecordedSourceHostsGreeUnits(t *testing.T) {
+	mainPriority, sidePriority := int32(1), int32(2)
+	raw, err := json.Marshal(driver.Options{
+		Profile: driver.ProfileGree,
+		Units: driver.GreeUnits{
+			{Anchor: "equip-one", Unit: 32, Zones: []driver.GreeZoneRelation{{
+				Zone: "zone-main", Basis: "supply-main", Priority: &mainPriority, SettingOwner: true,
+			}}},
+			{Anchor: "equip-two", Unit: 33, Zones: []driver.GreeZoneRelation{{
+				Zone: "zone-side", Basis: "supply-side", Priority: &sidePriority, SettingOwner: true,
+			}}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	frames := []replay.Frame{
+		{ID: greeHostID(32, 0x10), Extended: true, Data: []byte{0, 1, 0, 1, 0, 0x40, 0x60}, Monotonic: time.Millisecond},
+		{ID: greeHostID(32, 0x1e), Extended: true, Data: []byte{0, 1}, Monotonic: 2 * time.Millisecond},
+		{ID: greeHostID(33, 0x10), Extended: true, Data: []byte{0, 1, 0, 1, 0, 0x40, 0x60}, Monotonic: 3 * time.Millisecond},
+		{ID: greeHostID(33, 0x1e), Extended: true, Data: []byte{0, 0}, Monotonic: 4 * time.Millisecond},
+	}
+	factory, err := driver.NewFactoryWithSource(func(name string) (receiver.Receiver, error) {
+		if name != "can0" {
+			return nil, fmt.Errorf("no recorded frames for %s", name)
+		}
+		return replay.Open(replay.Script{Name: "can0", Interface: "can0", Index: 1, Frames: frames})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	calendar := "UTC"
+	site, err := semhost.Open(context.Background(), semhost.Config{
+		InstallationKey: "installation.synthetic", BridgeID: "bridge.synthetic",
+		StateDir: t.TempDir(), Clock: projectClock{}, Calendar: &calendar,
+		Instances: []semhost.InstanceConfig{{
+			Kind: driver.Kind, Instance: "gree-host", Enabled: true,
+			Transport: json.RawMessage(`{"interface":"can0"}`), Options: raw,
+		}},
+	}, factory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = site.Close(context.Background()) })
+	if err := site.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := site.WaitInitial(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	wantResources := map[string]struct{ kind, slot string }{
+		"can/gree-host/gree-equipment/equip-one": {"resource.terminal_unit", "equip-one"},
+		"can/gree-host/gree-equipment/equip-two": {"resource.terminal_unit", "equip-two"},
+		"can/gree-host/thermal-system/zone-main": {"resource.zone", "zone-main"},
+		"can/gree-host/thermal-system/zone-side": {"resource.zone", "zone-side"},
+	}
+	wantRelations := []struct{ from, to string }{
+		{"can/gree-host/gree-equipment/equip-one", "can/gree-host/thermal-system/zone-main"},
+		{"can/gree-host/gree-equipment/equip-two", "can/gree-host/thermal-system/zone-side"},
+	}
+	wantFacts := map[string]string{
+		"can/gree-host/gree-equipment/equip-one": "thermal.status.terminal_unit_fault.present",
+		"can/gree-host/gree-equipment/equip-two": "thermal.status.terminal_unit_fault.clear",
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	var last string
+	for {
+		cut, err := site.Tree().SemanticInput(semdriver.Filter{}).Capture(context.Background(), semdriver.Filter{})
+		if err == nil {
+			for _, row := range cut.Ref.NotIncluded {
+				if row.Reason == graph.NotIncludedExcluded {
+					t.Fatalf("excluded asset %s", row.AssetID)
+				}
+			}
+			if greeHostReady(cut, wantResources, wantRelations, wantFacts) {
+				return
+			}
+			last = greeHostDump(cut)
+		} else {
+			last = err.Error()
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("gree host readback missing\n%s", last)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func greeHostID(unit, typ uint32) uint32 { return 0x1effc000 | unit<<7 | typ }
+
+func greeHostReady(cut semdriver.SemanticCut, resources map[string]struct{ kind, slot string }, relations []struct{ from, to string }, facts map[string]string) bool {
+	gotResources := map[string]struct{ kind, slot string }{}
+	var gotRelations []struct{ from, to string }
+	gotFacts := map[string]string{}
+	for _, snap := range cut.Snapshots {
+		for _, resource := range snap.Resources {
+			slot := ""
+			if resource.Anchor.Slot != nil {
+				slot = *resource.Anchor.Slot
+			}
+			gotResources[string(resource.ResourceID)] = struct{ kind, slot string }{string(resource.Kind), slot}
+		}
+		for _, relation := range snap.Relations {
+			if relation.Definition.ID != "thermal.relation.air_supply" {
+				continue
+			}
+			gotRelations = append(gotRelations, struct{ from, to string }{string(relation.From), string(relation.To)})
+		}
+		for _, env := range snap.Facts {
+			for _, cand := range env.Candidates {
+				if cand.Value == nil || cand.Value.Symbol == nil || cand.Key.FactID != "thermal.status.terminal_unit_fault" || len(cand.Key.Dimensions) != 1 || cand.Key.Dimensions[0].Value.Text == nil {
+					continue
+				}
+				gotFacts[*cand.Key.Dimensions[0].Value.Text] = cand.Value.Symbol.Token
+			}
+		}
+	}
+	for id, want := range resources {
+		if gotResources[id] != want {
+			return false
+		}
+	}
+	if len(gotRelations) < len(relations) {
+		return false
+	}
+	for _, want := range relations {
+		found := false
+		for _, got := range gotRelations {
+			if got == want {
+				found = true
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	for id, token := range facts {
+		if gotFacts[id] != token {
+			return false
+		}
+	}
+	return true
+}
+
+func greeHostDump(cut semdriver.SemanticCut) string {
+	var lines []string
+	for _, snap := range cut.Snapshots {
+		for _, resource := range snap.Resources {
+			slot := ""
+			if resource.Anchor.Slot != nil {
+				slot = *resource.Anchor.Slot
+			}
+			lines = append(lines, fmt.Sprintf("resource %s %s %s", resource.ResourceID, resource.Kind, slot))
+		}
+		for _, relation := range snap.Relations {
+			lines = append(lines, fmt.Sprintf("relation %s %s %s", relation.Definition.ID, relation.From, relation.To))
+		}
+		for _, env := range snap.Facts {
+			for _, cand := range env.Candidates {
+				token := ""
+				if cand.Value != nil && cand.Value.Symbol != nil {
+					token = cand.Value.Symbol.Token
+				}
+				text := ""
+				if len(cand.Key.Dimensions) == 1 && cand.Key.Dimensions[0].Value.Text != nil {
+					text = *cand.Key.Dimensions[0].Value.Text
+				}
+				lines = append(lines, fmt.Sprintf("fact %s %s %s", cand.Key.FactID, text, token))
+			}
+		}
+	}
+	sort.Strings(lines)
+	return strings.Join(lines, "\n")
+}

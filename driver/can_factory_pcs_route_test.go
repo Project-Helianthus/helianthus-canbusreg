@@ -364,6 +364,26 @@ func contractOf(cfg InstanceConfig) (pcs.ExtendedContract, bool) {
 	return (&Path{config: cfg}).extendedContract()
 }
 
+// TestZeroSourceExtendedClockSubmitsNothing covers a local selection with
+// route_set, destination 242 and source 0. The registered clock would submit
+// if a zero source counted as a route. The extended decoder rejects every
+// frame on that source, so the recording sender stays empty.
+func TestZeroSourceExtendedClockSubmitsNothing(t *testing.T) {
+	sel := extendedRouteSelection()
+	sel.Source = 0
+	if sel.ProjectCode != "QAAA" || sel.Release != "0006" || sel.Scope != "local" || !sel.RouteSet || sel.Destination != 242 || sel.Source != 0 {
+		t.Fatalf("selection %+v", sel)
+	}
+	_, reg, rec := startRecordingPCS(t, "pcs-zero-source-clock", sel)
+	method := pcs.ExtendedCommands()[0].ID
+	if !reg.hasMethod(method) {
+		t.Fatal("extended clock is not registered")
+	}
+	if _, err := reg.call(method, []byte(`{"contract":"legacy-extended-19","year":26,"month":11,"day":26,"hour":13,"minute":45,"second":30}`)); err == nil || len(rec.sent()) != 0 {
+		t.Fatalf("source zero err=%v sent=%d", err, len(rec.sent()))
+	}
+}
+
 // TestExtendedContractNeedsTheRoute covers route_set and the release. Admitting
 // the contract when route_set is false, or when the release leaves the group
 // empty, would report a contract for a selection that has neither.

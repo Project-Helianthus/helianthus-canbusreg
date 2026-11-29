@@ -734,11 +734,10 @@ func TestRegisteredExtendedTimeFollowsTheStatedContract(t *testing.T) {
 	if _, err := reg.call(method, refused); err == nil || len(rec.sent()) != 2 {
 		t.Fatal("refused contract submitted")
 	}
-	// Stack state, secondary quantity and update coordination are not the time
-	// method. QAAA/0006 is outside the legacy identities those writes name, so
-	// a complete call submits nothing. Parameter 0 is present, so this is not
-	// a missing-field refusal. A call that carries only the contract also
-	// submits nothing.
+	// Stack state, secondary quantity and update coordination are not the
+	// registered time method, so a complete call submits nothing. Parameter 0
+	// is present, so this is not a missing-field refusal. A call that carries
+	// only the contract also submits nothing.
 	only := []byte(`{"contract":"legacy-extended-19"}`)
 	var stack, secondary, update string
 	for _, row := range pcs.ExtendedCommands() {

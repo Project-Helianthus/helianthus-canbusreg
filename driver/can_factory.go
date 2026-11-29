@@ -129,11 +129,13 @@ type instance struct {
 	// send is the path opened for a PCS or LINK receiver that can submit a
 	// frame. ownsSend is set only for that path, so Stop leaves a path the
 	// caller opened through OpenSend running. closeSend waits for a Submit
-	// already in flight and then releases a writer this instance opened. A
-	// sender borrowed from the receiver is not closed here.
-	send      *Path
-	ownsSend  bool
-	closeSend func(context.Context) error
+	// already in flight. closeWriter releases a writer this instance opened,
+	// once, after that wait. A sender borrowed from the receiver has no
+	// closeWriter. A deadline during Submit leaves both in place.
+	send        *Path
+	ownsSend    bool
+	closeSend   func(context.Context) error
+	closeWriter func() error
 	// stopWait is closed when the close finishes. A later Stop waits on it.
 	// stopSettled is set only after that close finishes, so a deadline that
 	// expires while Submit or the receive loop is still running is not
@@ -235,10 +237,7 @@ func (i *instance) Start(ctx context.Context, session semdriver.Session) error {
 		if owns {
 			path.Stop()
 		}
-		if i.closeSend != nil {
-			_ = i.closeSend(context.Background())
-			i.closeSend = nil
-		}
+		i.releaseSend()
 		_ = recv.Close()
 		return err
 	}
@@ -270,9 +269,7 @@ func (i *instance) openProjectSend(identity canbus.InterfaceIdentity, recv recei
 		if err != nil {
 			return nil, false, err
 		}
-		i.closeSend = func(ctx context.Context) error {
-			return gate.finish(ctx)
-		}
+		i.closeSend = gate.finish
 		return path, true, nil
 	}
 	if i.write == nil {
@@ -289,14 +286,23 @@ func (i *instance) openProjectSend(identity canbus.InterfaceIdentity, recv recei
 		return nil, false, err
 	}
 	if c, ok := sender.(interface{ Close() error }); ok {
-		i.closeSend = func(ctx context.Context) error {
-			if err := gate.finish(ctx); err != nil {
-				return err
-			}
-			return c.Close()
-		}
+		i.closeSend = gate.finish
+		i.closeWriter = c.Close
 	}
 	return path, true, nil
+}
+
+// releaseSend finishes an in-flight Submit and closes a writer this instance
+// opened. Start calls it when registration fails before the receive loop runs.
+func (i *instance) releaseSend() {
+	if i.closeSend != nil {
+		_ = i.closeSend(context.Background())
+		i.closeSend = nil
+	}
+	if i.closeWriter != nil {
+		_ = i.closeWriter()
+		i.closeWriter = nil
+	}
 }
 
 // submitGate counts submissions on a writer this instance owns. Stop finishes
@@ -500,7 +506,9 @@ func (i *instance) settleStop(wait chan struct{}, report semdriver.CloseReport) 
 // drainStop stops publication, waits for an in-flight Submit, closes the
 // receiver and waits for the receive loop. A deadline that expires while
 // Submit or the loop is still running returns an unconfirmed report and
-// leaves the remaining work for continueStop.
+// leaves the remaining work for continueStop. A writer Close error is
+// finished work: it is kept, including when it matches the expired deadline,
+// and Close runs once.
 func (i *instance) drainStop(ctx context.Context) (semdriver.CloseReport, bool) {
 	i.mu.Lock()
 	path, owns, closeSend := i.send, i.ownsSend, i.closeSend
@@ -514,12 +522,23 @@ func (i *instance) drainStop(ctx context.Context) (semdriver.CloseReport, bool) 
 	if closeSend != nil {
 		err := closeSend(ctx)
 		if err != nil && errors.Is(err, ctx.Err()) {
+			// Submit is still inside the writer. Fence before Stop returns so
+			// a later owned frame is not published, and leave the receiver
+			// open until that Submit returns.
+			i.fencePublication()
 			return semdriver.CloseReport{Err: err}, false
 		}
 		i.noteStopErr(err)
 		i.mu.Lock()
 		i.closeSend = nil
 		i.mu.Unlock()
+	}
+	i.mu.Lock()
+	closeWriter := i.closeWriter
+	i.closeWriter = nil
+	i.mu.Unlock()
+	if closeWriter != nil {
+		i.noteStopErr(closeWriter())
 	}
 	i.mu.Lock()
 	recv, cancel, done := i.recv, i.cancel, i.done
@@ -563,6 +582,20 @@ func (i *instance) noteStopErr(err error) {
 	i.mu.Lock()
 	i.stopErr = errors.Join(i.stopErr, err)
 	i.mu.Unlock()
+}
+
+// fencePublication stops further publication when Stop returns before Submit
+// does. Cancelling the receive context ends the loop. The receiver stays open
+// until that Submit returns.
+func (i *instance) fencePublication() {
+	i.mu.Lock()
+	i.fenced = true
+	cancel := i.cancel
+	i.cancel = nil
+	i.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 }
 
 func (b *nsBook) invoke(ctx context.Context, name string, arg []byte) ([]byte, error) {
@@ -635,8 +668,7 @@ func (p *Path) invokeNamed(ctx context.Context, name string, raw []byte) ([]byte
 // pcs-extended19 selection. Flavor alone is not that selection. A release
 // the selection leaves unknown, including QAAA/0011, has an empty group and
 // admits no extended command. This selection carries no route, and a route
-// is not required. Stack-state, secondary-quantity and update-coordination
-// stay on legacyExtendedIdentity.
+// is not required. The registered admission is that time method only.
 func (p *Path) extendedContract() (pcs.ExtendedContract, bool) {
 	if p == nil || p.config.Options.PCS == nil || p.config.Options.PCS.Flavor != "pcs-extended19" {
 		return "", false
@@ -650,27 +682,6 @@ func (p *Path) extendedContract() (pcs.ExtendedContract, bool) {
 		return "", false
 	}
 	return pcs.ContractLegacyExtended19, true
-}
-
-// legacyExtendedIdentity is the project those other extended writes name:
-// QAAa4010, QAAa4011, and the legacy contract of QAAa9011. QAAA/0006 resolves
-// a group and is not one of them.
-func (p *Path) legacyExtendedIdentity() bool {
-	if p == nil || p.config.Options.PCS == nil || p.config.Options.PCS.Flavor != "pcs-extended19" {
-		return false
-	}
-	sel := p.config.Options.PCS
-	if sel.ProjectCode != "QAAa" {
-		return false
-	}
-	switch sel.Release {
-	case "4010", "4011":
-		return true
-	case "9011":
-		return sel.Choice == "legacy19"
-	default:
-		return false
-	}
 }
 
 // rawDocumentWindow is the most admitted records an instance retains. The

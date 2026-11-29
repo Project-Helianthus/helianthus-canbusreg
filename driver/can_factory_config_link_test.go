@@ -13,7 +13,6 @@ import (
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 
 	canbusreg "github.com/Project-Helianthus/helianthus-canbusreg"
-	"github.com/Project-Helianthus/helianthus-canbusreg/driver/replay"
 	"github.com/Project-Helianthus/helianthus-canbusreg/driver/rows/pcs"
 )
 
@@ -319,15 +318,12 @@ func TestStopBeforeStartDoesNotCacheTheClose(t *testing.T) {
 
 func TestStopReturnsUnconfirmedWhileSubmitStaysBlocked(t *testing.T) {
 	gate := &gatedWriter{entered: make(chan struct{}), release: make(chan struct{})}
+	recv := newOwnedFrameReceiver(t)
 	factory, err := NewFactoryWithSource(func(name string) (receiver.Receiver, error) {
 		if name != "can0" {
 			return nil, errors.New("no recorded frames")
 		}
-		src, err := replay.Open(replay.Script{Name: "can0", Interface: "can0", Index: 1})
-		if err != nil {
-			return nil, err
-		}
-		return &blockingReceiver{Receiver: src, gatedWriter: gate}, nil
+		return &blockingReceiver{Receiver: recv, gatedWriter: gate}, nil
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -347,7 +343,8 @@ func TestStopReturnsUnconfirmedWhileSubmitStaysBlocked(t *testing.T) {
 	}
 	inst := built.(*instance)
 	reg := &memRegistry{}
-	if err := inst.Start(context.Background(), nativeSession{feedSession: feedSession{}, reg: reg}); err != nil {
+	pub := &recordingPublisher{}
+	if err := inst.Start(context.Background(), nativeSession{feedSession: feedSession{pub: pub}, reg: reg}); err != nil {
 		t.Fatal(err)
 	}
 	defer func() {
@@ -386,6 +383,29 @@ func TestStopReturnsUnconfirmedWhileSubmitStaysBlocked(t *testing.T) {
 	if closedDuring {
 		t.Fatal("receiver closed while submit stayed blocked")
 	}
+	if len(pub.snapshot()) != 0 {
+		t.Fatal("published before the owned frame")
+	}
+	// The first receive returns this frame even though Stop already cancelled
+	// the receive context, so an unfenced instance would still publish it.
+	recv.push(1, 0x313, false, 0x14, 0xBE, 0xFF, 0xF6, 0xFF, 0xF6, 0x55, 0x63)
+	select {
+	case <-inst.done:
+	case <-time.After(2 * time.Second):
+		if n := len(pub.snapshot()); n != 0 {
+			t.Fatalf("owned soc frame published %d batches after stop", n)
+		}
+		t.Fatal("receive context stayed live after the unconfirmed stop")
+	}
+	if n := len(pub.snapshot()); n != 0 {
+		t.Fatalf("owned soc frame published %d batches after stop", n)
+	}
+	gate.mu.Lock()
+	closedDuring = gate.closed
+	gate.mu.Unlock()
+	if closedDuring {
+		t.Fatal("receiver closed while submit stayed blocked")
+	}
 	close(gate.release)
 	// The receiver closes after Submit returns. A second Stop is not what
 	// closes it: that call would hide a receiver left open.
@@ -407,6 +427,47 @@ func TestStopReturnsUnconfirmedWhileSubmitStaysBlocked(t *testing.T) {
 	if !rep.Confirmed || rep.Err != nil {
 		t.Fatalf("stop after submit %+v", rep)
 	}
+}
+
+// ownedFrameReceiver delivers one pushed frame before it observes the receive
+// context. That first call blocks until the frame arrives, including after
+// Stop has cancelled the context, so the frame still reaches the instance.
+// Close unblocks the first call. The following call reports the context.
+type ownedFrameReceiver struct {
+	*fakeReceiver
+	stop chan struct{}
+	once sync.Once
+	mu   sync.Mutex
+	took bool
+}
+
+func newOwnedFrameReceiver(t *testing.T) *ownedFrameReceiver {
+	t.Helper()
+	return &ownedFrameReceiver{fakeReceiver: newFakeReceiver(t, "can0", 1), stop: make(chan struct{})}
+}
+
+func (r *ownedFrameReceiver) Close() error {
+	r.once.Do(func() { close(r.stop) })
+	return r.fakeReceiver.Close()
+}
+
+func (r *ownedFrameReceiver) Receive(ctx context.Context) (receiver.Record, error) {
+	r.mu.Lock()
+	first := !r.took
+	if first {
+		r.took = true
+	}
+	r.mu.Unlock()
+	if first {
+		select {
+		case rec := <-r.records:
+			return rec, nil
+		case <-r.stop:
+			return receiver.Record{}, errors.New("closed")
+		}
+	}
+	<-ctx.Done()
+	return receiver.Record{}, ctx.Err()
 }
 
 // heldReceiver keeps Receive blocked after Close until release is closed, so

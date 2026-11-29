@@ -503,6 +503,91 @@ func TestStopDrainsWriterSubmit(t *testing.T) {
 	}
 }
 
+// deadlineCloseWriter returns context.DeadlineExceeded from its first Close
+// and nil from a later one. Stop must keep the first error.
+type deadlineCloseWriter struct {
+	mu      sync.Mutex
+	closes  int
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (w *deadlineCloseWriter) Submit(canbus.Frame) (periodic.Submission, error) {
+	return periodic.Submission{Accepted: true}, nil
+}
+
+func (w *deadlineCloseWriter) Close() error {
+	w.mu.Lock()
+	w.closes++
+	n := w.closes
+	w.mu.Unlock()
+	if n == 1 {
+		close(w.entered)
+		<-w.release
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
+func TestStopKeepsWriterCloseErrorMatchingTheDeadline(t *testing.T) {
+	writer := &deadlineCloseWriter{entered: make(chan struct{}), release: make(chan struct{})}
+	factory, err := NewFactoryWithSource(func(name string) (receiver.Receiver, error) {
+		if name != "can0" {
+			return nil, fmt.Errorf("no recorded frames for %s", name)
+		}
+		return replay.Open(replay.Script{Name: "can0", Interface: "can0", Index: 1})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	factory.write = func(string) (periodic.Sender, error) { return writer, nil }
+	sel := standardPCS()
+	body, err := marshalProject(Options{Profile: ProfilePCS, CacheAge: time.Second, PCS: &sel})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plans, err := factory.Plan(config("pcs-stop-close-error", `{"interface":"can0"}`, string(body)))
+	if err != nil || len(plans) != 1 {
+		t.Fatalf("plan: %v %v", plans, err)
+	}
+	built, err := factory.Construct(context.Background(), plans[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst := built.(*instance)
+	defer func() {
+		select {
+		case <-writer.release:
+		default:
+			close(writer.release)
+		}
+		inst.Stop(context.Background())
+	}()
+	if err := inst.Start(context.Background(), nativeSession{feedSession: feedSession{}, reg: &memRegistry{}}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	go func() { _ = inst.Stop(ctx) }()
+	select {
+	case <-writer.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("close did not start")
+	}
+	<-ctx.Done()
+	close(writer.release)
+	rep := inst.Stop(context.Background())
+	if rep.Confirmed || !errors.Is(rep.Err, context.DeadlineExceeded) {
+		t.Fatalf("report %+v", rep)
+	}
+	writer.mu.Lock()
+	closes := writer.closes
+	writer.mu.Unlock()
+	if closes != 1 {
+		t.Fatalf("close calls %d", closes)
+	}
+}
+
 func TestLinkFineCapacityPublishesCharge(t *testing.T) {
 	entry := moduleEntry(2, "02", "QAAA", "0006", "")
 	payload := mustHex(t, "e803190007095802")
@@ -1159,26 +1244,23 @@ func nativeSpelling(t *testing.T, rows map[string]roweval.Evaluation, local stri
 }
 
 func TestLegacyIdentitiesSubmitTheOtherExtendedWrites(t *testing.T) {
-	// QAAa4010, QAAa4011 and the legacy contract of QAAa9011 submit stack
-	// state, secondary quantity and update coordination. Parameter 0 is
-	// present. The release-11 contract of QAAa9011 submits nothing. An
-	// omitted setter submits nothing.
+	// The registered change is the extended clock. QAAa4010, QAAa4011 and the
+	// legacy contract of QAAa9011 do not submit stack state, secondary quantity
+	// or update coordination. Parameter 0 is present, so this is not a missing
+	// field. The release-11 contract of QAAa9011 submits nothing either. The
+	// clock on QAAa4010 still submits.
 	rows := map[uint32]string{}
 	for _, row := range pcs.ExtendedCommands() {
 		rows[row.Identifier] = row.ID
 	}
-	update, stack, secondary := rows[0x191EDFF2], rows[0x191ADFF2], rows[0x191CDFF2]
-	if update == "" || stack == "" || secondary == "" {
+	update, stack, secondary, clock := rows[0x191EDFF2], rows[0x191ADFF2], rows[0x191CDFF2], rows[0x190BDFF2]
+	if update == "" || stack == "" || secondary == "" || clock == "" {
 		t.Fatal("extended rows were not registered")
 	}
-	calls := []struct {
-		name, body string
-		id         uint32
-		payload    string
-	}{
-		{update, `{"contract":"legacy-extended-19","parameter":0}`, 0x191EDFF2, "0000000000000000"},
-		{stack, `{"contract":"legacy-extended-19","current_code":1,"state_of_charge":2}`, 0x191ADFF2, "0000010002000000"},
-		{secondary, `{"contract":"legacy-extended-19","percentage":3,"byte_four":4}`, 0x191CDFF2, "0000030004000000"},
+	calls := []struct{ name, body string }{
+		{update, `{"contract":"legacy-extended-19","parameter":0}`},
+		{stack, `{"contract":"legacy-extended-19","current_code":1,"state_of_charge":2}`},
+		{secondary, `{"contract":"legacy-extended-19","percentage":3,"byte_four":4}`},
 	}
 	for _, id := range []struct{ key, project, release, choice string }{
 		{"pcs-legacy-write-first", "QAAa", "4010", ""},
@@ -1193,22 +1275,24 @@ func TestLegacyIdentitiesSubmitTheOtherExtendedWrites(t *testing.T) {
 			t.Fatalf("%s omitted parameter err=%v sent=%d", id.key, err, len(rec.sent()))
 		}
 		for _, call := range calls {
-			if _, err := reg.call(call.name, []byte(call.body)); err != nil {
-				t.Fatalf("%s %s: %v", id.key, call.name, err)
+			if _, err := reg.call(call.name, []byte(call.body)); !errors.Is(err, errExtendedSelection) || len(rec.sent()) != 0 {
+				t.Fatalf("%s %s err=%v sent=%d", id.key, call.name, err, len(rec.sent()))
 			}
 		}
-		sent := rec.sent()
-		if len(sent) != len(calls) {
-			t.Fatalf("%s submitted %d", id.key, len(sent))
-		}
-		for n, call := range calls {
-			assertFrame(t, sent[n], true, call.id, call.payload)
-		}
 	}
+	sel := standardPCS()
+	sel.Flavor = "pcs-extended19"
+	sel.ProjectCode, sel.Release = "QAAa", "4010"
+	_, reg, rec := startRecordingPCS(t, "pcs-legacy-write-clock", sel)
+	stated := []byte(`{"contract":"legacy-extended-19","year":26,"month":11,"day":26,"hour":13,"minute":45,"second":30}`)
+	if _, err := reg.call(clock, stated); err != nil || len(rec.sent()) != 1 {
+		t.Fatalf("clock err=%v sent=%d", err, len(rec.sent()))
+	}
+	assertFrame(t, rec.sent()[0], true, 0x190BDFF2, "1a0b1a0d2d1e0000")
 	refused := standardPCS()
 	refused.Flavor = "pcs-extended19"
 	refused.ProjectCode, refused.Release, refused.Choice = "QAAa", "9011", "release11"
-	_, reg, rec := startRecordingPCS(t, "pcs-legacy-write-release", refused)
+	_, reg, rec = startRecordingPCS(t, "pcs-legacy-write-release", refused)
 	if _, err := reg.call(update, []byte(`{"contract":"legacy-extended-19","parameter":0}`)); !errors.Is(err, errExtendedSelection) || len(rec.sent()) != 0 {
 		t.Fatalf("release contract err=%v sent=%d", err, len(rec.sent()))
 	}

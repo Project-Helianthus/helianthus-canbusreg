@@ -778,9 +778,10 @@ func (p *Path) invokeExtended(id uint32, args commandArguments) ([]byte, error) 
 	if _, ok := p.extendedContract(); !ok {
 		return nil, errExtendedSelection
 	}
-	// The time method is the resolved pcs-extended19 admission. The other
-	// extended writes stay with the legacy identities.
-	if id != 0x190BDFF2 && !p.legacyExtendedIdentity() {
+	// The registered admission is the extended time method. Stack-state,
+	// secondary-quantity and update-coordination are not that clock change,
+	// on a legacy identity or any other selection.
+	if id != 0x190BDFF2 {
 		return nil, errExtendedSelection
 	}
 	contract := pcs.ExtendedContract(args.Contract)
@@ -788,32 +789,11 @@ func (p *Path) invokeExtended(id uint32, args commandArguments) ([]byte, error) 
 	if err != nil {
 		return nil, err
 	}
-	switch id {
-	case 0x190BDFF2:
-		// An omitted field is not numeric zero. Year offset zero encodes year 2000.
-		if args.Year == nil || args.Month == nil || args.Day == nil || args.Hour == nil || args.Minute == nil || args.Second == nil {
-			return nil, errors.New("extended time requires year, month, day, hour, minute and second")
-		}
-		err = p.SendPCSExtendedTime(contract, pcs.ExtendedTimeInput{YearOffset: year, Month: byteOf(args.Month), Day: byteOf(args.Day), Hour: byteOf(args.Hour), Minute: byteOf(args.Minute), Second: byteOf(args.Second)})
-	case 0x191ADFF2:
-		if args.CurrentCode == nil || args.StateOfCharge == nil {
-			return nil, errors.New("stack state requires current_code and state_of_charge")
-		}
-		err = p.SendPCSStackState(contract, pcs.StackStateInput{CurrentCode: *args.CurrentCode, StateOfCharge: *args.StateOfCharge})
-	case 0x191CDFF2:
-		if args.Percentage == nil || args.ByteFour == nil {
-			return nil, errors.New("secondary quantity requires percentage and byte_four")
-		}
-		err = p.SendPCSSecondaryQuantity(contract, pcs.SecondaryQuantityInput{Percentage: *args.Percentage, ByteFour: *args.ByteFour})
-	case 0x191EDFF2:
-		if args.Parameter == nil {
-			return nil, errors.New("update coordination requires parameter")
-		}
-		err = p.SendPCSUpdateCoordination(contract, pcs.UpdateCoordinationInput{Parameter: *args.Parameter})
-	default:
-		err = fmt.Errorf("identifier %#x has no extended encoder", id)
+	// An omitted field is not numeric zero. Year offset zero encodes year 2000.
+	if args.Year == nil || args.Month == nil || args.Day == nil || args.Hour == nil || args.Minute == nil || args.Second == nil {
+		return nil, errors.New("extended time requires year, month, day, hour, minute and second")
 	}
-	if err != nil {
+	if err = p.SendPCSExtendedTime(contract, pcs.ExtendedTimeInput{YearOffset: year, Month: byteOf(args.Month), Day: byteOf(args.Day), Hour: byteOf(args.Hour), Minute: byteOf(args.Minute), Second: byteOf(args.Second)}); err != nil {
 		return nil, err
 	}
 	return resultOf(periodic.Submission{Accepted: true}, "")

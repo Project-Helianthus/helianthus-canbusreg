@@ -32,7 +32,6 @@ type wholeSessionAcquisition struct {
 type wholeSessionRecord struct {
 	Acquisitions []wholeSessionAcquisition `json:"acquisitions"`
 	Sends        []wholeSessionAcquisition `json:"sends"`
-	Publications map[string]any            `json:"publications"`
 	Withdrawals  map[string]any            `json:"withdrawals"`
 	Outcomes     map[string]any            `json:"outcomes"`
 	Public       map[string]any            `json:"public_outputs"`
@@ -42,6 +41,9 @@ func TestCANWholeSessionOldPath(t *testing.T) {
 	name := os.Getenv("CAN_SESSION_CASE")
 	isLink := name == "link-two-sources"
 	cfg := wholeSessionConfig(t, name)
+	if isLink {
+		cfg = wholeSessionSharedLINK(t, cfg)
+	}
 	var runs [2]wholeSessionRecord
 	for i := range runs {
 		runs[i] = replayWholeSession(t, name, cfg, isLink)
@@ -51,6 +53,27 @@ func TestCANWholeSessionOldPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	fmt.Printf("migration-result=%s\n", a)
+}
+
+func wholeSessionSharedLINK(t *testing.T, cfg gateway.GrowattProjectCANConfig) gateway.GrowattProjectCANConfig {
+	t.Helper()
+	contexts, err := parseGrowattProjectContexts(cfg.Context)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The donor takes a shared selection identity. Preserve each source's
+	// selector and native measurement context.
+	for i := range contexts {
+		contexts[i].Endpoint = "synthetic"
+		contexts[i].Group = contexts[0].Group
+		contexts[i].Slot = contexts[0].Slot
+	}
+	raw, err := json.Marshal(contexts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Context = string(raw)
+	return cfg
 }
 
 func TestCANWholeSessionDonorLINKOperands(t *testing.T) {
@@ -149,8 +172,8 @@ func replayWholeSession(t *testing.T, name string, cfg gateway.GrowattProjectCAN
 	t.Helper()
 	out := wholeSessionRecord{
 		Acquisitions: []wholeSessionAcquisition{}, Sends: []wholeSessionAcquisition{},
-		Publications: map[string]any{}, Withdrawals: map[string]any{},
-		Outcomes: map[string]any{}, Public: map[string]any{},
+		Withdrawals: map[string]any{},
+		Outcomes:    map[string]any{}, Public: map[string]any{},
 	}
 	admission, err := admitGrowattProject(cfg, isLink)
 	if err != nil {
@@ -160,8 +183,8 @@ func replayWholeSession(t *testing.T, name string, cfg gateway.GrowattProjectCAN
 		}
 		t.Fatalf("admit %s: %v", name, err)
 	}
+	out.Outcomes["admission"] = "accepted"
 	if isLink {
-		out.Outcomes["admission"] = "accepted"
 		assertWholeSessionLINKSources(t, admission.selections)
 	}
 	identity := admission.selections[0].SelectionSpecValue().Interface
@@ -186,7 +209,11 @@ func replayWholeSession(t *testing.T, name string, cfg gateway.GrowattProjectCAN
 	})
 	now := feedWholeSession(t, name, recv, provider)
 	snapshot := provider.Snapshot(now)
-	out.Outcomes["receive"] = "accepted"
+	if snapshot.ReceiveError == nil {
+		out.Outcomes["receive"] = "accepted"
+	} else {
+		out.Outcomes["receive"] = snapshot.ReceiveError.Error()
+	}
 	for _, raw := range snapshot.Raw {
 		r := raw.Record
 		frame, err := canbus.DecodeSocketCANRecord(r.Raw)
@@ -199,13 +226,13 @@ func replayWholeSession(t *testing.T, name string, cfg gateway.GrowattProjectCAN
 		})
 	}
 	for _, p := range snapshot.Providers {
-		out.Public[wholeSessionProviderKey(p.Selection)] = wholeSessionFields(p.Current)
+		out.Public[wholeSessionProviderKey(p.Selection)] = p.Current
 	}
 	if err := provider.Stop(); err != nil {
 		t.Fatal(err)
 	}
 	for _, p := range provider.Snapshot(now).Providers {
-		out.Withdrawals[wholeSessionProviderKey(p.Selection)] = map[string]any{"state": p.State, "current": wholeSessionFields(p.Current), "last_good": wholeSessionFields(p.LastGood)}
+		out.Withdrawals[wholeSessionProviderKey(p.Selection)] = p.Current
 	}
 	return out
 }
@@ -302,15 +329,4 @@ func feedWholeSession(t *testing.T, name string, recv *cx22Receiver, provider *g
 	}
 	t.Fatalf("missing frame script %q", name)
 	return 0
-}
-
-func wholeSessionFields(fields map[string]canbusreg.NativeField) map[string]canbusreg.NativeField {
-	out := make(map[string]canbusreg.NativeField, len(fields))
-	for name, field := range fields {
-		// The receive offset is recorded separately. Age includes elapsed
-		// process wall time and is outside the session comparison.
-		field.Age = 0
-		out[name] = field
-	}
-	return out
 }

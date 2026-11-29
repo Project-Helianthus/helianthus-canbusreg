@@ -34,10 +34,11 @@ func requireExtendedPCSRoute(s PCSSelection, routeSeen map[string]bool) error {
 // pcs object the decoder merges into the selection. The decoder matches that
 // member without regard to case and writes each object into the same value,
 // so an empty later object leaves earlier route keys in place. A null member
-// clears the selection, and objects after that null are checked on their own.
-// The returned set is the route members still present. Unknown keys stay with
-// the strict options decoder. Omitted keys stay zero.
-// Duplicate, null and mistyped values of these three are refused;
+// clears the selection, so those route members are no longer present. Naming
+// one of them again after the null is still a duplicate: the decoder would
+// otherwise keep the last source. The returned set is the route members still
+// present. Unknown keys stay with the strict options decoder. Omitted keys
+// stay zero. Duplicate, null and mistyped values of these three are refused;
 // other pcs members keep the decoder's own handling.
 func validatePCSRouteMembers(raw json.RawMessage) (map[string]bool, error) {
 	dec := json.NewDecoder(bytes.NewReader(bytes.TrimSpace(raw)))
@@ -50,6 +51,7 @@ func validatePCSRouteMembers(raw json.RawMessage) (map[string]bool, error) {
 		return nil, nil
 	}
 	seen := map[string]bool{}
+	cleared := map[string]bool{}
 	for dec.More() {
 		keyTok, err := dec.Token()
 		if err != nil {
@@ -68,17 +70,20 @@ func validatePCSRouteMembers(raw json.RawMessage) (map[string]bool, error) {
 		}
 		trimmed := bytes.TrimSpace(value)
 		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+			for name := range seen {
+				cleared[name] = true
+			}
 			seen = map[string]bool{}
 			continue
 		}
-		if err := validatePCSRouteObject(trimmed, seen); err != nil {
+		if err := validatePCSRouteObject(trimmed, seen, cleared); err != nil {
 			return nil, err
 		}
 	}
 	return seen, nil
 }
 
-func validatePCSRouteObject(raw json.RawMessage, seen map[string]bool) error {
+func validatePCSRouteObject(raw json.RawMessage, seen, cleared map[string]bool) error {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	tok, err := dec.Token()
 	if err != nil {
@@ -105,7 +110,7 @@ func validatePCSRouteObject(raw json.RawMessage, seen map[string]bool) error {
 		if !route {
 			continue
 		}
-		if seen[name] {
+		if seen[name] || cleared[name] {
 			return fmt.Errorf("options: pcs.%s is duplicated", name)
 		}
 		seen[name] = true

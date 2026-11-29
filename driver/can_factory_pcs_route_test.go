@@ -40,6 +40,14 @@ func pcsMerged(fragment, later string) string {
 	return strings.Replace(pcsWithRoute(fragment), `,"context":`, `,"PCS":`+later+`,"context":`, 1)
 }
 
+// pcsNullThenComplete places a null PCS member between two pcs objects.
+// The decoder clears the selection on that null and keeps the later object,
+// so a different source there plans when the earlier source is forgotten.
+func pcsNullThenComplete(fragment, source string) string {
+	later := strings.Replace(pcsSelectionJSON, `"epoch":4`, `"source":`+source+`,"route_set":true,"destination":242,"epoch":4`, 1)
+	return strings.Replace(pcsWithRoute(fragment), `,"context":`, `,"PCS":null,"pcs":`+later+`,"context":`, 1)
+}
+
 func planRoute(t *testing.T, key string, sel PCSSelection) *instance {
 	t.Helper()
 	raw, err := marshalProject(Options{Profile: ProfilePCS, CacheAge: time.Second, PCS: &sel})
@@ -60,9 +68,12 @@ func refuseRoute(t *testing.T, options, needle string) {
 // later empty PCS object is the only one checked: the decoder merges both, so
 // source 2 then Source 3 stays 3. A case alias carried only by the later
 // object is accepted for the same reason. Null is accepted if the decoder's
-// zero is kept. A mistyped value or a value outside 0..255 is accepted if the
-// integer or boolean conversion is skipped. Swapping destination and source
-// passes the selection check only when NewPCSSelection drops one of them.
+// zero is kept. A pcs object, then a null PCS member, then a second complete
+// pcs object is accepted if that null forgets the earlier source: the decoder
+// keeps the later source. A mistyped value or a value outside 0..255 is
+// accepted if the integer or boolean conversion is skipped. Swapping
+// destination and source passes the selection check only when
+// NewPCSSelection drops one of them.
 func TestExtendedPCSRouteMembersAreStrict(t *testing.T) {
 	cfg, err := parseOptions(t, pcsWithRoute(`"route_set":true,"destination":242,"source":2`))
 	if err != nil {
@@ -106,6 +117,7 @@ func TestExtendedPCSRouteMembersAreStrict(t *testing.T) {
 		{pcsWithRoute(`"route_set":true,"destination":242,"source":2,"Source":3`), "pcs.source is duplicated"},
 		{pcsMerged(`"route_set":true,"destination":242,"source":2,"Source":3`, `{}`), "pcs.source is duplicated"},
 		{pcsMerged(`"route_set":true,"destination":242,"source":2`, `{"Source":3}`), "pcs.source is duplicated"},
+		{pcsNullThenComplete(`"route_set":true,"destination":242,"source":2`, "3"), "pcs.source is duplicated"},
 		{pcsWithRoute(`"route_set":true,"destination":242,"Destination":1,"source":2`), "pcs.destination is duplicated"},
 		{pcsWithRoute(`"route_set":true,"Route_Set":false,"destination":242,"source":2`), "pcs.route_set is duplicated"},
 		{pcsWithRoute(`"route_set":true,"destination":242,"source":null`), "pcs.source is null"},

@@ -778,4 +778,22 @@ func TestRegisteredExtendedTimeFollowsTheStatedContract(t *testing.T) {
 	}
 	assertFrame(t, sent[3], true, 0x191ADFF2, "0000010002000000")
 	assertFrame(t, sent[4], true, 0x191CDFF2, "0000030004000000")
+	// An omitted clock field submits nothing. An absent year is not offset zero.
+	before := len(rec.sent())
+	full := map[string]any{"contract": "legacy-extended-19", "year": 26, "month": 11, "day": 26, "hour": 13, "minute": 45, "second": 30}
+	for _, omit := range []string{"year", "month", "day", "hour", "minute", "second"} {
+		body := map[string]any{}
+		for key, value := range full {
+			if key != omit {
+				body[key] = value
+			}
+		}
+		raw, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := reg.call(method, raw); err == nil || len(rec.sent()) != before {
+			t.Fatalf("omitted %s err=%v sent=%d", omit, err, len(rec.sent()))
+		}
+	}
 }

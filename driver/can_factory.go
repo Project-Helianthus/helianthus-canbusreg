@@ -133,12 +133,18 @@ type instance struct {
 	// sender borrowed from the receiver is not closed here.
 	send      *Path
 	ownsSend  bool
-	closeSend func() error
-	// stopWait is closed when the first Stop has finished. A later Stop waits
-	// on it and returns that same report, so it cannot confirm while Submit
-	// is still inside the receiver or before that receiver closes.
-	stopWait   chan struct{}
-	stopReport semdriver.CloseReport
+	closeSend func(context.Context) error
+	// stopWait is closed when the Stop that owns shutdown returns. A later
+	// Stop waits on it. stopSettled is set only after that close finishes, so
+	// a deadline that expires while Submit or the receive loop is still
+	// running is not replayed as the final report. stopping makes the
+	// namespace answer unavailable from the moment that close begins. A Stop
+	// before Start records none of this.
+	stopWait    chan struct{}
+	stopSettled bool
+	stopReport  semdriver.CloseReport
+	stopErr     error
+	stopping    bool
 	// suppressRaw drops raw retention while the receive loop is running and
 	// raw.documents is not registered. While it is registered, a PCS or LINK
 	// instance keeps at most rawDocumentWindow records that belong to its
@@ -228,7 +234,7 @@ func (i *instance) Start(ctx context.Context, session semdriver.Session) error {
 			path.Stop()
 		}
 		if i.closeSend != nil {
-			_ = i.closeSend()
+			_ = i.closeSend(context.Background())
 			i.closeSend = nil
 		}
 		_ = recv.Close()
@@ -262,9 +268,8 @@ func (i *instance) openProjectSend(identity canbus.InterfaceIdentity, recv recei
 		if err != nil {
 			return nil, false, err
 		}
-		i.closeSend = func() error {
-			gate.finish()
-			return nil
+		i.closeSend = func(ctx context.Context) error {
+			return gate.finish(ctx)
 		}
 		return path, true, nil
 	}
@@ -282,8 +287,10 @@ func (i *instance) openProjectSend(identity canbus.InterfaceIdentity, recv recei
 		return nil, false, err
 	}
 	if c, ok := sender.(interface{ Close() error }); ok {
-		i.closeSend = func() error {
-			gate.finish()
+		i.closeSend = func(ctx context.Context) error {
+			if err := gate.finish(ctx); err != nil {
+				return err
+			}
 			return c.Close()
 		}
 	}
@@ -311,11 +318,29 @@ func (g *submitGate) Submit(frame canbus.Frame) (periodic.Submission, error) {
 	return g.inner.Submit(frame)
 }
 
-func (g *submitGate) finish() {
+// finish refuses later Submit calls and waits for one already inside Submit.
+// A cancelled context leaves that call running and returns without closing
+// over it. A Submit that finishes as the deadline expires is waited out.
+func (g *submitGate) finish(ctx context.Context) error {
 	g.mu.Lock()
 	g.shut = true
 	g.mu.Unlock()
-	g.live.Wait()
+	finished := make(chan struct{})
+	go func() {
+		g.live.Wait()
+		close(finished)
+	}()
+	select {
+	case <-finished:
+		return nil
+	case <-ctx.Done():
+		select {
+		case <-finished:
+			return nil
+		default:
+			return ctx.Err()
+		}
+	}
 }
 
 func releaseWriter(sender periodic.Sender) {
@@ -389,11 +414,27 @@ func (i *instance) FenceWithdrawal() {
 }
 
 // Stop ends the receive loop, closes the interface and reports the close.
-// A second call waits for the first and returns that report. It does not
-// confirm while the first call is still inside Submit or before the receiver closes.
-func (i *instance) Stop(ctx context.Context) (report semdriver.CloseReport) {
-	i.mu.Lock()
-	if i.stopWait != nil {
+// A call before Start records nothing, so Start can still open the receiver
+// and the following Stop closes it. The call that owns shutdown does not
+// confirm while Submit is in flight or before the receive loop exits. A
+// deadline that expires first returns an unconfirmed report and leaves that
+// unfinished close for a later Stop. A finished close is what every later
+// Stop returns.
+func (i *instance) Stop(ctx context.Context) semdriver.CloseReport {
+	for {
+		i.mu.Lock()
+		if i.stopSettled {
+			report := i.stopReport
+			i.mu.Unlock()
+			return report
+		}
+		if !i.started && i.stopWait == nil {
+			i.mu.Unlock()
+			return semdriver.CloseReport{Confirmed: true}
+		}
+		if i.stopWait == nil {
+			return i.leadStopLocked(ctx)
+		}
 		wait := i.stopWait
 		i.mu.Unlock()
 		select {
@@ -401,45 +442,99 @@ func (i *instance) Stop(ctx context.Context) (report semdriver.CloseReport) {
 		case <-ctx.Done():
 			return semdriver.CloseReport{Err: ctx.Err()}
 		}
-		i.mu.Lock()
-		report = i.stopReport
-		i.mu.Unlock()
-		return report
 	}
+}
+
+// leadStopLocked owns i.mu. It runs one shutdown attempt and wakes every Stop
+// that waited for it. The attempt is settled only when the close finished.
+func (i *instance) leadStopLocked(ctx context.Context) (report semdriver.CloseReport) {
 	wait := make(chan struct{})
 	i.stopWait = wait
-	cancel, recv, done, path, owns, closeSend := i.cancel, i.recv, i.done, i.send, i.ownsSend, i.closeSend
-	i.cancel, i.recv, i.closeSend = nil, nil, nil
-	if owns {
-		i.send, i.ownsSend = nil, false
-	}
+	i.stopping = true
 	i.mu.Unlock()
+	var settled bool
 	defer func() {
 		namespaceBooks.Delete(i)
 		greeHolds.Delete(i)
 		i.mu.Lock()
-		i.stopReport = report
+		if settled {
+			i.stopSettled = true
+			i.stopReport = report
+		}
+		i.stopWait = nil
 		i.mu.Unlock()
 		close(wait)
 	}()
+	report, settled = i.drainStop(ctx)
+	return report
+}
+
+// drainStop stops publication, waits for an in-flight Submit, closes the
+// receiver and waits for the receive loop. A deadline that expires while
+// Submit or the loop is still running returns an unconfirmed report and
+// leaves the remaining work in place.
+func (i *instance) drainStop(ctx context.Context) (semdriver.CloseReport, bool) {
+	i.mu.Lock()
+	path, owns, closeSend := i.send, i.ownsSend, i.closeSend
+	if owns {
+		i.send, i.ownsSend = nil, false
+	}
+	i.mu.Unlock()
 	if owns && path != nil {
 		path.Stop()
 	}
-	var err error
 	if closeSend != nil {
-		err = closeSend()
+		err := closeSend(ctx)
+		if err != nil && errors.Is(err, ctx.Err()) {
+			return semdriver.CloseReport{Err: err}, false
+		}
+		i.noteStopErr(err)
+		i.mu.Lock()
+		i.closeSend = nil
+		i.mu.Unlock()
 	}
-	if recv == nil {
-		return semdriver.CloseReport{Confirmed: err == nil, Err: err}
+	i.mu.Lock()
+	recv, cancel, done := i.recv, i.cancel, i.done
+	i.mu.Unlock()
+	if recv != nil {
+		if cancel != nil {
+			cancel()
+		}
+		i.noteStopErr(recv.Close())
+		i.mu.Lock()
+		i.recv, i.cancel = nil, nil
+		i.mu.Unlock()
 	}
-	cancel()
-	err = errors.Join(err, recv.Close())
-	select {
-	case <-done:
-	case <-ctx.Done():
-		return semdriver.CloseReport{Err: errors.Join(err, ctx.Err())}
+	if done != nil {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			select {
+			case <-done:
+			default:
+				i.mu.Lock()
+				err := errors.Join(i.stopErr, ctx.Err())
+				i.mu.Unlock()
+				return semdriver.CloseReport{Err: err}, false
+			}
+		}
+		i.mu.Lock()
+		i.done = nil
+		i.mu.Unlock()
 	}
-	return semdriver.CloseReport{Confirmed: err == nil, Err: err}
+	i.mu.Lock()
+	err := i.stopErr
+	i.mu.Unlock()
+	return semdriver.CloseReport{Confirmed: err == nil, Err: err}, true
+}
+
+func (i *instance) noteStopErr(err error) {
+	if err == nil {
+		return
+	}
+	i.mu.Lock()
+	i.stopErr = errors.Join(i.stopErr, err)
+	i.mu.Unlock()
 }
 
 func (b *nsBook) invoke(ctx context.Context, name string, arg []byte) ([]byte, error) {

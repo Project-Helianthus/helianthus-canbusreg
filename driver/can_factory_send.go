@@ -785,6 +785,10 @@ func (p *Path) invokeExtended(id uint32, args commandArguments) ([]byte, error) 
 	}
 	switch id {
 	case 0x190BDFF2:
+		// An omitted field is not numeric zero. Year offset zero encodes year 2000.
+		if args.Year == nil || args.Month == nil || args.Day == nil || args.Hour == nil || args.Minute == nil || args.Second == nil {
+			return nil, errors.New("extended time requires year, month, day, hour, minute and second")
+		}
 		err = p.SendPCSExtendedTime(contract, pcs.ExtendedTimeInput{YearOffset: year, Month: byteOf(args.Month), Day: byteOf(args.Day), Hour: byteOf(args.Hour), Minute: byteOf(args.Minute), Second: byteOf(args.Second)})
 	case 0x191ADFF2:
 		if args.CurrentCode == nil || args.StateOfCharge == nil {

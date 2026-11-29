@@ -1,13 +1,20 @@
 package driver
 
 import (
+	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/Project-Helianthus/helianthus-canbus"
+	"github.com/Project-Helianthus/helianthus-canbus/receiver"
+	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 
 	canbusreg "github.com/Project-Helianthus/helianthus-canbusreg"
+	"github.com/Project-Helianthus/helianthus-canbusreg/driver/replay"
+	"github.com/Project-Helianthus/helianthus-canbusreg/driver/rows/pcs"
 )
 
 func linkIdentity(t *testing.T) canbus.InterfaceIdentity {
@@ -284,5 +291,166 @@ func TestLINKDirectionAndFlavorUnresolved(t *testing.T) {
 		if err != nil || got.Entries[0].Selection.SelectionGroup() != "" {
 			t.Errorf("%s: %v", name, err)
 		}
+	}
+}
+
+func TestStopBeforeStartDoesNotCacheTheClose(t *testing.T) {
+	r := newFakeReceiver(t, "can0", 3)
+	f := factoryWith(r, nil)
+	plans, err := f.Plan(config("stop-before-start", `{"interface":"can0"}`, `{"profile":"growatt-bms-can-common"}`))
+	if err != nil || len(plans) != 1 {
+		t.Fatalf("plan: %v %v", plans, err)
+	}
+	built, err := f.Construct(context.Background(), plans[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst := built.(*instance)
+	if rep := inst.Stop(context.Background()); !rep.Confirmed || rep.Err != nil || r.closes() != 0 {
+		t.Fatalf("stop before start %+v closes %d", rep, r.closes())
+	}
+	if err := inst.Start(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
+	if rep := inst.Stop(context.Background()); !rep.Confirmed || rep.Err != nil || r.closes() != 1 {
+		t.Fatalf("stop after start %+v closes %d", rep, r.closes())
+	}
+}
+
+func TestStopReturnsUnconfirmedWhileSubmitStaysBlocked(t *testing.T) {
+	gate := &gatedWriter{entered: make(chan struct{}), release: make(chan struct{})}
+	factory, err := NewFactoryWithSource(func(name string) (receiver.Receiver, error) {
+		if name != "can0" {
+			return nil, errors.New("no recorded frames")
+		}
+		src, err := replay.Open(replay.Script{Name: "can0", Interface: "can0", Index: 1})
+		if err != nil {
+			return nil, err
+		}
+		return &blockingReceiver{Receiver: src, gatedWriter: gate}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sel := standardPCS()
+	body, err := marshalProject(Options{Profile: ProfilePCS, CacheAge: time.Second, PCS: &sel})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plans, err := factory.Plan(config("pcs-stop-deadline", `{"interface":"can0"}`, string(body)))
+	if err != nil || len(plans) != 1 {
+		t.Fatalf("plan: %v %v", plans, err)
+	}
+	built, err := factory.Construct(context.Background(), plans[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst := built.(*instance)
+	reg := &memRegistry{}
+	if err := inst.Start(context.Background(), nativeSession{feedSession: feedSession{}, reg: reg}); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		select {
+		case <-gate.release:
+		default:
+			close(gate.release)
+		}
+		inst.Stop(context.Background())
+	}()
+	go func() {
+		_, _ = reg.call(pcs.Commands()[0].ID, []byte(`{"year":26,"month":11,"day":26,"hour":13,"minute":45,"second":30}`))
+	}()
+	select {
+	case <-gate.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("submit did not start")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	first := make(chan semdriver.CloseReport, 1)
+	go func() { first <- inst.Stop(ctx) }()
+	var rep semdriver.CloseReport
+	select {
+	case rep = <-first:
+	case <-time.After(2 * time.Second):
+		close(gate.release)
+		t.Fatal("stop did not return while submit stayed blocked")
+	}
+	if rep.Confirmed || !errors.Is(rep.Err, context.DeadlineExceeded) {
+		t.Fatalf("report %+v", rep)
+	}
+	gate.mu.Lock()
+	closedDuring := gate.closed
+	gate.mu.Unlock()
+	if closedDuring {
+		t.Fatal("receiver closed while submit stayed blocked")
+	}
+	close(gate.release)
+	rep = inst.Stop(context.Background())
+	if !rep.Confirmed || rep.Err != nil {
+		t.Fatalf("stop after submit %+v", rep)
+	}
+	gate.mu.Lock()
+	closedBusy := gate.closedBusy
+	closed := gate.closed
+	gate.mu.Unlock()
+	if !closed || closedBusy {
+		t.Fatalf("closed %v overlapped %v", closed, closedBusy)
+	}
+}
+
+// heldReceiver keeps Receive blocked after Close until release is closed, so
+// Stop can time out between the receiver close and the receive loop exit.
+type heldReceiver struct {
+	*fakeReceiver
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (r *heldReceiver) Receive(context.Context) (receiver.Record, error) {
+	close(r.entered)
+	<-r.release
+	return receiver.Record{}, errors.New("released")
+}
+
+func TestLaterStopConfirmsAfterReceiveLoopOutlastsDeadline(t *testing.T) {
+	release := make(chan struct{})
+	var once sync.Once
+	letGo := func() { once.Do(func() { close(release) }) }
+	r := &heldReceiver{fakeReceiver: newFakeReceiver(t, "can0", 3), entered: make(chan struct{}), release: release}
+	f := NewFactory()
+	f.open = func(string) (receiver.Receiver, error) { return r, nil }
+	plans, err := f.Plan(config("stop-loop-deadline", `{"interface":"can0"}`, `{"profile":"growatt-bms-can-common"}`))
+	if err != nil || len(plans) != 1 {
+		t.Fatalf("plan: %v %v", plans, err)
+	}
+	built, err := f.Construct(context.Background(), plans[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst := built.(*instance)
+	defer func() {
+		letGo()
+		inst.Stop(context.Background())
+	}()
+	if err := inst.Start(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-r.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("receive loop did not start")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	rep := inst.Stop(ctx)
+	if rep.Confirmed || !errors.Is(rep.Err, context.DeadlineExceeded) || r.closes() != 1 {
+		t.Fatalf("first stop %+v closes %d", rep, r.closes())
+	}
+	letGo()
+	rep = inst.Stop(context.Background())
+	if !rep.Confirmed || rep.Err != nil || r.closes() != 1 {
+		t.Fatalf("later stop %+v closes %d", rep, r.closes())
 	}
 }

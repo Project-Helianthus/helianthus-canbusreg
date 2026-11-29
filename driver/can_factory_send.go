@@ -449,22 +449,21 @@ func (p *Path) SendSetTemperature(zone semdriver.NodeRef, argument semreg.Quanti
 	return gree.SendTemperature(zone, owner, targets, argument, limits, p.sendGree)
 }
 
-// errGreeSettingObserved marks a submit that already observed the readback.
-// The executor scans len(channel) once when submit returns after the deadline,
-// so the call observes the unbounded waiter instead of that channel.
+// errGreeSettingObserved returns control from the executor after the report
+// queue has already determined the accepted submission's readback outcome.
 var errGreeSettingObserved = errors.New("gree setting readback observed")
 
 // ExecuteGreeSetting submits one addressed setting with the caller's deadline
 // and waits on the report queue installed before any send. The deadline is
 // converted with the transport receive clock. A missing or expired deadline
-// sends nothing. A matching report offered before submit returns is observed
-// even when it did not fit in the waiter channel.
+// sends nothing. A matching report offered before submit returns stays
+// available for readback even if the deadline passes during submit.
 func (p *Path) ExecuteGreeSetting(ctx context.Context, deadline time.Time, class canbusreg.GreeVRFDeviceClass, unit, typ uint8, coordinate, raw uint16) (canbusreg.GreeVRFWriteOutcome, error) {
 	if err := p.greeSettingRefused(unit); err != nil {
 		return canbusreg.GreeVRFWriteOutcome{}, err
 	}
-	reports := p.reports.subscribe()
-	defer p.reports.unsubscribe(reports)
+	sub := p.reports.subscribe()
+	defer p.reports.unsubscribe(sub)
 	call := gree.SettingCall{Setting: p.settingFrom(class, unit, typ, coordinate, raw), Deadline: deadline}
 	var observed canbusreg.GreeVRFWriteOutcome
 	submit := func(callCtx context.Context, cmd canbusreg.GreeVRFCommand) (canbusreg.GreeVRFSubmission, error) {
@@ -473,7 +472,7 @@ func (p *Path) ExecuteGreeSetting(ctx context.Context, deadline time.Time, class
 			return submission, err
 		}
 		var waitErr error
-		observed, waitErr = p.reports.await(ctx, callCtx, reports, call.Setting, submission, receiver.MonotonicAt(deadline))
+		observed, waitErr = p.reports.await(ctx, callCtx, sub, call.Setting, submission, receiver.MonotonicAt(deadline))
 		if waitErr != nil {
 			return submission, waitErr
 		}

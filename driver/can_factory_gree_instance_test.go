@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -554,7 +555,7 @@ func TestIdleGreeReportsDoNotAccumulate(t *testing.T) {
 	inst.send.reports.mu.Lock()
 	retained := 0
 	for _, sub := range inst.send.reports.subs {
-		retained += len(sub.pending) + len(sub.ch)
+		retained += len(sub.queue)
 	}
 	waiters := len(inst.send.reports.subs)
 	inst.send.reports.mu.Unlock()
@@ -827,39 +828,27 @@ func TestSettingReportReachesEveryWaiter(t *testing.T) {
 		t.Fatal(err)
 	}
 	q.offer(settingReport(t, id, greeDataID(32, 0x73), []byte{0, 0xe6, 0}, sendGeneration, time.Millisecond))
-	for _, waiter := range []chan canbusreg.GreeVRFSettingReport{first, second} {
-		select {
-		case got := <-waiter:
-			if got.Point.Key.Unit != 32 || !got.Point.Present {
-				t.Fatalf("report %+v", got.Point.Key)
-			}
-		case <-time.After(time.Second):
+	for _, waiter := range []*reportSub{first, second} {
+		got, ok := q.pop(waiter)
+		if !ok {
 			t.Fatal("waiter did not receive the setting report")
 		}
+		if got.Point.Key.Unit != 32 || !got.Point.Present {
+			t.Fatalf("report %+v", got.Point.Key)
+		}
 	}
-	q.unsubscribe(first)
-	q.unsubscribe(second)
-	deadline := time.Now().Add(time.Second)
-	for {
-		q.mu.Lock()
-		left := len(q.pending)
-		q.mu.Unlock()
-		if left == 0 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("delivered report still queued: %d", left)
-		}
-		time.Sleep(time.Millisecond)
+	if left := len(q.unsubscribe(first)) + len(q.unsubscribe(second)); left != 0 {
+		t.Fatalf("delivered report still queued: %d", left)
 	}
 	for n := 0; n < 20; n++ {
 		q.offer(settingReport(t, id, greeDataID(32, 0x73), []byte{0, 0xe6, 0}, sendGeneration, time.Millisecond))
 	}
 	q.mu.Lock()
-	retained := len(q.pending)
+	retained := len(first.queue) + len(second.queue)
+	waiters := len(q.subs)
 	q.mu.Unlock()
-	if retained != 0 {
-		t.Fatalf("reports retained with no waiter: %d", retained)
+	if waiters != 0 || retained != 0 {
+		t.Fatalf("reports retained with no waiter: %d reports, %d waiters", retained, waiters)
 	}
 }
 
@@ -975,7 +964,7 @@ func TestGreeMatchingReportSurvivesAFullReadback(t *testing.T) {
 	}
 	t.Cleanup(path.Stop)
 	sender.after = func(sub periodic.Submission) {
-		for n := 0; n < reportCapacity; n++ {
+		for n := 0; n < 129; n++ {
 			path.OfferGreeReport(settingReport(t, path.identity, greeDataID(33, 0x73), []byte{0, 0xe6, 0}, sendGeneration, sub.Monotonic+1))
 		}
 		path.OfferGreeReport(settingReport(t, path.identity, greeDataID(32, 0x73), []byte{0, 0xe6, 0}, sendGeneration, sub.Monotonic+1))
@@ -1047,17 +1036,14 @@ func TestGreeReportOfferDoesNotBlockOnASlowSubscriber(t *testing.T) {
 		t.Fatal(err)
 	}
 	q.offer(settingReport(t, id, greeDataID(32, 0x73), []byte{0, 0xe6, 0}, sendGeneration, time.Millisecond))
-	select {
-	case got := <-second:
-		if got.Point.Key.Unit != 32 {
-			t.Fatalf("report %+v", got.Point.Key)
-		}
-	default:
+	got, ok := q.pop(second)
+	if !ok {
 		t.Fatal("a subscriber that has not read blocked delivery to the next subscriber")
 	}
-	select {
-	case <-first:
-	default:
+	if got.Point.Key.Unit != 32 {
+		t.Fatalf("report %+v", got.Point.Key)
+	}
+	if _, ok := q.pop(first); !ok {
 		t.Fatal("the first subscriber did not keep its own copy")
 	}
 }
@@ -1078,12 +1064,137 @@ func TestGreeSettingReportOfferedDuringSubmitSurvivesTheDeadline(t *testing.T) {
 	t.Cleanup(path.Stop)
 	sender.after = func(sub periodic.Submission) {
 		path.OfferGreeReport(settingReport(t, path.identity, greeDataID(32, 0x73), []byte{0, 0xe6, 0}, sendGeneration, sub.Monotonic+1))
+		path.Stop()
 		time.Sleep(250 * time.Millisecond)
 	}
 	deadline := time.Now().Add(80 * time.Millisecond)
 	out, err := path.ExecuteGreeSetting(context.Background(), deadline, canbusreg.GreeVRFIndoorUnit, 32, 0x73, 0, 230)
 	if err != nil || out.Status != canbusreg.GreeVRFReported || out.Report == nil || !time.Now().After(deadline) {
 		t.Fatalf("status %s err %v after deadline %v report %v", out.Status, err, time.Now().After(deadline), out.Report != nil)
+	}
+}
+
+func TestGreeExpiredSettingReturnsWhileReportsKeepArriving(t *testing.T) {
+	sim := periodic.NewSimulated(liveClock().Now)
+	sender := &scriptedSender{inner: sim}
+	id, err := canbus.NewInterfaceIdentity("can0", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path, err := NewPath(InstanceConfig{Interface: "can0", Options: Options{
+		Profile: ProfileGree, Units: GreeUnits{{Anchor: "equip-one", Unit: 32}},
+	}}, id, sender, liveClock())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(path.Stop)
+	q := path.reports
+	const backlog = 256
+	report := settingReport(t, id, greeDataID(33, 0x73), []byte{0, 0xe6, 0}, sendGeneration, time.Millisecond)
+	startTraffic, stopTraffic, trafficDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(trafficDone)
+		select {
+		case <-stopTraffic:
+			return
+		case <-startTraffic:
+		}
+		for {
+			select {
+			case <-stopTraffic:
+				return
+			default:
+			}
+			q.mu.Lock()
+			room := len(q.subs) == 0 || len(q.subs[0].queue) < backlog
+			q.mu.Unlock()
+			if room {
+				path.OfferGreeReport(report)
+			}
+			runtime.Gosched()
+		}
+	}()
+	delayed := settingReport(t, id, greeDataID(32, 0x73), []byte{0, 0xe6, 0}, sendGeneration, time.Millisecond)
+	deadline := time.Now().Add(100 * time.Millisecond)
+	sender.after = func(sub periodic.Submission) {
+		delayed.Evidence.Monotonic = sub.Monotonic + 1
+		delayed.Point.Received = delayed.Evidence.Monotonic
+		time.Sleep(time.Until(deadline) + time.Millisecond)
+		for n := 0; n < backlog; n++ {
+			path.OfferGreeReport(report)
+		}
+		close(startTraffic)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	var offerDelayed sync.Once
+	scanCtx := greeDeadlineScanContext{Context: ctx, check: func() {
+		select {
+		case <-startTraffic:
+			// Simulate a report whose decoding finishes after the final scan starts.
+			offerDelayed.Do(func() { path.OfferGreeReport(delayed) })
+		default:
+		}
+	}}
+	done := make(chan struct{})
+	var out canbusreg.GreeVRFWriteOutcome
+	var callErr error
+	defer func() {
+		cancel()
+		close(stopTraffic)
+		<-trafficDone
+		<-done
+	}()
+	go func() {
+		defer close(done)
+		out, callErr = path.ExecuteGreeSetting(scanCtx, deadline, canbusreg.GreeVRFIndoorUnit, 32, 0x73, 0, 230)
+	}()
+	select {
+	case <-done:
+		if callErr != nil || !out.Submission.Accepted || out.Status != canbusreg.GreeVRFNotReported || out.Report != nil {
+			t.Fatalf("setting outcome %+v, %v", out, callErr)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("setting did not finish while unrelated reports kept arriving")
+	}
+}
+
+type greeDeadlineScanContext struct {
+	context.Context
+	check func()
+}
+
+func (c greeDeadlineScanContext) Err() error {
+	c.check()
+	return c.Context.Err()
+}
+
+func TestGreeWaiterReleasesReports(t *testing.T) {
+	q := newReportQueue()
+	t.Cleanup(q.stop)
+	sub := q.subscribe()
+	id, err := canbus.NewInterfaceIdentity("can0", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	report := settingReport(t, id, greeDataID(32, 0x73), []byte{0, 0xe6, 0}, sendGeneration, time.Millisecond)
+	for n := 0; n < 256; n++ {
+		q.offer(report)
+	}
+	for n := 0; n < 256; n++ {
+		if _, ok := q.pop(sub); !ok {
+			t.Fatalf("missing queued report %d", n)
+		}
+	}
+	q.mu.Lock()
+	retained := len(sub.queue)
+	q.mu.Unlock()
+	if retained != 0 {
+		t.Errorf("drained waiter still holds %d reports", retained)
+	}
+	q.offer(report)
+	q.unsubscribe(sub)
+	if len(q.subs) != 0 || q.subs[:1][0] != nil || len(sub.queue) != 0 {
+		t.Error("unsubscribed waiter or its unread report was retained")
 	}
 }
 

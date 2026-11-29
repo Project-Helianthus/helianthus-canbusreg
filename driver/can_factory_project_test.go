@@ -705,25 +705,21 @@ func TestRejectedFieldKeepsLastReceipt(t *testing.T) {
 }
 
 func TestUnknownExtendedSelectionSubmitsNothing(t *testing.T) {
-	// 0011 leaves the group empty. 0006 is a recognized group and still has no
-	// route on the PCS selection, so neither release may submit.
-	for _, release := range []string{"0011", "0006"} {
-		t.Run(release, func(t *testing.T) {
-			sel := standardPCS()
-			sel.Flavor = "pcs-extended19"
-			sel.Release = release
-			_, reg, rec := startRecordingPCS(t, "pcs-unknown-extended-"+release, sel)
-			extended := pcs.ExtendedCommands()[0].ID
-			if !reg.hasMethod(extended) {
-				t.Fatal("extended command is not registered")
-			}
-			if _, err := reg.call(extended, []byte(`{"contract":"legacy-extended-19","year":26,"month":11,"day":26,"hour":13,"minute":45,"second":30}`)); err == nil {
-				t.Fatal("unconfigured extended selection accepted an extended command")
-			}
-			if len(rec.sent()) != 0 {
-				t.Fatalf("unconfigured extended selection submitted %#v", rec.sent())
-			}
-		})
+	// 0011 leaves the group empty, so the extended command submits nothing.
+	// 0006 resolves a group and carries no route; that release still submits.
+	sel := standardPCS()
+	sel.Flavor = "pcs-extended19"
+	sel.Release = "0011"
+	_, reg, rec := startRecordingPCS(t, "pcs-unknown-extended-0011", sel)
+	extended := pcs.ExtendedCommands()[0].ID
+	if !reg.hasMethod(extended) {
+		t.Fatal("extended command is not registered")
+	}
+	if _, err := reg.call(extended, []byte(`{"contract":"legacy-extended-19","year":26,"month":11,"day":26,"hour":13,"minute":45,"second":30}`)); err == nil {
+		t.Fatal("unconfigured extended selection accepted an extended command")
+	}
+	if len(rec.sent()) != 0 {
+		t.Fatalf("unconfigured extended selection submitted %#v", rec.sent())
 	}
 }
 

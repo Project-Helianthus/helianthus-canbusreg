@@ -17,6 +17,9 @@ import (
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 
 	canbusreg "github.com/Project-Helianthus/helianthus-canbusreg"
+	"github.com/Project-Helianthus/helianthus-canbusreg/driver/replay"
+	"github.com/Project-Helianthus/helianthus-canbusreg/driver/rows/link"
+	"github.com/Project-Helianthus/helianthus-canbusreg/driver/rows/pcs"
 )
 
 type fakeReceiver struct {
@@ -490,5 +493,235 @@ func TestPlanClaimsNothingForAnotherDriversRecord(t *testing.T) {
 	}
 	if _, err := f.Plan(config("b", `{"interface":"can0"}`, `{"profile":"growatt-bms-can-v109"}`)); err == nil {
 		t.Fatal("owned invalid record not reported")
+	}
+}
+
+// blockingReceiver is the opened receiver and the sender. Stop must wait for
+// its Submit before it reports the receiver closed.
+type blockingReceiver struct {
+	receiver.Receiver
+	*gatedWriter
+}
+
+func (r *blockingReceiver) Close() error {
+	return errors.Join(r.gatedWriter.Close(), r.Receiver.Close())
+}
+
+func TestStopWaitsUntilReceiverSubmitReturns(t *testing.T) {
+	gate := &gatedWriter{entered: make(chan struct{}), release: make(chan struct{})}
+	factory, err := NewFactoryWithSource(func(name string) (receiver.Receiver, error) {
+		if name != "can0" {
+			return nil, errors.New("no recorded frames")
+		}
+		src, err := replay.Open(replay.Script{Name: "can0", Interface: "can0", Index: 1})
+		if err != nil {
+			return nil, err
+		}
+		return &blockingReceiver{Receiver: src, gatedWriter: gate}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sel := standardPCS()
+	body, err := marshalProject(Options{Profile: ProfilePCS, CacheAge: time.Second, PCS: &sel})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plans, err := factory.Plan(config("pcs-stop-receiver", `{"interface":"can0"}`, string(body)))
+	if err != nil || len(plans) != 1 {
+		t.Fatalf("plan: %v %v", plans, err)
+	}
+	built, err := factory.Construct(context.Background(), plans[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst := built.(*instance)
+	reg := &memRegistry{}
+	if err := inst.Start(context.Background(), nativeSession{feedSession: feedSession{}, reg: reg}); err != nil {
+		t.Fatal(err)
+	}
+	called := make(chan error, 1)
+	go func() {
+		_, err := reg.call(pcs.Commands()[0].ID, []byte(`{"year":26,"month":11,"day":26,"hour":13,"minute":45,"second":30}`))
+		called <- err
+	}()
+	select {
+	case <-gate.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("submit did not start")
+	}
+	stopped := make(chan semdriver.CloseReport, 1)
+	go func() { stopped <- inst.Stop(context.Background()) }()
+	select {
+	case rep := <-stopped:
+		t.Fatalf("stop returned while submit was in flight: %+v", rep)
+	case <-time.After(150 * time.Millisecond):
+	}
+	gate.mu.Lock()
+	closedEarly := gate.closed
+	gate.mu.Unlock()
+	if closedEarly {
+		t.Fatal("receiver closed during submit")
+	}
+	close(gate.release)
+	var rep semdriver.CloseReport
+	select {
+	case rep = <-stopped:
+	case <-time.After(2 * time.Second):
+		t.Fatal("stop did not return after submit")
+	}
+	if !rep.Confirmed || rep.Err != nil {
+		t.Fatalf("report %+v", rep)
+	}
+	gate.mu.Lock()
+	closedBusy := gate.closedBusy
+	gate.mu.Unlock()
+	if closedBusy {
+		t.Fatal("receiver close overlapped submit")
+	}
+	if err := <-called; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func submitLinkClock(t *testing.T, key, body string) (*recordingSource, error) {
+	t.Helper()
+	entry := moduleEntry(1, "01", "QAAA", "0005", "legacy19")
+	raw, err := marshalProject(Options{Profile: ProfileLINK, CacheAge: time.Second, Sources: []LINKSourceSelection{entry}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := &recordingSource{}
+	factory, err := NewFactoryWithSource(func(name string) (receiver.Receiver, error) {
+		if name != "can0" {
+			return nil, errors.New("no recorded frames")
+		}
+		src, err := replay.Open(replay.Script{Name: "can0", Interface: "can0", Index: 1})
+		if err != nil {
+			return nil, err
+		}
+		rec.Receiver = src
+		return rec, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plans, err := factory.Plan(config(key, `{"interface":"can0"}`, string(raw)))
+	if err != nil || len(plans) != 1 {
+		t.Fatalf("plan: %v %v", plans, err)
+	}
+	built, err := factory.Construct(context.Background(), plans[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst := built.(*instance)
+	reg := &memRegistry{}
+	if err := inst.Start(context.Background(), nativeSession{feedSession: feedSession{}, reg: reg}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { inst.Stop(context.Background()) })
+	_, err = reg.call(link.Commands()[0].ID, []byte(body))
+	return rec, err
+}
+
+func TestEmptyLinkClockSubmitsNothing(t *testing.T) {
+	// Fields are destination, source, year, month, day, hour, minute, second
+	// and extra. Omitting one submits nothing; that catches a check that
+	// drops that field. Destination 0 is present, so a check that treats a
+	// numeric zero as missing fails that case. The complete payload bytes
+	// are distinct, so swapping any two of them fails the frame.
+	fields := []string{"destination", "source", "year", "month", "day", "hour", "minute", "second", "extra"}
+	values := []any{245, 1, 258, 3, 4, 5, 6, 7, 8}
+	rec, err := submitLinkClock(t, "link-clock-empty", "{}")
+	if err == nil || len(rec.sent()) != 0 {
+		t.Fatalf("empty request err=%v sent=%d", err, len(rec.sent()))
+	}
+	for i, field := range fields {
+		body := map[string]any{}
+		for j, name := range fields {
+			if j == i {
+				continue
+			}
+			body[name] = values[j]
+		}
+		raw, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec, err := submitLinkClock(t, "link-clock-omit-"+field, string(raw))
+		if err == nil || len(rec.sent()) != 0 {
+			t.Fatalf("omitted %s err=%v sent=%d", field, err, len(rec.sent()))
+		}
+	}
+	zero := map[string]any{}
+	for j, name := range fields {
+		zero[name] = values[j]
+	}
+	zero["destination"] = 0
+	raw, err := json.Marshal(zero)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, err = submitLinkClock(t, "link-clock-zero-destination", string(raw))
+	if err != nil || len(rec.sent()) != 1 {
+		t.Fatalf("zero destination err=%v sent=%d", err, len(rec.sent()))
+	}
+	assertFrame(t, rec.sent()[0], true, 0x188A0001, "0201030405060708")
+	full := map[string]any{}
+	for j, name := range fields {
+		full[name] = values[j]
+	}
+	raw, err = json.Marshal(full)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, err = submitLinkClock(t, "link-clock-complete", string(raw))
+	if err != nil || len(rec.sent()) != 1 {
+		t.Fatalf("complete clock err=%v sent=%d", err, len(rec.sent()))
+	}
+	assertFrame(t, rec.sent()[0], true, 0x188AF501, "0201030405060708")
+}
+
+func TestRegisteredExtendedTimeFollowsTheStatedContract(t *testing.T) {
+	// Selection fields are flavor pcs-extended19, project QAAA and release
+	// 0006: the group is resolved and the route is unset. Request fields are
+	// contract, year, month, day, hour, minute and second. The first call is
+	// the stated contract and date. The second date uses a distinct byte for
+	// each of those six fields, so swapping two payload bytes fails. A route
+	// requirement rejects the call. Release 0011 still submits nothing.
+	sel := standardPCS()
+	sel.Flavor = "pcs-extended19"
+	sel.Release = "0006"
+	identity, err := canbus.NewInterfaceIdentity("can0", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := NewPCSSelection(identity, sel)
+	if err != nil || parsed.SelectionGroup() == "" || parsed.SelectionSpecValue().RouteSet {
+		t.Fatalf("selection group %q route %v err %v", parsed.SelectionGroup(), parsed.SelectionSpecValue().RouteSet, err)
+	}
+	_, reg, rec := startRecordingPCS(t, "pcs-registered-extended-time", sel)
+	method := pcs.ExtendedCommands()[0].ID
+	stated := []byte(`{"contract":"legacy-extended-19","year":26,"month":11,"day":26,"hour":13,"minute":45,"second":30}`)
+	if _, err := reg.call(method, stated); err != nil {
+		t.Fatal(err)
+	}
+	sent := rec.sent()
+	if len(sent) != 1 {
+		t.Fatalf("submitted %d", len(sent))
+	}
+	assertFrame(t, sent[0], true, 0x190BDFF2, "1a0b1a0d2d1e0000")
+	varied := []byte(`{"contract":"legacy-extended-19","year":1,"month":2,"day":3,"hour":4,"minute":5,"second":6}`)
+	if _, err := reg.call(method, varied); err != nil {
+		t.Fatal(err)
+	}
+	sent = rec.sent()
+	if len(sent) != 2 {
+		t.Fatalf("submitted %d", len(sent))
+	}
+	assertFrame(t, sent[1], true, 0x190BDFF2, "0102030405060000")
+	refused := []byte(`{"contract":"release-11","year":26,"month":11,"day":26,"hour":13,"minute":45,"second":30}`)
+	if _, err := reg.call(method, refused); err == nil || len(rec.sent()) != 2 {
+		t.Fatal("refused contract submitted")
 	}
 }

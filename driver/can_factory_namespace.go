@@ -212,7 +212,7 @@ func (i *instance) observeNamespace(e canbusreg.Evidence) {
 	decoded := reason == "" && len(ev) > 0
 	keep, status := rawAdmission(i.config.Options.Profile, e, decoded)
 	if keep && !i.suppressRaw {
-		b.raw = append(b.raw, rawDocument(e, i.config.Options.Profile == ProfileCommon))
+		b.raw = retainRaw(b.raw, rawDocument(e, i.config.Options.Profile == ProfileCommon))
 	}
 	if decoded {
 		for id, one := range ev {

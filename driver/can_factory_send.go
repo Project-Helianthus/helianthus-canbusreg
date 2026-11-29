@@ -807,6 +807,9 @@ func valueOf(v *uint16) uint16 {
 	return *v
 }
 func (p *Path) invokeLINK(args commandArguments) ([]byte, error) {
+	if args.Destination == nil || args.Source == nil || args.Year == nil || args.Month == nil || args.Day == nil || args.Hour == nil || args.Minute == nil || args.Second == nil || args.Extra == nil {
+		return nil, errors.New("link clock requires destination, source, year, month, day, hour, minute, second and extra")
+	}
 	if err := p.SendLINKClock(link.ClockInput{
 		Destination: byteOf(args.Destination), Source: byteOf(args.Source), Year: args.year16(),
 		Month: byteOf(args.Month), Day: byteOf(args.Day), Hour: byteOf(args.Hour),

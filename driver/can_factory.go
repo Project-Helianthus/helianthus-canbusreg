@@ -128,15 +128,16 @@ type instance struct {
 	err      error
 	// send is the path opened for a PCS or LINK receiver that can submit a
 	// frame. ownsSend is set only for that path, so Stop leaves a path the
-	// caller opened through OpenSend running. closeSend releases a writer
-	// this instance opened; a sender borrowed from the receiver stays with it.
+	// caller opened through OpenSend running. closeSend waits for a Submit
+	// already in flight and then releases a writer this instance opened. A
+	// sender borrowed from the receiver is not closed here.
 	send      *Path
 	ownsSend  bool
 	closeSend func() error
 	// suppressRaw drops raw retention while the receive loop is running and
-	// raw.documents has no reader. A registered reader keeps every admitted
-	// record, including a frame that decodes to no row. A direct observation
-	// before Start still keeps the history a reader holds.
+	// raw.documents is not registered. While it is registered, retention keeps
+	// at most rawDocumentWindow admitted records, including a frame that
+	// decodes to no row. A direct observation before Start uses that window.
 	suppressRaw bool
 }
 
@@ -249,9 +250,14 @@ func (i *instance) openProjectSend(identity canbus.InterfaceIdentity, recv recei
 	}
 	clock := Clock{Now: func() time.Duration { return receiver.MonotonicAt(time.Now()) }}
 	if sender, ok := recv.(periodic.Sender); ok {
-		path, err := NewPath(i.config, identity, sender, clock)
+		gate := &submitGate{inner: sender}
+		path, err := NewPath(i.config, identity, gate, clock)
 		if err != nil {
 			return nil, false, err
+		}
+		i.closeSend = func() error {
+			gate.finish()
+			return nil
 		}
 		return path, true, nil
 	}
@@ -474,11 +480,11 @@ func (p *Path) invokeNamed(ctx context.Context, name string, raw []byte) ([]byte
 	return nil, nil, false
 }
 
-// extendedContract is the legacy extended command contract of a resolved
-// pcs-extended19 selection that also carries a configured route. Flavor alone
-// is not that contract. A release the selection leaves unknown, including
-// QAAA/0011, has an empty group. A recognized release such as QAAA/0006 still
-// has no route on this selection, so it admits no extended command.
+// extendedContract admits the legacy extended command contract of a resolved
+// pcs-extended19 selection. Flavor alone is not that contract. A release the
+// selection leaves unknown, including QAAA/0011, has an empty group and
+// admits no extended command. This selection carries no route, and a route
+// is not required.
 func (p *Path) extendedContract() (pcs.ExtendedContract, bool) {
 	if p == nil || p.config.Options.PCS == nil || p.config.Options.PCS.Flavor != "pcs-extended19" {
 		return "", false
@@ -488,10 +494,27 @@ func (p *Path) extendedContract() (pcs.ExtendedContract, bool) {
 		return "", false
 	}
 	sel, err := NewPCSSelection(id, *p.config.Options.PCS)
-	if err != nil || sel.SelectionGroup() == "" || !sel.SelectionSpecValue().RouteSet {
+	if err != nil || sel.SelectionGroup() == "" {
 		return "", false
 	}
 	return pcs.ContractLegacyExtended19, true
+}
+
+// rawDocumentWindow is the most admitted records an instance retains. The
+// bound is the unread-history limit; it is not a protocol limit. Eight is
+// above the six records the existing readers assert.
+const rawDocumentWindow = 8
+
+// retainRaw keeps at most rawDocumentWindow documents. Once that window is
+// full, the oldest document is dropped in place so the backing array does
+// not grow with the stream.
+func retainRaw(docs []nsRaw, doc nsRaw) []nsRaw {
+	if len(docs) < rawDocumentWindow {
+		return append(docs, doc)
+	}
+	copy(docs, docs[1:])
+	docs[len(docs)-1] = doc
+	return docs
 }
 
 // rawDocumentsBound reports whether this instance registered raw.documents.

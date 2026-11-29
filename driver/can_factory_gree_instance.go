@@ -1,7 +1,6 @@
 package driver
 
 import (
-	"context"
 	"fmt"
 	"maps"
 	"math/big"
@@ -265,6 +264,24 @@ func (h *greeHold) includeRetainedMode(anchor string, family canbusreg.GreeVRFId
 	return append(fresh, mode)
 }
 
+// clearedPowerEvidence is the frame that observed a cleared indoor power bit.
+// An off mode cites that frame. The mode frame does not carry the power state,
+// whichever of the two arrived first.
+func clearedPowerEvidence(seen map[string]greeTouch, anchor string, family canbusreg.GreeVRFIdentifierFamily) (canbusreg.Evidence, bool) {
+	for _, item := range seen {
+		point := item.point
+		if item.anchor != anchor || point.Key.Family != family || point.Key.Type != 0x1f || point.Row.Kind != canbusreg.GreeVRFDictionaryBit || point.Row.Coordinate != 0 || !point.Present {
+			continue
+		}
+		on, ok := point.Value.Bits[0]
+		if !ok || on {
+			return canbusreg.Evidence{}, false
+		}
+		return item.evidence, true
+	}
+	return canbusreg.Evidence{}, false
+}
+
 // clearedPowerCause reports the power frame when this fragment's indoor power
 // bit is present and clear. The mode frame does not carry that state.
 func clearedPowerCause(fresh []greeTouch, evidence canbusreg.Evidence) (canbusreg.Evidence, bool) {
@@ -381,6 +398,16 @@ func greeReadBinding(point canbusreg.GreeVRFTypedPoint) (gree.ReadBinding, bool)
 
 func (i *instance) evaluateGreePoint(out map[string]roweval.Evaluation, item greeTouch, row gree.ReadBinding, anchor string, class canbusreg.GreeVRFDeviceClass, bridge semdriver.BridgeID) {
 	evidence, point := item.evidence, item.point
+	if point.Key.Type == 0x21 && point.Row.Coordinate == 0 && point.Row.Kind == canbusreg.GreeVRFDictionaryByte {
+		h := greeHoldOf(i)
+		h.mu.Lock()
+		cause, off := clearedPowerEvidence(h.seen, anchor, point.Key.Family)
+		h.mu.Unlock()
+		if off {
+			item.hasCause = true
+			item.cause = cause
+		}
+	}
 	eq, err := i.config.Options.Units.Equipment(bridge, i.key, evidence.Interface, anchor, class)
 	if err != nil {
 		return
@@ -780,83 +807,4 @@ func (i *instance) publicationBatchFor(evidence canbusreg.Evidence, facts []semr
 	}
 	batch.BatchDigest = digest
 	return batch, nil
-}
-
-func (p *Path) greeUnitAdmitted(unit byte) error {
-	if p == nil || p.config.Options.Profile != ProfileGree {
-		return nil
-	}
-	if p.unitConfigured(unit) {
-		return nil
-	}
-	return fmt.Errorf("gree unit coordinate %d is not configured", unit)
-}
-
-func (p *Path) greeSettingRefused(unit byte) error {
-	if err := p.callerRefused(); err != nil {
-		return err
-	}
-	return p.greeUnitAdmitted(unit)
-}
-
-func (p *Path) sendConfiguredProperty(property uint8, seed uint32, unit uint8, value uint16) error {
-	if err := p.greeUnitAdmitted(unit); err != nil {
-		return err
-	}
-	return gree.SendProperty(property, seed, unit, value, p.sendGree)
-}
-
-func (p *Path) unitConfigured(unit uint8) bool {
-	for _, one := range p.config.Options.Units {
-		if one.Unit == unit {
-			return true
-		}
-	}
-	return false
-}
-
-// offerGreeReports forwards decoded setting reports from the receive loop.
-// The queue keeps a report only while a setting call is waiting, so a report
-// that arrives during submit is kept and an idle report is not.
-func (i *instance) offerGreeReports(evidence canbusreg.Evidence) {
-	if i == nil || i.config.Options.Profile != ProfileGree {
-		return
-	}
-	reports := canbusreg.DecodeGreeVRFSettingReports(canbusreg.GreeVRFObservation{
-		Generation: sendGeneration, Evidence: evidence,
-	})
-	if len(reports) == 0 {
-		return
-	}
-	i.mu.Lock()
-	path := i.send
-	i.mu.Unlock()
-	for _, report := range reports {
-		if path != nil {
-			path.OfferGreeReport(report)
-		}
-	}
-}
-
-func (p *Path) invokeGreeNamed(ctx context.Context, name string, raw []byte) ([]byte, error, bool) {
-	if p == nil {
-		return nil, nil, false
-	}
-	for _, row := range gree.CommandRows() {
-		if row.Name != name {
-			continue
-		}
-		kind := kindGreeClock
-		switch {
-		case row.Setting != nil && row.SynchronousReadback:
-			kind = kindGreeSetting
-		case row.Setting != nil:
-			kind = kindGreeOnce
-		case row.Property != nil:
-			kind = kindGreeProperty
-		}
-		out, err := p.dispatch(ctx, kind, row, raw)
-		return out, err, true
-	}
-	return nil, nil, false
 }

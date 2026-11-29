@@ -734,10 +734,10 @@ func (p *Path) invokeGreeProperty(row gree.CommandRow, args commandArguments) ([
 	if args.Property != nil && *args.Property != *row.Property {
 		return nil, errors.New("property does not match the registered row")
 	}
-	var value uint16
-	if args.Value != nil {
-		value = *args.Value
+	if args.Value == nil {
+		return nil, errors.New("property requires a value")
 	}
+	value := *args.Value
 	var seed uint32
 	if args.Seed != nil {
 		seed = *args.Seed

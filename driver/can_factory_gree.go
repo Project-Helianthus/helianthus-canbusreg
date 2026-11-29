@@ -1,6 +1,7 @@
 package driver
 
 import (
+	"context"
 	"crypto/sha256"
 	"fmt"
 	"sync"
@@ -185,11 +186,17 @@ func (u GreeUnits) Priority(anchor, zone string) (*int32, bool) {
 	return nil, false
 }
 
-// reportBuffer is the capacity of one waiter's channel. offer delivers into
-// that buffer before it returns. Reports past the buffer stay on that waiter
-// and move onto the channel as it drains, so a full waiter neither blocks
-// another call nor drops a report received while submit is still returning.
+// reportBuffer is the burst of unrelated reports one full readback offers
+// before the matching report. reportSlots is the capacity of that waiter's
+// channel. offer copies a report into the channel before it returns. The
+// setting readback counts len(channel) once when submit returns after the
+// deadline, so a report left only on a side queue is invisible. The capacity
+// therefore holds that whole burst and the matching report together. Reports
+// past the capacity stay on that waiter and move onto the channel as it
+// drains, so a full waiter neither blocks another call nor drops a report.
 const reportBuffer = 64
+
+const reportSlots = reportBuffer * 2
 
 // reportSub is one setting call's copy of the readback stream.
 // pending is that waiter's overflow. pumping is set while a goroutine moves
@@ -218,7 +225,7 @@ func newReportQueue() *reportQueue {
 }
 
 func (q *reportQueue) subscribe() chan canbusreg.GreeVRFSettingReport {
-	sub := &reportSub{ch: make(chan canbusreg.GreeVRFSettingReport, reportBuffer), gone: make(chan struct{})}
+	sub := &reportSub{ch: make(chan canbusreg.GreeVRFSettingReport, reportSlots), gone: make(chan struct{})}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.closed {
@@ -337,4 +344,83 @@ func (q *reportQueue) closeGone(sub *reportSub) {
 	}
 	sub.closed = true
 	close(sub.gone)
+}
+
+func (p *Path) greeUnitAdmitted(unit byte) error {
+	if p == nil || p.config.Options.Profile != ProfileGree {
+		return nil
+	}
+	if p.unitConfigured(unit) {
+		return nil
+	}
+	return fmt.Errorf("gree unit coordinate %d is not configured", unit)
+}
+
+func (p *Path) greeSettingRefused(unit byte) error {
+	if err := p.callerRefused(); err != nil {
+		return err
+	}
+	return p.greeUnitAdmitted(unit)
+}
+
+func (p *Path) sendConfiguredProperty(property uint8, seed uint32, unit uint8, value uint16) error {
+	if err := p.greeUnitAdmitted(unit); err != nil {
+		return err
+	}
+	return gree.SendProperty(property, seed, unit, value, p.sendGree)
+}
+
+func (p *Path) unitConfigured(unit uint8) bool {
+	for _, one := range p.config.Options.Units {
+		if one.Unit == unit {
+			return true
+		}
+	}
+	return false
+}
+
+// offerGreeReports forwards decoded setting reports from the receive loop.
+// The queue keeps a report only while a setting call is waiting, so a report
+// that arrives during submit is kept and an idle report is not.
+func (i *instance) offerGreeReports(evidence canbusreg.Evidence) {
+	if i == nil || i.config.Options.Profile != ProfileGree {
+		return
+	}
+	reports := canbusreg.DecodeGreeVRFSettingReports(canbusreg.GreeVRFObservation{
+		Generation: sendGeneration, Evidence: evidence,
+	})
+	if len(reports) == 0 {
+		return
+	}
+	i.mu.Lock()
+	path := i.send
+	i.mu.Unlock()
+	for _, report := range reports {
+		if path != nil {
+			path.OfferGreeReport(report)
+		}
+	}
+}
+
+func (p *Path) invokeGreeNamed(ctx context.Context, name string, raw []byte) ([]byte, error, bool) {
+	if p == nil {
+		return nil, nil, false
+	}
+	for _, row := range gree.CommandRows() {
+		if row.Name != name {
+			continue
+		}
+		kind := kindGreeClock
+		switch {
+		case row.Setting != nil && row.SynchronousReadback:
+			kind = kindGreeSetting
+		case row.Setting != nil:
+			kind = kindGreeOnce
+		case row.Property != nil:
+			kind = kindGreeProperty
+		}
+		out, err := p.dispatch(ctx, kind, row, raw)
+		return out, err, true
+	}
+	return nil, nil, false
 }

@@ -2,18 +2,6 @@
   "version": 1,
   "violations": [
     {
-      "path": "driver/can_factory_gree_instance.go",
-      "symbol": "<file>",
-      "metric": "functions_per_file",
-      "value": 64
-    },
-    {
-      "path": "driver/can_factory_gree_instance_test.go",
-      "symbol": "<file>",
-      "metric": "functions_per_file",
-      "value": 80
-    },
-    {
       "path": "gree_vrf_map_transform_test.go",
       "symbol": "TestGreeVRFMapTransformsReplayCanonicalVectors",
       "metric": "function_lines",

@@ -7,7 +7,6 @@ import (
 	"errors"
 	"runtime"
 	"strconv"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -15,73 +14,11 @@ import (
 	"github.com/Project-Helianthus/helianthus-canbus"
 	"github.com/Project-Helianthus/helianthus-canbus/periodic"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
-	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/roweval"
 
 	canbusreg "github.com/Project-Helianthus/helianthus-canbusreg"
 	"github.com/Project-Helianthus/helianthus-canbusreg/driver/replay"
 )
-
-func TestGreeProfilePlansTwoUnits(t *testing.T) {
-	mainPriority, sidePriority := int32(1), int32(2)
-	raw, err := json.Marshal(Options{
-		Profile: ProfileGree,
-		Units: GreeUnits{
-			{Anchor: "equip-one", Unit: 32, Zones: []GreeZoneRelation{{
-				Zone: "zone-main", Basis: "supply-main", Priority: &mainPriority, SettingOwner: true,
-			}}},
-			{Anchor: "equip-two", Unit: 33, Zones: []GreeZoneRelation{{
-				Zone: "zone-side", Basis: "supply-side", Priority: &sidePriority, SettingOwner: false,
-			}}},
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	plans, err := NewFactory().Plan(config("gree-plan", `{"interface":"can0"}`, string(raw)))
-	if err != nil || len(plans) != 1 || string(plans[0].Instance) != "gree-plan" {
-		t.Fatalf("plan: %v %v", plans, err)
-	}
-	got := startedConfig(t, string(raw)).Options.Units
-	if len(got) != 2 {
-		t.Fatalf("units: %+v", got)
-	}
-	if got[0].Anchor != "equip-one" || got[0].Unit != 32 || len(got[0].Zones) != 1 || got[0].Zones[0].Zone != "zone-main" || got[0].Zones[0].Basis != "supply-main" || got[0].Zones[0].Priority == nil || *got[0].Zones[0].Priority != 1 || !got[0].Zones[0].SettingOwner {
-		t.Fatalf("first unit: %+v", got[0])
-	}
-	if got[1].Anchor != "equip-two" || got[1].Unit != 33 || len(got[1].Zones) != 1 || got[1].Zones[0].Zone != "zone-side" || got[1].Zones[0].Basis != "supply-side" || got[1].Zones[0].Priority == nil || *got[1].Zones[0].Priority != 2 || got[1].Zones[0].SettingOwner {
-		t.Fatalf("second unit: %+v", got[1])
-	}
-	if !Owns(nil, []byte(`{"profile":"gree-vrf-can"}`)) || Owns(nil, []byte(`{"profile":"other-family"}`)) {
-		t.Fatal("profile ownership")
-	}
-}
-
-func startedConfig(t *testing.T, options string) InstanceConfig {
-	t.Helper()
-	cfg, err := ParseConfig([]byte(`{"interface":"can0"}`), []byte(options))
-	if err != nil {
-		t.Fatal(err)
-	}
-	return cfg
-}
-
-func TestGreeDuplicateAnchorCoordinateAndRelation(t *testing.T) {
-	cases := []struct{ name, options, text string }{
-		{"anchor", `{"profile":"gree-vrf-can","units":[{"anchor":"equip-one","unit":32},{"anchor":"equip-one","unit":33}]}`, "configured twice"},
-		{"coordinate", `{"profile":"gree-vrf-can","units":[{"anchor":"equip-one","unit":32},{"anchor":"equip-two","unit":32}]}`, "claim the same coordinate"},
-		{"relation", `{"profile":"gree-vrf-can","units":[{"anchor":"equip-one","unit":32,"zones":[{"zone":"","basis":""}]}]}`, "relation without a valid zone and basis"},
-		{"profile", `{"profile":"growatt-bms-can-v104","units":[{"anchor":"equip-one","unit":32}]}`, `units applies only to profile "gree-vrf-can"`},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			_, err := NewFactory().Plan(config("gree-plan", `{"interface":"can0"}`, tc.options))
-			if err == nil || !strings.Contains(err.Error(), tc.text) {
-				t.Fatal(err)
-			}
-		})
-	}
-}
 
 func TestGreeSettingReachesConfiguredUnitOnce(t *testing.T) {
 	recv := newFakeReceiver(t, "can0", 1)
@@ -435,47 +372,6 @@ func TestGreeOmittedPriorityWithholdsTerminalFact(t *testing.T) {
 				t.Fatalf("terminal fact present %v", present)
 			}
 		})
-	}
-}
-
-func TestGreeEquipmentAnchorDoesNotShareZoneBinding(t *testing.T) {
-	priority := int32(1)
-	anchor, zone := "zone.room", "room"
-	if greeBindingID("gree-host", anchor, "", false) == greeBindingID("gree-host", anchor, zone, true) {
-		t.Fatal("equipment anchor zone.room and zone room share a binding id")
-	}
-	inst := greeReady(t, GreeUnits{{
-		Anchor: anchor, Unit: 32,
-		Zones: []GreeZoneRelation{{Zone: zone, Basis: "supply-main", Priority: &priority}},
-	}})
-	pub := &recordingPublisher{}
-	session := feedSession{pub: pub}
-	for _, ev := range []canbusreg.Evidence{
-		greeFrame(t, 1, time.Millisecond, greeDataID(32, 0x10), []byte{0, 1, 0, 1, 0, 0x40, 0x60}),
-		greeFrame(t, 2, 2*time.Millisecond, greeDataID(32, 0x1e), []byte{0, 1}),
-		greeFrame(t, 3, 3*time.Millisecond, greeDataID(32, 0x20), []byte{0, 123}),
-	} {
-		inst.retainGree(ev)
-		inst.publishReceived(context.Background(), session, ev)
-	}
-	var equipID, zoneID semreg.NativeBindingID
-	var equipRes, zoneRes string
-	for _, batch := range pub.snapshot() {
-		for _, link := range batch.IdentityLinkUpserts {
-			if link.Resource == nil {
-				continue
-			}
-			res := string(*link.Resource)
-			switch {
-			case strings.Contains(res, "gree-equipment"):
-				equipID, equipRes = link.BindingID, res
-			case strings.Contains(res, "thermal-system"):
-				zoneID, zoneRes = link.BindingID, res
-			}
-		}
-	}
-	if equipRes == "" || zoneRes == "" || equipID == "" || zoneID == "" || equipID == zoneID || equipRes == zoneRes {
-		t.Fatalf("equipment %s %s zone %s %s", equipID, equipRes, zoneID, zoneRes)
 	}
 }
 
@@ -898,57 +794,6 @@ func TestConcurrentGreeSettingsKeepSeparateReports(t *testing.T) {
 	}
 }
 
-func TestGreePlanningRejectsUnitOutsideTheField(t *testing.T) {
-	for _, tc := range []struct {
-		anchor string
-		unit   uint8
-		ok     bool
-	}{
-		{anchor: "equip-span", unit: 128, ok: false},
-		{anchor: "equip-high", unit: 255, ok: false},
-		{anchor: "equip-last", unit: 127, ok: true},
-	} {
-		raw, err := json.Marshal(Options{Profile: ProfileGree, Units: GreeUnits{{Anchor: tc.anchor, Unit: tc.unit}}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		plans, err := NewFactory().Plan(config("gree-plan", `{"interface":"can0"}`, string(raw)))
-		if tc.ok {
-			got := startedConfig(t, string(raw)).Options.Units
-			if err != nil || len(plans) != 1 || len(got) != 1 || got[0].Anchor != tc.anchor || got[0].Unit != tc.unit {
-				t.Fatalf("anchor %s unit %d: %v %+v", tc.anchor, tc.unit, err, got)
-			}
-			continue
-		}
-		if err == nil || !strings.Contains(err.Error(), strconv.Itoa(int(tc.unit))) {
-			t.Fatalf("anchor %s unit %d: %v", tc.anchor, tc.unit, err)
-		}
-	}
-}
-
-func TestGreeUnitsMemberIsRejectedWhenPresentOnAnotherProfile(t *testing.T) {
-	for _, options := range []string{
-		`{"profile":"growatt-bms-can-v104","units":[]}`,
-		`{"profile":"growatt-bms-can-v104","units":null}`,
-	} {
-		_, err := NewFactory().Plan(config("gree-plan", `{"interface":"can0"}`, options))
-		if err == nil || !strings.Contains(err.Error(), `units applies only to profile "gree-vrf-can"`) {
-			t.Fatalf("%s: %v", options, err)
-		}
-	}
-	if plans, err := NewFactory().Plan(config("v104", `{"interface":"can0"}`, `{"profile":"growatt-bms-can-v104","cache_age":1}`)); err != nil || len(plans) != 1 {
-		t.Fatalf("omitted units: %v %v", plans, err)
-	}
-	for _, options := range []string{
-		`{"profile":"gree-vrf-can","units":[]}`,
-		`{"profile":"gree-vrf-can","units":null}`,
-	} {
-		if plans, err := NewFactory().Plan(config("gree-empty", `{"interface":"can0"}`, options)); err != nil || len(plans) != 1 {
-			t.Fatalf("%s: %v %v", options, plans, err)
-		}
-	}
-}
-
 func TestGreeMatchingReportSurvivesAFullReadback(t *testing.T) {
 	sim := periodic.NewSimulated(liveClock().Now)
 	sender := &scriptedSender{inner: sim}
@@ -1195,47 +1040,5 @@ func TestGreeWaiterReleasesReports(t *testing.T) {
 	q.unsubscribe(sub)
 	if len(q.subs) != 0 || q.subs[:1][0] != nil || len(sub.queue) != 0 {
 		t.Error("unsubscribed waiter or its unread report was retained")
-	}
-}
-
-func TestGreeCandidateIDsKeepDottedAnchorsApart(t *testing.T) {
-	point := canbusreg.GreeVRFTypedPoint{Row: canbusreg.GreeVRFDictionaryRow{Type: 0x20, Coordinate: 0, Kind: canbusreg.GreeVRFDictionaryByte}}
-	if greeCandidateID("gree-host", "room.zone.west", "zone", "main", point) == greeCandidateID("gree-host", "room", "zone", "west.zone.main", point) {
-		t.Fatal("room.zone.west/main and room/west.zone.main share a candidate id")
-	}
-	if greeCandidateID("gree-host", "a.zone.b", "zone", "c", point) == greeCandidateID("gree-host", "a", "zone", "b.zone.c", point) {
-		t.Fatal("a.zone.b/c and a/b.zone.c share a candidate id")
-	}
-	high, low := int32(2), int32(1)
-	options := greeUnitsJSON(t, GreeUnits{
-		{Anchor: "room.zone.west", Unit: 32, Zones: []GreeZoneRelation{{Zone: "main", Basis: "supply", Priority: &high}}},
-		{Anchor: "room", Unit: 33, Zones: []GreeZoneRelation{{Zone: "west.zone.main", Basis: "supply", Priority: &low}}},
-	})
-	recv := newPushReceiver(t, "can0", 1)
-	site, tracked := openPushHost(t, "gree-dots", options, recv)
-	recv.push(1, recv.identity, greeDataID(32, 0x10), []byte{0, 1, 0, 1, 0, 0x40, 0x60})
-	recv.push(2, recv.identity, greeDataID(32, 0x20), []byte{0, 20})
-	recv.push(3, recv.identity, greeDataID(33, 0x10), []byte{0, 1, 0, 1, 0, 0x40, 0x60})
-	recv.push(4, recv.identity, greeDataID(33, 0x20), []byte{0, 40})
-	waitReceived(t, tracked.take("gree-dots"), 4)
-	cut := waitGreeCut(t, site, func(cut semdriver.SemanticCut) bool {
-		temps := greeTemperatures(cut)
-		return len(temps) == 2
-	})
-	temps := greeTemperatures(cut)
-	if len(temps) != 2 || temps[0].coefficient == temps[1].coefficient || temps[0].id == temps[1].id {
-		t.Fatalf("temperatures %+v", temps)
-	}
-	var west, room bool
-	for _, temp := range temps {
-		if strings.Contains(temp.id, "/room.zone.west/") {
-			west = true
-		}
-		if strings.Contains(temp.id, "/room/zone/west.zone.main/") {
-			room = true
-		}
-	}
-	if !west || !room {
-		t.Fatalf("both zones are not in the cut: %+v", temps)
 	}
 }

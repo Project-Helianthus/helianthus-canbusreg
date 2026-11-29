@@ -22,54 +22,54 @@ func requireExtendedPCSRoute(s PCSSelection) error {
 	return nil
 }
 
-// validatePCSRouteMembers checks source, destination and route_set on the pcs
-// object. Unknown keys stay with the strict options decoder. Omitted keys stay
-// zero. Duplicate, null and mistyped values of these three are refused; other
-// pcs members keep the decoder's own handling.
+// validatePCSRouteMembers checks source, destination and route_set on every
+// pcs object the decoder merges into the selection. The decoder matches that
+// member without regard to case and writes each object into the same value,
+// so an empty later object leaves earlier route keys in place. A null member
+// clears the selection, and objects after that null are checked on their own.
+// Unknown keys stay with the strict options decoder. Omitted keys stay zero.
+// Duplicate, null and mistyped values of these three are refused;
+// other pcs members keep the decoder's own handling.
 func validatePCSRouteMembers(raw json.RawMessage) error {
-	member, ok := lastMember(raw, "pcs")
-	if !ok {
-		return nil
-	}
-	trimmed := bytes.TrimSpace(member)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return nil
-	}
-	return validatePCSRouteObject(trimmed)
-}
-
-func lastMember(raw json.RawMessage, name string) (json.RawMessage, bool) {
 	dec := json.NewDecoder(bytes.NewReader(bytes.TrimSpace(raw)))
 	tok, err := dec.Token()
 	if err != nil {
-		return nil, false
+		return nil
 	}
 	delim, ok := tok.(json.Delim)
 	if !ok || delim != '{' {
-		return nil, false
+		return nil
 	}
-	var found json.RawMessage
+	seen := map[string]bool{}
 	for dec.More() {
 		keyTok, err := dec.Token()
 		if err != nil {
-			return nil, false
+			return nil
 		}
 		key, ok := keyTok.(string)
 		if !ok {
-			return nil, false
+			return nil
 		}
 		var value json.RawMessage
 		if err := dec.Decode(&value); err != nil {
-			return nil, false
+			return nil
 		}
-		if strings.EqualFold(key, name) {
-			found = append(json.RawMessage(nil), value...)
+		if !strings.EqualFold(key, "pcs") {
+			continue
+		}
+		trimmed := bytes.TrimSpace(value)
+		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+			seen = map[string]bool{}
+			continue
+		}
+		if err := validatePCSRouteObject(trimmed, seen); err != nil {
+			return err
 		}
 	}
-	return found, found != nil
+	return nil
 }
 
-func validatePCSRouteObject(raw json.RawMessage) error {
+func validatePCSRouteObject(raw json.RawMessage, seen map[string]bool) error {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	tok, err := dec.Token()
 	if err != nil {
@@ -79,7 +79,6 @@ func validatePCSRouteObject(raw json.RawMessage) error {
 	if !ok || delim != '{' {
 		return errors.New("options: pcs is mistyped")
 	}
-	seen := map[string]bool{}
 	for dec.More() {
 		keyTok, err := dec.Token()
 		if err != nil {

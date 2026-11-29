@@ -33,6 +33,13 @@ func pcsWithRoute(fragment string) string {
 	return `{"profile":"growatt-bms-can-pcs","cache_age":1000000000,"pcs":` + body + `,"context":[` + openText(1) + `]}`
 }
 
+// pcsMerged appends a second pcs object. The decoder merges every case
+// variant into one selection, so an empty later object leaves the earlier
+// route keys in place.
+func pcsMerged(fragment, later string) string {
+	return strings.Replace(pcsWithRoute(fragment), `,"context":`, `,"PCS":`+later+`,"context":`, 1)
+}
+
 func planRoute(t *testing.T, key string, sel PCSSelection) *instance {
 	t.Helper()
 	raw, err := marshalProject(Options{Profile: ProfilePCS, CacheAge: time.Second, PCS: &sel})
@@ -49,10 +56,13 @@ func refuseRoute(t *testing.T, options, needle string) {
 
 // TestExtendedPCSRouteMembersAreStrict covers route_set, destination and source.
 // A duplicate, including a case alias, is accepted if the walk keeps the last
-// value. Null is accepted if the decoder's zero is kept. A mistyped value or
-// a value outside 0..255 is accepted if the integer or boolean conversion is
-// skipped. Swapping destination and source passes the selection check only
-// when NewPCSSelection drops one of them.
+// value. The same duplicate inside an earlier pcs object is accepted when a
+// later empty PCS object is the only one checked: the decoder merges both, so
+// source 2 then Source 3 stays 3. A case alias carried only by the later
+// object is accepted for the same reason. Null is accepted if the decoder's
+// zero is kept. A mistyped value or a value outside 0..255 is accepted if the
+// integer or boolean conversion is skipped. Swapping destination and source
+// passes the selection check only when NewPCSSelection drops one of them.
 func TestExtendedPCSRouteMembersAreStrict(t *testing.T) {
 	cfg, err := parseOptions(t, pcsWithRoute(`"route_set":true,"destination":242,"source":2`))
 	if err != nil {
@@ -94,6 +104,8 @@ func TestExtendedPCSRouteMembersAreStrict(t *testing.T) {
 		{pcsWithRoute(`"route_set":true,"destination":242,"source":2,"nope":1`), "unknown field"},
 		{pcsWithRoute(`"route_set":true,"destination":242,"source":2,"source":3`), "pcs.source is duplicated"},
 		{pcsWithRoute(`"route_set":true,"destination":242,"source":2,"Source":3`), "pcs.source is duplicated"},
+		{pcsMerged(`"route_set":true,"destination":242,"source":2,"Source":3`, `{}`), "pcs.source is duplicated"},
+		{pcsMerged(`"route_set":true,"destination":242,"source":2`, `{"Source":3}`), "pcs.source is duplicated"},
 		{pcsWithRoute(`"route_set":true,"destination":242,"Destination":1,"source":2`), "pcs.destination is duplicated"},
 		{pcsWithRoute(`"route_set":true,"Route_Set":false,"destination":242,"source":2`), "pcs.route_set is duplicated"},
 		{pcsWithRoute(`"route_set":true,"destination":242,"source":null`), "pcs.source is null"},

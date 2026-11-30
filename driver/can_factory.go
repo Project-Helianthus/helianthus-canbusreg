@@ -30,8 +30,7 @@ const (
 
 type openFunc func(string) (receiver.Receiver, error)
 
-// writeFunc opens the transport writer for one interface. The pinned receiver
-// has no Submit method, so a PCS or LINK command uses this writer.
+// writeFunc opens the transport writer for a receiver without Submit.
 type writeFunc func(string) (periodic.Sender, error)
 
 // Factory is the SemReg driver factory of the CAN driver.
@@ -40,16 +39,39 @@ type Factory struct {
 	planned map[semdriver.InstanceKey]InstanceConfig
 	open    openFunc
 	write   writeFunc
+	clock   Clock
 }
 
 // NewFactory returns the CAN driver factory. Instances open their interface
-// through receiver.Open and, for a PCS, LINK or Gree profile, the transport writer.
+// through receiver.Open and use the transport writer for eligible send paths.
 func NewFactory() *Factory {
 	return &Factory{planned: map[semdriver.InstanceKey]InstanceConfig{}, open: receiver.Open, write: socketCANWriter}
 }
 
 func socketCANWriter(name string) (periodic.Sender, error) {
 	return periodic.OpenSocketCAN(name, func() time.Duration { return receiver.MonotonicAt(time.Now()) })
+}
+
+func waitCadence(ctx context.Context, delay time.Duration) error {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return ctx.Err()
+	}
+}
+
+func (p *Path) runHeartbeat() {
+	start := p.clock.Now()
+	for p.cadence.Err() == nil {
+		_ = p.PublishDue()
+		delay := heartbeatPeriod - (p.clock.Now()-start)%heartbeatPeriod
+		if err := p.clock.Wait(p.cadence, delay); err != nil {
+			return
+		}
+	}
 }
 
 // Descriptor returns the families the factory declares.
@@ -103,7 +125,7 @@ func (f *Factory) Construct(_ context.Context, plan semdriver.InstancePlan) (sem
 	if !ok {
 		return nil, fmt.Errorf("instance %q was not planned by this factory", plan.Instance)
 	}
-	return &instance{key: plan.Instance, config: config, open: f.open, write: f.write}, nil
+	return &instance{key: plan.Instance, config: config, open: f.open, write: f.write, clock: f.clock}, nil
 }
 
 type decoder func(canbusreg.Evidence) (any, bool)
@@ -113,6 +135,7 @@ type instance struct {
 	config InstanceConfig
 	open   openFunc
 	write  writeFunc
+	clock  Clock
 
 	mu       sync.Mutex
 	started  bool
@@ -126,7 +149,7 @@ type instance struct {
 	received uint64
 	skipped  uint64
 	failure  chan struct{}
-	// send is the path opened for a PCS, LINK or Gree receiver that can submit a
+	// send is the path opened for a configured instance that can submit a
 	// frame. ownsSend is set only for that path, so Stop leaves a path the
 	// caller opened through OpenSend running. sendGate stops new submissions
 	// and tracks in-flight ones. closeWriter releases a separate writer this
@@ -227,12 +250,19 @@ func (i *instance) Start(ctx context.Context, session semdriver.Session) error {
 		_ = recv.Close()
 		return err
 	}
-	path, owns, err := i.openProjectSend(identity, recv)
+	var native semdriver.NativeRegistry
+	if session != nil {
+		native = session.Native()
+	}
+	path, owns, err := i.openSend(identity, recv, native != nil)
 	if err != nil {
 		_ = recv.Close()
 		return err
 	}
-	if err := i.registerSession(session); err != nil {
+	if native != nil {
+		err = i.registerNamespace(native)
+	}
+	if err != nil {
 		if owns {
 			path.Stop()
 		}
@@ -249,7 +279,7 @@ func (i *instance) Start(ctx context.Context, session semdriver.Session) error {
 		i.noteBridge(session)
 		i.rebindGreePath(path)
 	}
-	go i.run(loopCtx, recv, decode, i.done)
+	go i.run(loopCtx, recv, decode, path, i.done)
 	return nil
 }
 
@@ -260,16 +290,30 @@ func (i *instance) TerminalFailure() <-chan struct{} {
 	return i.failure
 }
 
-// openProjectSend opens a command path for a PCS, LINK or Gree instance. The pinned
-// receiver exposes no Submit method, so the default factory opens the
-// transport writer. A source that already submits keeps that sender. A
-// receive-only source with no writer leaves the command rows unbound.
-func (i *instance) openProjectSend(identity canbus.InterfaceIdentity, recv receiver.Receiver) (*Path, bool, error) {
-	profile := i.config.Options.Profile
-	if profile != ProfilePCS && profile != ProfileLINK && profile != ProfileGree {
+// openSend uses the receiver's sender when available, otherwise the writer
+// for the configured interface.
+func (i *instance) openSend(identity canbus.InterfaceIdentity, recv receiver.Receiver, hasNativeMethods bool) (*Path, bool, error) {
+	switch i.config.Options.Profile {
+	case ProfileV104:
+		if i.config.Options.V104Role != RoleInverter {
+			return nil, false, nil
+		}
+	case ProfileV108:
+		// V1.08 has only caller-driven native commands.
+		if !hasNativeMethods {
+			return nil, false, nil
+		}
+	case ProfilePCS, ProfileLINK, ProfileGree:
+	default:
 		return nil, false, nil
 	}
-	clock := Clock{Now: func() time.Duration { return receiver.MonotonicAt(time.Now()) }}
+	clock := i.clock
+	if clock.Now == nil {
+		clock.Now = func() time.Duration { return receiver.MonotonicAt(time.Now()) }
+	}
+	if clock.Wait == nil {
+		clock.Wait = waitCadence
+	}
 	if sender, ok := recv.(periodic.Sender); ok {
 		gate := &submitGate{inner: sender}
 		path, err := NewPath(i.config, identity, gate, clock)
@@ -353,27 +397,25 @@ func releaseWriter(sender periodic.Sender) {
 	}
 }
 
-// registerSession installs the session namespace before the receive loop
-// starts. A nil session, and a session with no native registry, keep the
-// caller's own registration.
-func (i *instance) registerSession(session semdriver.Session) error {
-	if session == nil {
-		return nil
-	}
-	native := session.Native()
-	if native == nil {
-		return nil
-	}
-	return i.registerNamespace(native)
-}
-
-func (i *instance) run(ctx context.Context, recv receiver.Receiver, decode decoder, done chan struct{}) {
+func (i *instance) run(ctx context.Context, recv receiver.Receiver, decode decoder, path *Path, done chan struct{}) {
 	defer close(done)
+	if path != nil && i.config.Options.Profile == ProfileV104 {
+		heartbeatDone := make(chan struct{})
+		go func() {
+			defer close(heartbeatDone)
+			path.runHeartbeat()
+		}()
+		defer func() {
+			path.cancelCadence()
+			<-heartbeatDone
+		}()
+	}
 	for {
 		record, err := recv.Receive(ctx)
 		if err != nil {
 			i.mu.Lock()
 			if !i.stopping && !i.fenced && !errors.Is(err, context.Canceled) {
+				i.fenceLowVoltageSendLocked()
 				close(i.failure)
 			}
 			i.mu.Unlock()
@@ -398,6 +440,12 @@ func (i *instance) run(ctx context.Context, recv receiver.Receiver, decode decod
 		}
 		session := i.session
 		i.mu.Unlock()
+		if path != nil && i.config.Options.Profile == ProfileV108 && evidence.Interface == path.identity {
+			switch frame.ID().Value() {
+			case 0x324, 0x325:
+				path.OfferFrame(frame)
+			}
+		}
 		admitted := i.greeReceiveAdmitted(evidence)
 		if admitted {
 			i.retainGree(evidence)
@@ -414,7 +462,15 @@ func (i *instance) run(ctx context.Context, recv receiver.Receiver, decode decod
 func (i *instance) FenceWithdrawal() {
 	i.mu.Lock()
 	i.fenced = true
+	i.fenceLowVoltageSendLocked()
 	i.mu.Unlock()
+}
+
+func (i *instance) fenceLowVoltageSendLocked() {
+	if i.sendGate != nil && i.send != nil && (i.config.Options.Profile == ProfileV104 || i.config.Options.Profile == ProfileV108) {
+		i.sendGate.seal()
+		i.send.Stop()
+	}
 }
 
 // Stop ends the receive loop, closes the interface and reports the close.
@@ -460,6 +516,7 @@ func (i *instance) leadStopLocked(ctx context.Context) semdriver.CloseReport {
 	wait := make(chan struct{})
 	i.stopWait = wait
 	i.stopping = true
+	i.fenceLowVoltageSendLocked()
 	i.mu.Unlock()
 	report, settled := i.drainStop(ctx)
 	if settled {
@@ -621,7 +678,7 @@ func (b *nsBook) invoke(ctx context.Context, name string, arg []byte) ([]byte, e
 	return namespaceInvoke(b.inst.key, name, arg)
 }
 
-// invokeNamed dispatches one native PCS or LINK command row. handled is false
+// invokeNamed dispatches one native command row. handled is false
 // when the name is not a command of this path, so another profile keeps the
 // caller seam.
 func (p *Path) invokeNamed(ctx context.Context, name string, raw []byte) ([]byte, error, bool) {
@@ -629,6 +686,13 @@ func (p *Path) invokeNamed(ctx context.Context, name string, raw []byte) ([]byte
 		return nil, nil, false
 	}
 	switch p.config.Options.Profile {
+	case ProfileV108:
+		for _, method := range v108Methods {
+			if method.local == name {
+				out, err := p.dispatch(ctx, method.kind, nil, raw)
+				return out, err, true
+			}
+		}
 	case ProfilePCS:
 		for _, row := range pcs.Commands() {
 			if row.ID != name {

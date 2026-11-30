@@ -32,6 +32,7 @@ type gateClock struct {
 	mu      sync.Mutex
 	at      time.Duration
 	entered int
+	delay   time.Duration
 	wake    chan struct{}
 }
 
@@ -59,6 +60,7 @@ func (c *gateClock) wait(ctx context.Context, d time.Duration) error {
 	c.mu.Lock()
 	start := c.at
 	c.entered++
+	c.delay = d
 	c.mu.Unlock()
 	for {
 		c.mu.Lock()
@@ -83,6 +85,16 @@ func (c *gateClock) awaitEntered(t *testing.T, n int) {
 		defer c.mu.Unlock()
 		return c.entered >= n
 	})
+}
+
+func (c *gateClock) expectSecond(t *testing.T, n int) {
+	t.Helper()
+	c.awaitEntered(t, n)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.delay != time.Second {
+		t.Fatalf("cadence wait = %s, want 1s", c.delay)
+	}
 }
 
 type recordingClock struct {

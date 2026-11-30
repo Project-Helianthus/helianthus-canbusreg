@@ -462,7 +462,11 @@ func commandIDs(profile Profile) []string {
 	case ProfileV104:
 		return []string{growattlowvoltage.V104InverterHeartbeatRowID}
 	case ProfileV108:
-		return []string{growattlowvoltage.ClockEventRowID, growattlowvoltage.SerialQueryRowID, growattlowvoltage.HistoryQueryRowID}
+		names := make([]string, 0, len(v108Methods))
+		for _, method := range v108Methods {
+			names = append(names, method.local)
+		}
+		return names
 	default:
 		return projectCommandIDs(profile)
 	}

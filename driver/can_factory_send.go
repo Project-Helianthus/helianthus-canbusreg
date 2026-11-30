@@ -49,11 +49,18 @@ const (
 	kindV108Event    = "v108-event"
 	kindV108Serial   = "v108-serial"
 	kindV108History  = "v108-history"
+
+	heartbeatPeriod = time.Second
 )
 
+var v108Methods = [...]struct{ local, kind string }{
+	{growattlowvoltage.ClockEventRowID, kindV108Event},
+	{growattlowvoltage.SerialQueryRowID, kindV108Serial},
+	{growattlowvoltage.HistoryQueryRowID, kindV108History},
+}
+
 // Clock is the instance clock. Now is the receive-clock offset the publisher
-// stamps. Wait blocks one step of a triggered cadence until the caller
-// releases it; a profile without that cadence leaves Wait nil.
+// stamps. Wait blocks one step of a cadence or returns on cancellation.
 type Clock struct {
 	Now  func() time.Duration
 	Wait func(context.Context, time.Duration) error
@@ -79,22 +86,27 @@ type heldExchange struct {
 
 // Path evaluates command rows for one configured instance and hands encoded
 // frames to the transport publication API. Nothing is sent until a caller
-// invokes a command or PublishDue runs a scheduled heartbeat. The instance
-// receive loop does not call PublishDue, OfferFrame or Stop; the caller does.
+// invokes a command or PublishDue runs a scheduled heartbeat.
 // A Path must not be copied.
 type Path struct {
-	config   InstanceConfig
-	identity canbus.InterfaceIdentity
-	clock    Clock
-	pub      *periodic.Publisher
-	reports  *reportQueue
+	config        InstanceConfig
+	identity      canbus.InterfaceIdentity
+	clock         Clock
+	pub           *periodic.Publisher
+	reports       *reportQueue
+	cadence       context.Context
+	cancelCadence context.CancelFunc
 
 	events    *growattlowvoltage.Dispatcher
 	serials   *growattlowvoltage.SerialQuerier
 	histories *growattlowvoltage.HistoryQuerier
 
-	mu          sync.Mutex
-	stopped     bool
+	mu      sync.Mutex
+	stopped bool
+
+	// Serialize query submission and response admission so a reply received
+	// during submit can be offered after the exchange is installed.
+	exchangeMu  sync.Mutex
 	outstanding []heldExchange
 
 	units     GreeUnits
@@ -116,9 +128,11 @@ func NewPath(config InstanceConfig, identity canbus.InterfaceIdentity, sender pe
 	if err != nil {
 		return nil, err
 	}
+	cadence, cancel := context.WithCancel(context.Background())
 	path := &Path{
 		config: config, identity: identity, clock: clock, pub: pub,
 		reports: newReportQueue(), zoneNames: map[semdriver.NodeRef]string{},
+		cadence: cadence, cancelCadence: cancel,
 	}
 	if err := path.arm(); err != nil {
 		path.Stop()
@@ -128,7 +142,7 @@ func NewPath(config InstanceConfig, identity canbus.InterfaceIdentity, sender pe
 }
 
 // OpenSend builds the send path of this instance on the receiver identity.
-// Start does not publish, and instance Stop does not stop the path.
+// The caller drives and stops this path independently of the running instance.
 func (i *instance) OpenSend(identity canbus.InterfaceIdentity, sender periodic.Sender, clock Clock) (*Path, error) {
 	if i == nil {
 		return nil, errors.New("nil instance")
@@ -143,7 +157,7 @@ func (p *Path) arm() error {
 		if err != nil {
 			return err
 		}
-		if _, err := p.pub.Add(frame, time.Second); err != nil {
+		if _, err := p.pub.Add(frame, heartbeatPeriod); err != nil {
 			return err
 		}
 	}
@@ -180,7 +194,7 @@ func (p *Path) PublishDue() error {
 }
 
 // Stop ends publication for this path. Later commands send nothing. It does
-// not stop the instance receive loop, and instance Stop does not call it.
+// not stop the instance receive loop.
 func (p *Path) Stop() {
 	if p == nil {
 		return
@@ -189,6 +203,9 @@ func (p *Path) Stop() {
 	p.stopped = true
 	pub, reports := p.pub, p.reports
 	p.mu.Unlock()
+	if p.cancelCadence != nil {
+		p.cancelCadence()
+	}
 	if pub != nil {
 		pub.Supersede()
 	}
@@ -247,6 +264,10 @@ func (p *Path) TriggerClockEvent(ctx context.Context, event growattlowvoltage.Cl
 	if err := p.requireV108(); err != nil {
 		return err
 	}
+	ctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(p.cadence, cancel)
+	defer cancel()
+	defer stop()
 	return p.events.Trigger(ctx, event)
 }
 
@@ -266,13 +287,13 @@ func (p *Path) QuerySerial(batteryID uint8) (*growattlowvoltage.SerialExchange, 
 	if err := p.requireV108(); err != nil {
 		return nil, err
 	}
+	p.exchangeMu.Lock()
+	defer p.exchangeMu.Unlock()
 	ex, err := p.serials.Query(batteryID)
 	if err != nil {
 		return nil, err
 	}
-	p.mu.Lock()
 	p.outstanding = append(p.outstanding, heldExchange{serial: ex})
-	p.mu.Unlock()
 	return ex, nil
 }
 
@@ -282,13 +303,13 @@ func (p *Path) QueryHistory(batteryID uint8) (*growattlowvoltage.HistoryExchange
 	if err := p.requireV108(); err != nil {
 		return nil, err
 	}
+	p.exchangeMu.Lock()
+	defer p.exchangeMu.Unlock()
 	ex, err := p.histories.Query(batteryID)
 	if err != nil {
 		return nil, err
 	}
-	p.mu.Lock()
 	p.outstanding = append(p.outstanding, heldExchange{history: ex})
-	p.mu.Unlock()
 	return ex, nil
 }
 
@@ -300,8 +321,11 @@ func (p *Path) QueryHistory(batteryID uint8) (*growattlowvoltage.HistoryExchange
 // with the pending state the history row reports. A refused offer does not
 // clear an exchange that already completed.
 func (p *Path) OfferFrame(frame canbus.Frame) ResponseRecord {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	p.exchangeMu.Lock()
+	defer p.exchangeMu.Unlock()
+	if p.requireV108() != nil {
+		return ResponseRecord{}
+	}
 	var newest string
 	if n := len(p.outstanding); n > 0 && p.outstanding[n-1].history != nil {
 		newest = p.outstanding[n-1].history.BodyState()
@@ -637,11 +661,7 @@ func (p *Path) RegisterMethods(reg semdriver.NativeRegistry, node semdriver.Node
 		return nil
 	}
 	if p.config.Options.Profile == ProfileV108 {
-		for _, method := range []struct{ local, kind string }{
-			{growattlowvoltage.ClockEventRowID, kindV108Event},
-			{growattlowvoltage.SerialQueryRowID, kindV108Serial},
-			{growattlowvoltage.HistoryQueryRowID, kindV108History},
-		} {
+		for _, method := range v108Methods {
 			if err := p.add(reg, node, method.local, schemaV108, method.kind, nil); err != nil {
 				return err
 			}

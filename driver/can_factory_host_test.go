@@ -100,6 +100,7 @@ func hostInstance(key, iface, options string) semhost.InstanceConfig {
 func openHost(t *testing.T, at time.Time, scripts map[string]replay.Script, instances []semhost.InstanceConfig) (*semhost.Site, *hostFactory) {
 	t.Helper()
 	factory := NewFactory()
+	factory.write = nil
 	factory.open = func(name string) (receiver.Receiver, error) {
 		script, ok := scripts[name]
 		if !ok {
@@ -107,6 +108,11 @@ func openHost(t *testing.T, at time.Time, scripts map[string]replay.Script, inst
 		}
 		return replay.Open(script)
 	}
+	return openConfiguredHost(t, at, factory, instances)
+}
+
+func openConfiguredHost(t *testing.T, at time.Time, factory *Factory, instances []semhost.InstanceConfig) (*semhost.Site, *hostFactory) {
+	t.Helper()
 	tracked := &hostFactory{Factory: factory, built: map[string]*instance{}}
 	calendar := "UTC"
 	site, err := semhost.Open(context.Background(), semhost.Config{

@@ -33,8 +33,12 @@ func TestGreeVRFValueTypeVectors(t *testing.T) {
 	if err := json.Unmarshal(data, &fixture); err != nil {
 		t.Fatal(err)
 	}
+	// This fixture projects the names, widths and vectors of the docs-canbus
+	// contract pinned in driverdata/families/gree-vrf-can.json.
+	ruleWidths := make(map[string]int)
 	for _, rule := range fixture.Rules {
 		for _, name := range rule.Names {
+			ruleWidths[name] = rule.Bytes
 			for _, v := range rule.Vectors {
 				raw, err := hex.DecodeString(strings.ReplaceAll(v.Bytes, " ", ""))
 				if err != nil {
@@ -51,15 +55,31 @@ func TestGreeVRFValueTypeVectors(t *testing.T) {
 			}
 		}
 	}
+	codeWidths := make(map[string]int, len(greeVRFValueRules))
+	for name, rule := range greeVRFValueRules {
+		codeWidths[name] = rule.width
+	}
+	if len(ruleWidths) != 22 || !reflect.DeepEqual(ruleWidths, codeWidths) {
+		t.Errorf("decode rule names and widths: docs %v, code %v", ruleWidths, codeWidths)
+	}
+	widthsWithoutRule := make(map[string]int)
 	for _, row := range fixture.WithoutRule {
+		widthsWithoutRule[row.Name] = row.Bytes
 		raw := []byte{0x19}
 		got := DecodeGreeVRFValue(row.Name, raw)
-		if got.Status != GreeVRFValueRaw || !reflect.DeepEqual(got.Raw, raw) || got.Denominator != 0 {
+		if got.Status != GreeVRFValueNoDecodeRule || !reflect.DeepEqual(got.Raw, raw) || got.Denominator != 0 {
 			t.Errorf("%s: %+v", row.Name, got)
 		}
 		if got := DecodeGreeVRFValue(row.Name, raw[:row.Bytes-1]); got.Status != GreeVRFValueIncomplete {
 			t.Errorf("%s: short input: %+v", row.Name, got)
 		}
+	}
+	if len(widthsWithoutRule) != 3 || !reflect.DeepEqual(widthsWithoutRule, greeVRFValueWidthsWithoutRule) {
+		t.Errorf("names and widths without a decode rule: docs %v, code %v", widthsWithoutRule, greeVRFValueWidthsWithoutRule)
+	}
+	got := DecodeGreeVRFValue("undocumented", []byte{0x19})
+	if got.Status != GreeVRFValueRaw || !reflect.DeepEqual(got.Raw, []byte{0x19}) {
+		t.Errorf("unknown spelling: %+v", got)
 	}
 }
 

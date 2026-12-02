@@ -10,9 +10,10 @@ type GreeVRFValueStatus string
 
 // The native value decoding outcomes.
 const (
-	GreeVRFValueIncomplete GreeVRFValueStatus = "incomplete"
-	GreeVRFValueRaw        GreeVRFValueStatus = "raw"
-	GreeVRFValueDecoded    GreeVRFValueStatus = "decoded"
+	GreeVRFValueIncomplete   GreeVRFValueStatus = "incomplete"
+	GreeVRFValueRaw          GreeVRFValueStatus = "raw"
+	GreeVRFValueDecoded      GreeVRFValueStatus = "decoded"
+	GreeVRFValueNoDecodeRule GreeVRFValueStatus = "no_decode_rule"
 )
 
 // GreeVRFValue carries an exact rational, named bits, or just native bytes.
@@ -53,16 +54,30 @@ var greeVRFValueRules = map[string]greeVRFValueRule{
 	"uint32":                    {4, 1, 0, 1, nil},
 	"ubytes6":                   {width: 6},
 	"bits":                      {width: 1},
-	"uint8Multi2":               {width: 1},
-	"uint8Devide10":             {width: 1},
-	"uint8Minus100Devide10":     {width: 1},
+}
+
+var greeVRFValueWidthsWithoutRule = map[string]int{
+	"uint8Multi2":           1,
+	"uint8Devide10":         1,
+	"uint8Minus100Devide10": 1,
 }
 
 // DecodeGreeVRFValue applies only the documented native rule for name. For
 // bits, the caller supplies the defined bit positions in the container.
+// Documented types without a decode rule return their bytes with
+// GreeVRFValueNoDecodeRule once the value is complete.
 func DecodeGreeVRFValue(name string, raw []byte, definedBits ...uint8) GreeVRFValue {
 	out := GreeVRFValue{Status: GreeVRFValueRaw, Raw: bytes.Clone(raw)}
-	rule := greeVRFValueRules[name]
+	rule, known := greeVRFValueRules[name]
+	if !known {
+		if width, declared := greeVRFValueWidthsWithoutRule[name]; declared {
+			out.Status = GreeVRFValueNoDecodeRule
+			if len(raw) < width {
+				out.Status = GreeVRFValueIncomplete
+			}
+		}
+		return out
+	}
 	if len(raw) < rule.width {
 		out.Status = GreeVRFValueIncomplete
 		return out

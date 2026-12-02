@@ -285,8 +285,11 @@ func (p *GreeVRFProvider) greeVRFProviderApplyRegister(key GreeVRFUnitKey, unit 
 		unit.State, unit.MatchedRows = state, rows
 	}
 	if newImage {
-		// Replacing a predecessor generation frees its images for this unit.
-		replaced := p.snapshot.Units[key]
+		// Publication may replace an older generation or evict another unit.
+		replaced, retained := p.snapshot.Units[key]
+		if !retained && len(p.order) == GreeVRFProviderMaxUnits {
+			replaced = p.snapshot.Units[p.order[0]]
+		}
 		available := p.maxImages - p.imageCount + len(replaced.Images) - len(unit.Images)
 		if available <= 0 {
 			p.snapshot.RefusedImages++

@@ -64,3 +64,24 @@ func TestGreeVRFProviderRegisterSnapshotAcrossGenerations(t *testing.T) {
 			snapshot.Rejected, snapshot.RefusedImages, entry.Generation, entry.Identity.Class)
 	}
 }
+
+func TestGreeVRFProviderAdmitsImageWhenUnitEvictionFreesCapacity(t *testing.T) {
+	iface := greeReplayInterface(t, "can7", 7)
+	provider, err := NewGreeVRFProviderWithConfig(iface, GreeVRFMapM94, 0,
+		GreeVRFProviderConfig{MaxImages: GreeVRFProviderMaxUnits})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(provider.Stop)
+	source := greeProviderNewSource()
+	greeProviderStart(t, provider, source, 1)
+	for offset := uint8(0); offset <= GreeVRFProviderMaxUnits; offset++ {
+		greeProviderSend(source, 1, greeProviderFrame(t, offset, greeProviderVector, uint64(offset)+1))
+	}
+	snapshot := provider.Snapshot()
+	unit := snapshot.Units[greeProviderUnitKey(GreeVRFProviderMaxUnits)]
+	if snapshot.RefusedImages != 0 || snapshot.EvictedUnits != 1 || len(unit.TypedPoints(0x10)) == 0 {
+		t.Fatalf("new unit lost its first image: refused=%d evicted=%d images=%d",
+			snapshot.RefusedImages, snapshot.EvictedUnits, len(unit.Images))
+	}
+}

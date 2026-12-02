@@ -1,6 +1,7 @@
 package canbusreg
 
 import (
+	"maps"
 	"time"
 
 	"github.com/Project-Helianthus/helianthus-canbus"
@@ -44,12 +45,34 @@ func (i *GreeVRFRegisterImage) Key() GreeVRFRegisterKey { return i.key }
 // Apply records a data or addressed-data fragment using the register's
 // coordinate kind. An observation from another key cannot change the image.
 func (i *GreeVRFRegisterImage) Apply(e Evidence, bits bool) bool {
+	span, ok := i.observationSpan(e, bits)
+	if !ok {
+		return false
+	}
+	i.recordFragment(e, bits, span)
+	return true
+}
+
+// WithObservation returns a separate image with the data fragment applied.
+// It returns nil and false for a rejected observation.
+func (i *GreeVRFRegisterImage) WithObservation(e Evidence, bits bool) (*GreeVRFRegisterImage, bool) {
+	span, ok := i.observationSpan(e, bits)
+	if !ok {
+		return nil, false
+	}
+	next := *i
+	next.fragments = maps.Clone(i.fragments)
+	next.recordFragment(e, bits, span)
+	return &next, true
+}
+
+func (i *GreeVRFRegisterImage) observationSpan(e Evidence, bits bool) (greeVRFRegisterSpan, bool) {
 	id, ok := ClassifyGreeVRFIdentifier(e.Frame.ID())
 	if !ok || id.Family != GreeVRFData && id.Family != GreeVRFAddressedData ||
 		(GreeVRFRegisterKey{e.Interface, id.Family, id.Unit, id.Type}) != i.key ||
 		e.Frame.DLC() < 2 || e.Frame.RawDLC() != e.Frame.DLC() ||
 		i.order != 0 && bits != i.bits {
-		return false
+		return greeVRFRegisterSpan{}, false
 	}
 	data := e.Frame.Data()
 	width := len(data) - 1
@@ -57,12 +80,15 @@ func (i *GreeVRFRegisterImage) Apply(e Evidence, bits bool) bool {
 		width *= 8
 	}
 	if int(data[0])+width > 256 {
-		return false
+		return greeVRFRegisterSpan{}, false
 	}
+	return greeVRFRegisterSpan{uint16(data[0]), uint8(width)}, true
+}
+
+func (i *GreeVRFRegisterImage) recordFragment(e Evidence, bits bool, span greeVRFRegisterSpan) {
 	i.order++
 	i.latest, i.bits = e, bits
-	i.fragments[greeVRFRegisterSpan{uint16(data[0]), uint8(width)}] = greeVRFRegisterFragment{e, i.order}
-	return true
+	i.fragments[span] = greeVRFRegisterFragment{e, i.order}
 }
 
 // Read returns the latest complete observation spanning the coordinates, not

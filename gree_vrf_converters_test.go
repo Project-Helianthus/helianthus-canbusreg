@@ -57,7 +57,9 @@ func TestGreeVRFPresentationConverters(t *testing.T) {
 }
 
 func TestGreeVRFPresentationValueCannotReplaceNativeValue(t *testing.T) {
-	if reflect.TypeFor[GreeVRFPresentationValue]().AssignableTo(reflect.TypeFor[GreeVRFValue]()) {
+	display := reflect.TypeFor[GreeVRFPresentationValue]()
+	native := reflect.TypeFor[GreeVRFValue]()
+	if display.AssignableTo(native) || display.ConvertibleTo(native) {
 		t.Fatal("display conversion can replace a native value")
 	}
 }

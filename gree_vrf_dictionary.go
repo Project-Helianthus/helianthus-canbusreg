@@ -34,7 +34,7 @@ type GreeVRFDictionaryRow struct {
 	Enumeration                                             map[int64]string
 }
 
-// GreeVRFTypedPoint is a decoded value with its native identity, or an absent position.
+// GreeVRFTypedPoint is an observed native value with its identity and optional dictionary interpretation.
 type GreeVRFTypedPoint struct {
 	Key              GreeVRFRegisterKey
 	Row              GreeVRFDictionaryRow
@@ -148,22 +148,83 @@ func LookupGreeVRFDictionary(typ uint8, coordinate uint16, kind GreeVRFDictionar
 	return GreeVRFDictionaryRow{}, false
 }
 
-// TypedPoints returns the dictionary points for the image's type in table order.
-// It does not apply presentation converters or turn labels into capability claims.
+// GreeVRFDictionaryRows returns a detached description of the register type,
+// independent of which coordinates have been observed.
+func GreeVRFDictionaryRows(typ uint8) []GreeVRFDictionaryRow {
+	if typ >= uint8(len(greeVRFDictionary)) {
+		return nil
+	}
+	rows := make([]GreeVRFDictionaryRow, 0, len(greeVRFDictionary[typ]))
+	for _, row := range greeVRFDictionary[typ] {
+		rows = append(rows, row.detached())
+	}
+	return rows
+}
+
+// TypedPoints returns complete observed dictionary points in table order,
+// followed by observed unnamed coordinates in wire order. A byte that belongs
+// to an incomplete dictionary value is still a known position.
 func (i *GreeVRFRegisterImage) TypedPoints() []GreeVRFTypedPoint {
-	if i.key.Type >= uint8(len(greeVRFDictionary)) {
+	if len(i.fragments) == 0 {
 		return nil
 	}
 	rows := greeVRFDictionary[i.key.Type]
 	points := make([]GreeVRFTypedPoint, 0, len(rows))
+	var defined [256]bool
 	for _, row := range rows {
-		points = append(points, i.typedPoint(row))
+		if point := i.typedPoint(row); point.Present {
+			points = append(points, point)
+		}
+		width := row.Width
+		if row.Kind == GreeVRFDictionaryContainer {
+			width = 8
+		}
+		for coordinate := int(row.Coordinate); coordinate < int(row.Coordinate)+width; coordinate++ {
+			defined[coordinate] = true
+		}
+	}
+	return i.appendUnnamedPoints(points, defined)
+}
+
+type greeVRFObservedCoordinate struct {
+	order    uint64
+	received time.Duration
+	value    byte
+}
+
+func (i *GreeVRFRegisterImage) appendUnnamedPoints(points []GreeVRFTypedPoint, defined [256]bool) []GreeVRFTypedPoint {
+	var observed [256]greeVRFObservedCoordinate
+	for span, fragment := range i.fragments {
+		data := fragment.evidence.Frame.Data()[1:]
+		for offset := 0; offset < int(span.width); offset++ {
+			coordinate := int(span.start) + offset
+			if defined[coordinate] || fragment.order <= observed[coordinate].order {
+				continue
+			}
+			observed[coordinate] = greeVRFObservedCoordinate{
+				order: fragment.order, received: fragment.evidence.Monotonic,
+				value: greeVRFCoordinateValue(data, offset, i.bits),
+			}
+		}
+	}
+	kind := GreeVRFDictionaryByte
+	if i.bits {
+		kind = GreeVRFDictionaryBit
+	}
+	for coordinate, observation := range observed {
+		if observation.order != 0 {
+			points = append(points, GreeVRFTypedPoint{
+				Key: i.key, Present: true, Received: observation.received,
+				Row:   GreeVRFDictionaryRow{Type: i.key.Type, Coordinate: uint16(coordinate), Kind: kind, Width: 1},
+				Value: GreeVRFValue{Status: GreeVRFValueRaw, Raw: []byte{observation.value}},
+			})
+		}
 	}
 	return points
 }
 
 func (i *GreeVRFRegisterImage) typedPoint(row GreeVRFDictionaryRow) GreeVRFTypedPoint {
-	p := GreeVRFTypedPoint{Key: i.key, Row: row.detached()}
+	p := GreeVRFTypedPoint{Key: i.key, Row: row}
 	var raw []byte
 	switch row.Kind {
 	case GreeVRFDictionaryContainer:
@@ -177,6 +238,7 @@ func (i *GreeVRFRegisterImage) typedPoint(row GreeVRFDictionaryRow) GreeVRFTyped
 		p.Value.Status = GreeVRFValueIncomplete
 		return p
 	}
+	p.Row = row.detached()
 	p.decodeRaw(raw)
 	return p
 }

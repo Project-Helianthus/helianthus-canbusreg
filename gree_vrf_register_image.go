@@ -103,9 +103,16 @@ func (i *GreeVRFRegisterImage) Read(coordinate uint16, width int) ([]byte, time.
 	}
 	data := fragment.evidence.Frame.Data()[1:]
 	if i.bits {
-		return []byte{data[offset/8] >> (offset % 8) & 1}, fragment.evidence.Monotonic, true
+		return []byte{greeVRFCoordinateValue(data, offset, true)}, fragment.evidence.Monotonic, true
 	}
 	return append([]byte(nil), data[offset:offset+width]...), fragment.evidence.Monotonic, true
+}
+
+func greeVRFCoordinateValue(data []byte, offset int, bits bool) byte {
+	if bits {
+		return (data[offset/8] >> (offset % 8)) & 1
+	}
+	return data[offset]
 }
 
 func (i *GreeVRFRegisterImage) fragmentAt(coordinate uint16, width int) (greeVRFRegisterFragment, int, bool) {

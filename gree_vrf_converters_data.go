@@ -1,3 +1,5 @@
+// Code generated; DO NOT EDIT.
+
 package canbusreg
 
 var greeVRFSaturationTables = map[string]struct {

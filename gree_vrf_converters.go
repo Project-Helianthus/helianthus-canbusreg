@@ -9,10 +9,11 @@ type GreeVRFPresentationOptions struct {
 	Refrigerant                                       string
 }
 
-// GreeVRFPresentationValue is a display-layer number, not a decoded register value.
+// GreeVRFPresentationValue identifies the converter that produced a display-layer number.
 type GreeVRFPresentationValue struct {
-	Value *big.Rat
-	Unit  string
+	Converter string
+	Value     *big.Rat
+	Unit      string
 }
 
 var greeVRFPresentationConverters = map[string]func(*big.Rat, GreeVRFPresentationOptions) (string, bool){
@@ -35,7 +36,7 @@ func ConvertGreeVRFPresentation(name string, in GreeVRFValue, options GreeVRFPre
 	if !ok {
 		return GreeVRFPresentationValue{}, false
 	}
-	return GreeVRFPresentationValue{value, unit}, true
+	return GreeVRFPresentationValue{Converter: name, Value: value, Unit: unit}, true
 }
 
 func greeVRFTemperaturePresentation(x *big.Rat, o GreeVRFPresentationOptions) (string, bool) {

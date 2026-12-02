@@ -76,9 +76,8 @@ func TestSaturationTemperaturesBindAsKelvinOnTheRefrigerantCircuit(t *testing.T)
 			}
 
 			t.Run("absent reading", func(t *testing.T) {
-				empty := reg.NewGreeVRFRegisterImage(p.Key)
-				absent := pointAt(t, empty, v.Start, bytePoint)
-				assertNativeOnly(t, absent, pointAt(t, empty, v.Start, bytePoint), in, "native point absent", true)
+				absent := absentPoint(t, p.Key, v.Start, bytePoint)
+				assertNativeOnly(t, absent, absent, in, "native point absent", true)
 			})
 			switch v.Start {
 			case 0x51, 0x52:

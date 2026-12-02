@@ -51,9 +51,7 @@ var settingTypes = [...]uint8{0x6d, 0x6e, 0x6f, 0x71, 0x72, 0x73, 0x78, 0x79, 0x
 func CommandRows() []CommandRow {
 	var rows []CommandRow
 	for _, typ := range settingTypes {
-		image := reg.NewGreeVRFRegisterImage(reg.GreeVRFRegisterKey{Type: typ})
-		for _, p := range image.TypedPoints() {
-			r := p.Row
+		for _, r := range reg.GreeVRFDictionaryRows(typ) {
 			if r.Kind == reg.GreeVRFDictionaryContainer || r.Width < 1 || r.Width > 2 || r.Coordinate > 255 {
 				continue
 			}

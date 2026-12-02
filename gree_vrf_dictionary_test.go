@@ -63,15 +63,32 @@ func TestGreeVRFDictionaryTypedPointMarkersAndPresence(t *testing.T) {
 				t.Fatal(p)
 			}
 		case 0x20:
-			if p.Present || p.Value.Raw != nil {
-				t.Fatal(p)
-			}
+			t.Fatal("returned an unobserved dictionary point")
 		default:
 			continue
 		}
 		seen[p.Row.Coordinate] = true
 	}
-	if len(seen) != 4 {
+	if len(seen) != 3 {
 		t.Fatal(seen)
+	}
+}
+
+func TestGreeVRFDictionaryPositionCounts(t *testing.T) {
+	positions, labelOnly := 0, 0
+	for typ := range greeVRFDictionary {
+		for _, row := range GreeVRFDictionaryRows(uint8(typ)) {
+			switch {
+			case row.LabelOnly:
+				labelOnly++
+			case row.Kind == GreeVRFDictionaryByte || row.Kind == GreeVRFDictionaryContainer:
+				positions++
+			}
+		}
+	}
+	// The pinned docs-canbus dictionary index publishes 779 defined positions
+	// and 48 label-only coordinates. Bits within containers are not positions.
+	if positions != 779 || labelOnly != 48 {
+		t.Fatalf("got %d defined positions and %d label-only coordinates", positions, labelOnly)
 	}
 }

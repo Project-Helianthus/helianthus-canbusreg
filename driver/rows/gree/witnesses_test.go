@@ -148,6 +148,15 @@ func pointAt(t *testing.T, img *reg.GreeVRFRegisterImage, start uint16, kind reg
 	return reg.GreeVRFTypedPoint{}
 }
 
+func absentPoint(t *testing.T, key reg.GreeVRFRegisterKey, coordinate uint16, kind reg.GreeVRFDictionaryKind) reg.GreeVRFTypedPoint {
+	t.Helper()
+	row, ok := reg.LookupGreeVRFDictionary(key.Type, coordinate, kind)
+	if !ok {
+		t.Fatalf("no dictionary point %02x:%02x", key.Type, coordinate)
+	}
+	return reg.GreeVRFTypedPoint{Key: key, Row: row, Value: reg.GreeVRFValue{Status: reg.GreeVRFValueIncomplete}}
+}
+
 func fragment(t *testing.T, key reg.GreeVRFRegisterKey, payload []byte, at time.Duration) reg.Evidence {
 	t.Helper()
 	id, err := canbus.NewExtendedID(0x1effc000 | uint32(key.Unit)<<7 | uint32(key.Type))

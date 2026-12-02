@@ -77,7 +77,7 @@ func TestReadRejectsAnotherNativeSourceAndKeepsAbsentDeclaration(t *testing.T) {
 			}
 		})
 	}
-	absent := pointAt(t, reg.NewGreeVRFRegisterImage(p.Key), 0, bytePoint)
+	absent := absentPoint(t, p.Key, 0, bytePoint)
 	got, err := Evaluate(absent, in)
 	if err != nil || got.Source == nil || got.Evaluation.Candidate != nil || got.Missing != "native point absent" {
 		t.Fatalf("absent source: %+v %v", got, err)

@@ -325,8 +325,8 @@ func greeImageKey(key canbusreg.GreeVRFRegisterKey) string {
 }
 
 func greeImageBits(key canbusreg.GreeVRFRegisterKey) bool {
-	rows := canbusreg.NewGreeVRFRegisterImage(key).TypedPoints()
-	return len(rows) != 0 && rows[0].Row.Kind != canbusreg.GreeVRFDictionaryByte
+	rows := canbusreg.GreeVRFDictionaryRows(key.Type)
+	return len(rows) != 0 && rows[0].Kind != canbusreg.GreeVRFDictionaryByte
 }
 
 func greeDataFamily(family canbusreg.GreeVRFIdentifierFamily) bool {

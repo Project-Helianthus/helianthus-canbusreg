@@ -24,6 +24,8 @@ class GenerateGreeVRFDictionaryTests(unittest.TestCase):
             for domain in GENERATOR.DOMAINS:
                 operand = GENERATOR.ROOT / GENERATOR.INPUT / (domain + ".json")
                 (source / operand.name).write_bytes(operand.read_bytes())
+            classes = GENERATOR.DEVICE_CLASSES
+            (root / classes).write_bytes((GENERATOR.ROOT / classes).read_bytes())
             self.assertFalse(GENERATOR.generate(root, check=True, report=lambda _: None))
             self.assertFalse(list(root.glob("*.go")))
             self.assertTrue(GENERATOR.generate(root))

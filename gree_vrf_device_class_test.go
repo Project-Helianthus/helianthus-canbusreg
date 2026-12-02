@@ -33,7 +33,25 @@ func TestGreeVRFDeviceClassesAndVersions(t *testing.T) {
 			t.Fatal(got)
 		}
 	}
-	if SelectGreeVRFProjection(0x60a4) != GreeVRFMapM115 || SelectGreeVRFProjection(0x6030) != GreeVRFMapM94 {
+	for _, identifier := range []uint16{0x60a0, 0x60a4, 0x60a9} {
+		if greeVRFClass(identifier) != 0 || SelectGreeVRFProjection(identifier) != GreeVRFMapM115 {
+			t.Fatalf("unclassified projection selector %#04x changed", identifier)
+		}
+	}
+	if SelectGreeVRFProjection(0x6030) != GreeVRFMapM94 {
 		t.Fatal("projection incorrectly coupled to class")
+	}
+}
+
+func TestGreeIdentityRemainsIncompleteWithoutItsIdentifier(t *testing.T) {
+	iface := greeCandidateInterface(t)
+	image := NewGreeVRFRegisterImage(GreeVRFRegisterKey{iface, GreeVRFData, 0x20, 0x10})
+	evidence := greeCandidateEvidence(t, iface, 0x1effd010, []byte{0, 1, 0, 10, 0})
+	if !image.Apply(evidence, false) {
+		t.Fatal("apply versions")
+	}
+	identity := image.DeviceIdentity()
+	if identity.HasIdentifier || identity.Class != 0 || !identity.HasGeneralVersion || !identity.HasDeviceVersion {
+		t.Fatalf("identity %+v", identity)
 	}
 }

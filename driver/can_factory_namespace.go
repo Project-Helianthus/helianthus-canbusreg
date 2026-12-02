@@ -968,9 +968,6 @@ func ratioText(n, d int64) (string, bool) {
 	}
 	return strconv.FormatInt(n, 10) + "/" + strconv.FormatInt(d, 10), true
 }
-func pointLocal(note typedPointNote) string {
-	return fmt.Sprintf("point.%s.%02x.%02x.%04x.%s", classLabel(note.Class), note.Point.Key.Unit, note.Point.Row.Type, note.Point.Row.Coordinate, kindLabel(note.Point.Row.Kind))
-}
 func classLabel(class canbusreg.GreeVRFDeviceClass) string {
 	label := map[canbusreg.GreeVRFDeviceClass]string{
 		canbusreg.GreeVRFOutdoorUnit: "outdoor", canbusreg.GreeVRFIndoorUnit: "indoor",

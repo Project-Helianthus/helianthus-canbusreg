@@ -394,3 +394,14 @@ func (p *Path) invokeGreeNamed(ctx context.Context, name string, raw []byte) ([]
 	}
 	return nil, nil, false
 }
+
+func pointLocal(note typedPointNote) string {
+	family := "unknown"
+	switch note.Point.Key.Family {
+	case canbusreg.GreeVRFData:
+		family = "data"
+	case canbusreg.GreeVRFAddressedData:
+		family = "addressed_data"
+	}
+	return fmt.Sprintf("point.%s.%02x.%02x.%04x.%s", family, note.Point.Key.Unit, note.Point.Row.Type, note.Point.Row.Coordinate, kindLabel(note.Point.Row.Kind))
+}

@@ -47,20 +47,21 @@ func (i *GreeVRFRegisterImage) Apply(e Evidence, bits bool) bool {
 	id, ok := ClassifyGreeVRFIdentifier(e.Frame.ID())
 	if !ok || id.Family != GreeVRFData && id.Family != GreeVRFAddressedData ||
 		(GreeVRFRegisterKey{e.Interface, id.Family, id.Unit, id.Type}) != i.key ||
-		e.Frame.DLC() == 0 || e.Frame.RawDLC() != e.Frame.DLC() ||
+		e.Frame.DLC() < 2 || e.Frame.RawDLC() != e.Frame.DLC() ||
 		i.order != 0 && bits != i.bits {
+		return false
+	}
+	data := e.Frame.Data()
+	width := len(data) - 1
+	if bits {
+		width *= 8
+	}
+	if int(data[0])+width > 256 {
 		return false
 	}
 	i.order++
 	i.latest, i.bits = e, bits
-	data := e.Frame.Data()
-	if len(data) > 1 {
-		width := uint8(len(data) - 1)
-		if bits {
-			width *= 8
-		}
-		i.fragments[greeVRFRegisterSpan{uint16(data[0]), width}] = greeVRFRegisterFragment{e, i.order}
-	}
+	i.fragments[greeVRFRegisterSpan{uint16(data[0]), uint8(width)}] = greeVRFRegisterFragment{e, i.order}
 	return true
 }
 

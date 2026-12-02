@@ -14,6 +14,12 @@ import (
 // retains. Admitting a further unit evicts the least recently received one.
 const GreeVRFProviderMaxUnits = 32
 
+// GreeVRFProviderConfig selects the number of register images retained per
+// interface. Zero uses the previous per-unit bound and seven-bit type space.
+type GreeVRFProviderConfig struct {
+	MaxImages int
+}
+
 // GreeVRFObservation binds value-owned native evidence to the caller's source generation.
 type GreeVRFObservation struct {
 	Generation uint64
@@ -49,6 +55,16 @@ type GreeVRFUnitSnapshot struct {
 	MatchedRows []int
 }
 
+// TypedPoints decodes the retained register type on this detached unit.
+// It returns nil when the image was never admitted.
+func (s GreeVRFUnitSnapshot) TypedPoints(registerType uint8) []GreeVRFTypedPoint {
+	image := s.Images[registerType]
+	if image == nil {
+		return nil
+	}
+	return image.TypedPoints()
+}
+
 // GreeVRFProviderSnapshot separates active publication from historical units.
 // Raw is the latest observation passing the interface and generation fences.
 type GreeVRFProviderSnapshot struct {
@@ -61,6 +77,7 @@ type GreeVRFProviderSnapshot struct {
 	RawGeneration                                 uint64
 	Units                                         map[GreeVRFUnitKey]GreeVRFUnitSnapshot
 	Admitted, Rejected, Unsupported, EvictedUnits uint64
+	RefusedImages                                 uint64
 }
 
 // GreeVRFProvider receives register families and runs one explicitly selected map. It holds no command
@@ -68,29 +85,44 @@ type GreeVRFProviderSnapshot struct {
 // zero value is not usable. Start and Stop join the canceled predecessor;
 // sources must honor cancellation.
 type GreeVRFProvider struct {
-	lifecycle sync.Mutex
-	mu        sync.Mutex
-	source    canbus.InterfaceIdentity
-	decoder   GreeVRFMapDecoder
-	snapshot  GreeVRFProviderSnapshot
-	running   bool
-	sequence  uint64
-	monotonic time.Duration
-	order     []GreeVRFUnitKey
-	cancel    context.CancelFunc
-	done      chan struct{}
+	lifecycle  sync.Mutex
+	mu         sync.Mutex
+	source     canbus.InterfaceIdentity
+	decoder    GreeVRFMapDecoder
+	snapshot   GreeVRFProviderSnapshot
+	running    bool
+	sequence   uint64
+	monotonic  time.Duration
+	order      []GreeVRFUnitKey
+	maxImages  int
+	imageCount int
+	cancel     context.CancelFunc
+	done       chan struct{}
 }
 
 // NewGreeVRFProvider creates a stopped provider for one interface and one
 // explicit map selection; an invalid interface or unknown map returns an
 // error. The selection is not a device-identification or qualification result.
 func NewGreeVRFProvider(source canbus.InterfaceIdentity, mapProfile GreeVRFMapProfile, productID uint16) (*GreeVRFProvider, error) {
+	return NewGreeVRFProviderWithConfig(source, mapProfile, productID, GreeVRFProviderConfig{})
+}
+
+// NewGreeVRFProviderWithConfig creates a receive-only provider with a
+// configurable image bound. A negative bound is invalid.
+func NewGreeVRFProviderWithConfig(source canbus.InterfaceIdentity, mapProfile GreeVRFMapProfile, productID uint16, config GreeVRFProviderConfig) (*GreeVRFProvider, error) {
+	if config.MaxImages < 0 {
+		return nil, errors.New("gree VRF provider image bound must be nonnegative")
+	}
+	if config.MaxImages == 0 {
+		config.MaxImages = GreeVRFProviderMaxUnits * (1 << 7)
+	}
 	if _, ok := NewGreeVRFQualificationReplay(source, mapProfile, productID); !ok {
 		return nil, errors.New("gree VRF provider requires a valid interface and an explicit map selection")
 	}
 	return &GreeVRFProvider{
-		source:  source,
-		decoder: NewGreeVRFMapDecoder(mapProfile, productID),
+		source:    source,
+		maxImages: config.MaxImages,
+		decoder:   NewGreeVRFMapDecoder(mapProfile, productID),
 		snapshot: GreeVRFProviderSnapshot{
 			State:      "stopped",
 			MapProfile: mapProfile,
@@ -217,7 +249,7 @@ func (p *GreeVRFProvider) greeVRFProviderApply(observation GreeVRFObservation) {
 		}
 		unit.Writes[id.Type] = point
 	case GreeVRFData, GreeVRFAddressedData:
-		if !p.greeVRFProviderApplyRegister(&unit, id, evidence) {
+		if !p.greeVRFProviderApplyRegister(key, &unit, id, evidence) {
 			p.snapshot.Unsupported++
 			return
 		}
@@ -238,9 +270,10 @@ func (p *GreeVRFProvider) greeVRFProviderUnit(id GreeVRFIdentifier, observation 
 	return key, unit
 }
 
-func (p *GreeVRFProvider) greeVRFProviderApplyRegister(unit *GreeVRFUnitSnapshot, id GreeVRFIdentifier, evidence Evidence) bool {
+func (p *GreeVRFProvider) greeVRFProviderApplyRegister(key GreeVRFUnitKey, unit *GreeVRFUnitSnapshot, id GreeVRFIdentifier, evidence Evidence) bool {
 	image := unit.Images[id.Type]
-	if image == nil {
+	newImage := image == nil
+	if newImage {
 		image = NewGreeVRFRegisterImage(GreeVRFRegisterKey{evidence.Interface, id.Family, id.Unit, id.Type})
 	}
 	rows := greeVRFDictionary[id.Type]
@@ -248,12 +281,22 @@ func (p *GreeVRFProvider) greeVRFProviderApplyRegister(unit *GreeVRFUnitSnapshot
 	if !image.Apply(evidence, bits) {
 		return false
 	}
-	unit.Images[id.Type] = image
-	if id.Type == 0x10 {
-		unit.Identity = image.DeviceIdentity()
-	}
 	if state, rows, ok := p.decoder.ApplyRegister(unit.State, image); ok {
 		unit.State, unit.MatchedRows = state, rows
+	}
+	if newImage {
+		// Replacing a predecessor generation frees its images for this unit.
+		replaced := p.snapshot.Units[key]
+		available := p.maxImages - p.imageCount + len(replaced.Images) - len(unit.Images)
+		if available <= 0 {
+			p.snapshot.RefusedImages++
+			return true
+		}
+		unit.Images = maps.Clone(unit.Images)
+		unit.Images[id.Type] = image
+	}
+	if id.Type == 0x10 {
+		unit.Identity = image.DeviceIdentity()
 	}
 	return true
 }
@@ -274,12 +317,14 @@ func (p *GreeVRFProvider) greeVRFProviderRetain(key GreeVRFUnitKey, unit GreeVRF
 		}
 	}
 	if len(p.order) == GreeVRFProviderMaxUnits {
+		p.imageCount -= len(p.snapshot.Units[p.order[0]].Images)
 		delete(p.snapshot.Units, p.order[0])
 		copy(p.order, p.order[1:])
 		p.order = p.order[:len(p.order)-1]
 		p.snapshot.EvictedUnits++
 	}
 	p.order = append(p.order, key)
+	p.imageCount += len(unit.Images) - len(p.snapshot.Units[key].Images)
 	p.snapshot.Units[key] = unit
 }
 

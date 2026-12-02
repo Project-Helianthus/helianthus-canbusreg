@@ -5,6 +5,7 @@ import (
 	"maps"
 	"math/big"
 	"reflect"
+	"slices"
 	"sort"
 	"sync"
 
@@ -150,8 +151,14 @@ func (i *instance) retainGree(evidence canbusreg.Evidence) {
 	if id.Type == 0x1f {
 		fresh = h.includeRetainedMode(anchor, id.Family, evidence, fresh)
 	}
-	if id.Type == 0x10 {
-		if class := image.DeviceIdentity().Class; class != 0 {
+	if id.Type == 0x10 && slices.ContainsFunc(fresh, func(item greeTouch) bool {
+		// The current fragment must carry the complete identifier at 10:04.
+		return item.point.Row.Coordinate == 4 && item.point.Row.Width == 2
+	}) {
+		class := image.DeviceIdentity().Class
+		if class == 0 {
+			delete(h.classes, anchor)
+		} else {
 			if h.classes[anchor] == 0 {
 				fresh = greeTouchesFor(h.seen, anchor)
 			}

@@ -466,3 +466,28 @@ func greeProviderNoTransmit(t *testing.T, current reflect.Type, seen map[reflect
 		}
 	}
 }
+
+func TestGreeTypedRegisterPointsDoNotDependOnDeviceClass(t *testing.T) {
+	provider := greeProviderNew(t, GreeVRFMapM94, 0)
+	source := greeProviderNewSource()
+	greeProviderStart(t, provider, source, 1)
+	iface := greeReplayInterface(t, "can7", 7)
+	key := GreeVRFUnitKey{GreeVRFData, 0x20}
+	greeProviderSend(source, 1, greeReplayEvidence(t, iface, 0x1effd071, []byte{0, 1, 0, 5}, 1))
+	before := provider.Snapshot().Units[key].TypedPoints(0x71)
+	if len(before) == 0 {
+		t.Fatal("no points decoded before identity")
+	}
+	greeProviderSend(source, 1, greeReplayEvidence(t, iface, 0x1effd010, []byte{0, 1, 0, 1, 0, 0x40, 0x60}, 2))
+	after := provider.Snapshot().Units[key]
+	identityImage := after.Images[0x10]
+	if identityImage == nil {
+		t.Fatal("no identity image")
+	}
+	if identity := identityImage.DeviceIdentity(); identity.Class != GreeVRFIndoorUnit {
+		t.Fatalf("identity %+v", identity)
+	}
+	if points := after.TypedPoints(0x71); !reflect.DeepEqual(points, before) {
+		t.Fatalf("points changed after class appeared: before %+v, after %+v", before, points)
+	}
+}

@@ -52,44 +52,16 @@ func (i *GreeVRFRegisterImage) identityWord(coordinate uint16) (uint16, bool) {
 }
 
 func greeVRFClass(id uint16) GreeVRFDeviceClass {
-	if id >= 0x6040 && id <= 0x605e {
-		return GreeVRFIndoorUnit
-	}
-	switch id {
-	case 0x0603, 0x6030, 0x6031, 0x6032, 0x6033, 0x6034, 0x6037, 0x6038, 0x6039,
-		0x6062, 0x6063, 0x6064, 0x6066, 0x6067, 0x6068, 0x6069, 0x606a, 0x606e, 0x6070,
-		0x607a, 0x607b, 0x607d, 0x6082, 0x6083, 0x6089, 0x608a, 0x608c, 0x6090,
-		0x6094, 0x6095, 0x6096, 0x6097, 0x609a, 0x609b, 0x609c, 0x609f:
-		return GreeVRFOutdoorUnit
-	case 0x4021, 0x6071, 0x6072, 0x6073, 0x6074, 0x6075, 0x6076, 0x6079, 0x607f, 0x6080,
-		0x6084, 0x6085, 0x6086, 0x6087, 0x6088, 0x608b, 0x608d, 0x608e, 0x608f, 0x6091,
-		0x6092, 0x6098, 0x6099, 0x609d, 0x60a1, 0x60ff:
-		return GreeVRFIndoorUnit
-	case 0x6036, 0x6065:
-		return GreeVRFHotWaterUnit
-	case 0x6035:
-		return GreeVRFWaterTank
-	default:
-		return 0
-	}
+	return greeVRFClassByIdentifier[id]
 }
 
 func greeVRFClassUnit(class GreeVRFDeviceClass, unit uint8) bool {
-	switch class {
-	case GreeVRFOutdoorUnit:
-		return unit >= 0x08 && unit <= 0x0b
-	case GreeVRFIndoorUnit, GreeVRFHotWaterUnit, GreeVRFWaterTank:
-		return unit >= 0x20 && unit <= 0x6f
-	default:
-		return false
-	}
+	bounds, ok := greeVRFClassRanges[class]
+	return ok && unit >= bounds.first && unit <= bounds.last
 }
 
 func greeVRFDisplayOffset(class GreeVRFDeviceClass) uint8 {
-	if class == GreeVRFOutdoorUnit {
-		return 7
-	}
-	return 31
+	return greeVRFClassRanges[class].displayOffset
 }
 
 // DisplayNumber is presentation only. An unresolved class has no display number.
@@ -106,17 +78,15 @@ func (identity GreeVRFDeviceIdentity) OutdoorRegisterUnit(system bool) (uint8, b
 		return 0, false
 	}
 	if system {
-		return 0x08, true
+		return greeVRFOutdoorSystemUnit, true
 	}
 	return identity.Unit, true
 }
 
 // SelectGreeVRFProjection selects the map independently of the device class.
 func SelectGreeVRFProjection(identifier uint16) GreeVRFMapProfile {
-	switch identifier {
-	case 0x605d, 0x6079, 0x6084, 0x608d, 0x608e, 0x6091, 0x6098, 0x6099, 0x60a0, 0x60a4, 0x60a9:
+	if _, ok := greeVRFAlternateProjectionIdentifiers[identifier]; ok {
 		return GreeVRFMapM115
-	default:
-		return GreeVRFMapM94
 	}
+	return GreeVRFMapM94
 }

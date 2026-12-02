@@ -8,6 +8,8 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 INPUT = Path("driverdata/gree/dictionary")
+DEVICE_CLASSES = INPUT.parent / "device-classes.json"
+DEVICE_CLASSES_OUTPUT = "gree_vrf_device_class_data.go"
 DOMAINS = (
     "identity", "temperatures-operating-state", "status-bits",
     "electrical-system", "settings", "remaining",
@@ -32,11 +34,53 @@ def render(root, domain):
             f"var greeVRFDictionary{name} = [...]string{{\n" + "".join(rows) + "}\n").encode("utf-8")
 
 
+def render_device_classes(root):
+    source = json.loads((root / DEVICE_CLASSES).read_text(encoding="utf-8"))
+    if source["schema"] != "gree.vrf.can.device_classes" or source["schema_version"] != 1:
+        raise ValueError("unexpected device-class contract")
+    class_names = {
+        "outdoor_unit": "GreeVRFOutdoorUnit",
+        "indoor_unit": "GreeVRFIndoorUnit",
+        "hot_water_unit": "GreeVRFHotWaterUnit",
+        "water_tank": "GreeVRFWaterTank",
+    }
+    identifiers = {}
+    ranges = []
+    class_width = max(map(len, class_names.values())) + 1
+    for key, name in class_names.items():
+        record = source["classes"][key]
+        for row in record["identifiers"]:
+            identifier = int(row["identifier"], 16)
+            if identifier in identifiers:
+                raise ValueError(f"duplicate device-class identifier: {identifier:#x}")
+            identifiers[identifier] = name
+        unit = record["unit_ranges"]["module_values" if key == "outdoor_unit" else "unit_values"]
+        label = f"{name}:"
+        ranges.append(
+            f"	{label:<{class_width}} {{first: {unit['first']}, last: {unit['last']}, "
+            f"displayOffset: {record['display_offset']}}},"
+        )
+    outdoor = source["classes"]["outdoor_unit"]["unit_ranges"]["system_values"]
+    if outdoor["first"] != outdoor["last"]:
+        raise ValueError("expected one outdoor system-register unit")
+    rows = ["// Code generated; DO NOT EDIT.", "", "package canbusreg", "",
+            "var greeVRFClassByIdentifier = map[uint16]GreeVRFDeviceClass{"]
+    rows.extend(f"	{identifier:#06x}: {name}," for identifier, name in sorted(identifiers.items()))
+    rows.extend(["}", "", "var greeVRFClassRanges = map[GreeVRFDeviceClass]struct{ first, last, displayOffset uint8 }{"])
+    rows.extend(ranges)
+    rows.extend(["}", "", f"const greeVRFOutdoorSystemUnit = {outdoor['first']}", "",
+                 "var greeVRFAlternateProjectionIdentifiers = map[uint16]struct{}{"])
+    rows.extend(f"	{int(row['identifier'], 16):#06x}: {{}}," for row in source["m115_selectors"])
+    rows.extend(["}", ""])
+    return "\n".join(rows).encode("utf-8")
+
+
 def generate(root, check=False, report=print):
+    expected_files = [(output_name(domain), render(root, domain)) for domain in DOMAINS]
+    expected_files.append((DEVICE_CLASSES_OUTPUT, render_device_classes(root)))
     matches = True
-    for domain in DOMAINS:
-        expected = render(root, domain)
-        output = root / output_name(domain)
+    for name, expected in expected_files:
+        output = root / name
         if not check:
             output.write_bytes(expected)
         elif not output.is_file() or output.read_bytes() != expected:

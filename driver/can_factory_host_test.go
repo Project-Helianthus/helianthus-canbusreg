@@ -97,18 +97,27 @@ func hostInstance(key, iface, options string) semhost.InstanceConfig {
 	}
 }
 
-func openHost(t *testing.T, at time.Time, scripts map[string]replay.Script, instances []semhost.InstanceConfig) (*semhost.Site, *hostFactory) {
+func openHost(t *testing.T, at time.Time, scripts map[string]replay.Script, instances []semhost.InstanceConfig) (*semhost.Site, *hostFactory, map[string]*replayBarrier) {
 	t.Helper()
+	sources := make(map[string]*replayBarrier, len(scripts))
+	for name, script := range scripts {
+		source, err := replay.Open(script)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sources[name] = &replayBarrier{Source: source, count: len(script.Frames), done: make(chan struct{})}
+	}
 	factory := NewFactory()
 	factory.write = nil
 	factory.open = func(name string) (receiver.Receiver, error) {
-		script, ok := scripts[name]
+		source, ok := sources[name]
 		if !ok {
 			return nil, fmt.Errorf("no recorded frames for %s", name)
 		}
-		return replay.Open(script)
+		return source, nil
 	}
-	return openConfiguredHost(t, at, factory, instances)
+	site, tracked := openConfiguredHost(t, at, factory, instances)
+	return site, tracked, sources
 }
 
 func openConfiguredHost(t *testing.T, at time.Time, factory *Factory, instances []semhost.InstanceConfig) (*semhost.Site, *hostFactory) {
@@ -222,45 +231,20 @@ func TestSecondHostReplaysConfiguredProfiles(t *testing.T) {
 func profileCapture(t *testing.T, at time.Time) string {
 	t.Helper()
 	scripts, instances := profileScripts(t)
-	site, tracked := openHost(t, at, scripts, instances)
+	site, tracked, sources := openHost(t, at, scripts, instances)
 	for key, iface := range map[string]string{
 		"alpha": "can0", "bravo": "can1", "local": "can2", "plain": "can3",
 		"watch": "can4", "limits": "can5", "families": "can6",
 	} {
 		inst := tracked.take(key)
 		want := uint64(len(scripts[iface].Frames))
-		waitReceived(t, inst, want)
+		waitReplay(t, sources[iface], inst)
 		received, skipped, _ := inst.counts()
 		if received != want || skipped != 0 {
 			t.Fatalf("%s received=%d skipped=%d frames=%d", key, received, skipped, want)
 		}
 	}
-	return settledLines(t, site)
-}
-
-// settledLines waits until the host capture repeats and includes the measurement
-// state of charge. A receive count moves before that frame's batch commits.
-func settledLines(t *testing.T, site *semhost.Site) string {
-	t.Helper()
-	var prev string
-	same := 0
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		got := publishedLines(t, site)
-		if got == prev && strings.Contains(got, "can/alpha/battery storage.state.soc ") {
-			same++
-			if same >= 2 {
-				return got
-			}
-		} else {
-			same = 0
-		}
-		prev = got
-		if time.Now().After(deadline) {
-			t.Fatalf("capture did not settle\n%s", got)
-		}
-		time.Sleep(time.Millisecond)
-	}
+	return publishedLines(t, site)
 }
 
 func requirePublished(t *testing.T, capture, subject, fact, unit, value string) {
@@ -380,7 +364,7 @@ func TestSecondHostCommandsMatchAcrossRuns(t *testing.T) {
 func commandTrace(t *testing.T) string {
 	t.Helper()
 	scripts, instances := commandScripts()
-	_, tracked := openHost(t, time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC), scripts, instances)
+	_, tracked, _ := openHost(t, time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC), scripts, instances)
 	heart := newGateClock()
 	events := &recordingClock{}
 	still := Clock{Now: func() time.Duration { return 0 }}

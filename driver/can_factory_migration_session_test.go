@@ -226,26 +226,47 @@ func projectSessionScript(t *testing.T, name string) replay.Script {
 	return replay.Script{}
 }
 
-type sessionSource struct {
+type replayBarrier struct {
 	*replay.Source
-	*replay.Bus
 	records []receiver.Record
 	count   int
 	done    chan struct{}
 }
 
-func (s *sessionSource) Receive(ctx context.Context) (receiver.Record, error) {
-	// The instance has processed and published the preceding frame before it
-	// calls Receive again. This barrier also covers frames that bind nothing.
+func (s *replayBarrier) Receive(ctx context.Context) (receiver.Record, error) {
+	// The driver completes the preceding frame's publication before entering
+	// Receive again, including when a frame binds nothing.
 	if len(s.records) == s.count {
 		close(s.done)
 		s.count = -1
 	}
-	r, err := s.Source.Receive(ctx)
+	record, err := s.Source.Receive(ctx)
 	if err == nil {
-		s.records = append(s.records, r)
+		s.records = append(s.records, record)
 	}
-	return r, err
+	return record, err
+}
+
+func waitReplay(t *testing.T, source *replayBarrier, inst *instance) {
+	t.Helper()
+	ctx := context.Background()
+	if deadline, ok := t.Deadline(); ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, deadline)
+		defer cancel()
+	}
+	select {
+	case <-source.done:
+	case <-inst.TerminalFailure():
+		t.Fatal("driver stopped before completing the replay")
+	case <-ctx.Done():
+		t.Fatal("driver did not complete the replay before the test deadline")
+	}
+}
+
+type sessionSource struct {
+	*replayBarrier
+	*replay.Bus
 }
 
 func openProjectSession(t *testing.T, config semhost.InstanceConfig, script replay.Script, at time.Time) (*semhost.Site, *hostFactory, *sessionSource) {
@@ -258,7 +279,7 @@ func openProjectSession(t *testing.T, config semhost.InstanceConfig, script repl
 	if err != nil {
 		t.Fatal(err)
 	}
-	recv := &sessionSource{Source: source, Bus: bus, count: len(script.Frames), done: make(chan struct{})}
+	recv := &sessionSource{replayBarrier: &replayBarrier{Source: source, count: len(script.Frames), done: make(chan struct{})}, Bus: bus}
 	factory, err := NewFactoryWithSource(func(name string) (receiver.Receiver, error) {
 		if name != script.Interface {
 			return nil, fmt.Errorf("unexpected interface %q", name)
@@ -290,11 +311,7 @@ func openProjectSession(t *testing.T, config semhost.InstanceConfig, script repl
 	if err := site.WaitInitial(ctx); err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case <-recv.done:
-	case <-time.After(time.Second):
-		t.Fatal("session did not consume every frame")
-	}
+	waitReplay(t, recv.replayBarrier, tracked.take(string(config.Instance)))
 	return site, tracked, recv
 }
 

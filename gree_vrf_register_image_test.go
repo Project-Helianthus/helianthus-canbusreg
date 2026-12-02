@@ -24,6 +24,8 @@ func TestGreeVRFRegisterImageVectors(t *testing.T) {
 			Receipt    int
 		}
 	}
+	// Source: helianthus-docs-canbus @ 0579cb1b0d232dce44653ed768e5151ff2ec8ccb
+	// protocols/gree/gree-vrf-can-register-model-vectors.json (formatting differs).
 	data, err := os.ReadFile("testdata/gree_vrf_register_model_vectors.json")
 	if err != nil {
 		t.Fatal(err)
@@ -46,9 +48,11 @@ func TestGreeVRFRegisterImageVectors(t *testing.T) {
 				}
 				e := greeCandidateEvidence(t, iface, row.ID, raw)
 				e.Monotonic = time.Duration(index+1) * time.Second
-				if !image.Apply(e, row.Bits) {
+				next, applied := image.WithObservation(e, row.Bits)
+				if !applied {
 					t.Fatal("rejected fragment")
 				}
+				image = next
 			}
 			for _, read := range row.Reads {
 				raw, received, present := image.Read(read.Coordinate, read.Width)
@@ -95,5 +99,39 @@ func TestGreeVRFRegisterImageKeyFences(t *testing.T) {
 				t.Fatalf("lost last known value: %x", got)
 			}
 		})
+	}
+}
+
+func TestGreeVRFRegisterImageWithObservationLeavesInputUnchanged(t *testing.T) {
+	iface := greeCandidateInterface(t)
+	image := NewGreeVRFRegisterImage(GreeVRFRegisterKey{iface, GreeVRFData, 0x20, 0x21})
+	base := greeCandidateEvidence(t, iface, 0x1effd021, []byte{0x1b, 0x34, 0x12})
+	base.Monotonic = time.Second
+	if !image.Apply(base, false) {
+		t.Fatal("rejected initial fragment")
+	}
+	update := greeCandidateEvidence(t, iface, 0x1effd021, []byte{0x1b, 0x78})
+	update.Monotonic = 2 * time.Second
+	next, ok := image.WithObservation(update, false)
+	if !ok {
+		t.Fatal("rejected matching fragment")
+	}
+	if raw, received, present := image.Read(0x1b, 1); !present || received != time.Second || hex.EncodeToString(raw) != "34" {
+		t.Fatalf("input changed: %x %s %v", raw, received, present)
+	}
+	if raw, received, present := next.Read(0x1b, 1); !present || received != 2*time.Second || hex.EncodeToString(raw) != "78" {
+		t.Fatalf("missing update: %x %s %v", raw, received, present)
+	}
+	if raw, received, present := next.Read(0x1b, 2); !present || received != time.Second || hex.EncodeToString(raw) != "3412" {
+		t.Fatalf("lost last complete value: %x %s %v", raw, received, present)
+	}
+	if !image.Apply(greeCandidateEvidence(t, iface, 0x1effd021, []byte{0xff, 0x00}), false) {
+		t.Fatal("original rejected a valid zero")
+	}
+	if _, _, present := next.Read(0xff, 1); present {
+		t.Fatal("new image shares mutable fragments with its input")
+	}
+	if rejected, applied := next.WithObservation(greeCandidateEvidence(t, iface, 0x1effd021, []byte{0xff, 0x00, 0x01}), false); applied || rejected != nil {
+		t.Fatal("accepted out-of-range fragment")
 	}
 }

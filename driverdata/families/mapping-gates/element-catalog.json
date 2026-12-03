@@ -3856,51 +3856,6 @@
             "version": "1.0.0"
           }
         },
-        "id": "evse.status.interlock",
-        "version": "1.0.0"
-      },
-      "element_kind": "fact",
-      "disposition": "member",
-      "planes": [
-        "control",
-        "diagnostic"
-      ],
-      "admission": {
-        "arm": "accepted_pack",
-        "evidence": [
-          "https://github.com/Project-Helianthus/helianthus-docs-semantic/blob/f4f62ce20ce4b643f8f7d75d97063a1b0d346cee/api/v1/packs/evse-v1.md"
-        ]
-      },
-      "attributes": {
-        "value_kind": "symbol",
-        "subject": {
-          "status": "resolved",
-          "dimension": {
-            "owner": {
-              "kind": "pack",
-              "pack": {
-                "id": "helianthus.pack.evse",
-                "version": "1.0.0"
-              }
-            },
-            "id": "evse.dimension.connector",
-            "version": "1.0.0"
-          },
-          "kind": "resource.connector"
-        },
-        "aggregation": "not_applicable",
-        "direction": "not_applicable"
-      }
-    },
-    {
-      "ref": {
-        "owner": {
-          "kind": "pack",
-          "pack": {
-            "id": "helianthus.pack.evse",
-            "version": "1.0.0"
-          }
-        },
         "id": "evse.status.readiness",
         "version": "1.0.0"
       },
@@ -6077,51 +6032,6 @@
             "version": "1.0.0"
           },
           "kind": "resource.site"
-        },
-        "aggregation": "not_applicable",
-        "direction": "not_applicable"
-      }
-    },
-    {
-      "ref": {
-        "owner": {
-          "kind": "pack",
-          "pack": {
-            "id": "helianthus.pack.infrastructure",
-            "version": "1.0.0"
-          }
-        },
-        "id": "infrastructure.status.interlock",
-        "version": "1.0.0"
-      },
-      "element_kind": "fact",
-      "disposition": "member",
-      "planes": [
-        "control",
-        "diagnostic"
-      ],
-      "admission": {
-        "arm": "accepted_pack",
-        "evidence": [
-          "https://github.com/Project-Helianthus/helianthus-docs-semantic/blob/f4f62ce20ce4b643f8f7d75d97063a1b0d346cee/api/v1/packs/infrastructure-v1.md"
-        ]
-      },
-      "attributes": {
-        "value_kind": "symbol",
-        "subject": {
-          "status": "resolved",
-          "dimension": {
-            "owner": {
-              "kind": "pack",
-              "pack": {
-                "id": "helianthus.pack.infrastructure",
-                "version": "1.0.0"
-              }
-            },
-            "id": "infrastructure.dimension.circuit",
-            "version": "1.0.0"
-          },
-          "kind": "resource.electrical_circuit"
         },
         "aggregation": "not_applicable",
         "direction": "not_applicable"
@@ -11181,51 +11091,6 @@
             "version": "1.1.0"
           },
           "kind": "resource.battery_pack"
-        },
-        "aggregation": "not_applicable",
-        "direction": "not_applicable"
-      }
-    },
-    {
-      "ref": {
-        "owner": {
-          "kind": "pack",
-          "pack": {
-            "id": "helianthus.pack.storage",
-            "version": "1.1.0"
-          }
-        },
-        "id": "storage.status.interlock",
-        "version": "1.1.0"
-      },
-      "element_kind": "fact",
-      "disposition": "member",
-      "planes": [
-        "control",
-        "diagnostic"
-      ],
-      "admission": {
-        "arm": "accepted_pack",
-        "evidence": [
-          "https://github.com/Project-Helianthus/helianthus-docs-semantic/blob/f4f62ce20ce4b643f8f7d75d97063a1b0d346cee/api/v1/packs/storage-bms-v1.md"
-        ]
-      },
-      "attributes": {
-        "value_kind": "symbol",
-        "subject": {
-          "status": "resolved",
-          "dimension": {
-            "owner": {
-              "kind": "pack",
-              "pack": {
-                "id": "helianthus.pack.storage",
-                "version": "1.1.0"
-              }
-            },
-            "id": "storage.dimension.interface",
-            "version": "1.1.0"
-          },
-          "kind": "resource.storage_interface"
         },
         "aggregation": "not_applicable",
         "direction": "not_applicable"

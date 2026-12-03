@@ -445,7 +445,7 @@ func TestPCSBindingsRepeatNoNativeRowAndNoFactOfAnotherBindingTable(t *testing.T
 	}
 }
 
-func TestPCSNativeRowsWithNoStatedElementStayUnboundAndNoInterlockOrSocIsBound(t *testing.T) {
+func TestPCSNativeRowsWithNoStatedElementStayUnboundAndDoNotFeedOtherFacts(t *testing.T) {
 	bound := boundPCSIDs()
 	for _, id := range []string{
 		"growatt.bms.pcs.standard.326.soc_low", "growatt.bms.pcs.parallel.326.soc_low",
@@ -460,7 +460,7 @@ func TestPCSNativeRowsWithNoStatedElementStayUnboundAndNoInterlockOrSocIsBound(t
 	}
 	for _, b := range PCSBindings() {
 		switch b.Read.Fact.ID {
-		case "storage.state.soc", "storage.status.interlock", "storage.temperature.cell", "storage.temperature.pack":
+		case "storage.state.soc", "storage.temperature.cell", "storage.temperature.pack":
 			t.Errorf("%s feeds %s", b.NativeID, b.Read.Fact.ID)
 		}
 	}

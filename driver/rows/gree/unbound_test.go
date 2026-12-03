@@ -19,9 +19,9 @@ func TestCompressorFrequencyStaysNativeAndNamesTheMissingShaftRateStatement(t *t
 	}
 }
 
-func TestElectricalPowerAndEnergyStayNativeAndNameTheMissingElement(t *testing.T) {
-	const power = "heat generator module: electrical power element in the pinned catalog"
-	const energy = "heat generator module: electrical energy element in the pinned catalog"
+func TestElectricalPowerAndEnergyStayNativeAndNameTheMissingMeasurementEvidence(t *testing.T) {
+	const power = "electrical power: exact measurement point and flow direction"
+	const energy = "electrical energy: exact counter scope, period, and reset behavior"
 	for _, tc := range []unboundReadVector{
 		{0x14, 0x04, []byte{0x34, 0x12}, "W", 0x1234, 1, power},
 		{0x14, 0x06, []byte{0x45, 0x23}, "kWh", 0x2345, 10, energy},

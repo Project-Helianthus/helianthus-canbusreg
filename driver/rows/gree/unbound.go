@@ -2,10 +2,11 @@ package gree
 
 const (
 	compressor          = "compressor"
-	heatGeneratorModule = "heat generator module"
+	electricalPower     = "electrical power"
+	electricalEnergy    = "electrical energy"
 	shaftRateStatement  = "statement that operating frequency in Hz is shaft rotation rate"
-	electricalPower     = "electrical power element in the pinned catalog"
-	electricalEnergy    = "electrical energy element in the pinned catalog"
+	powerMeasurementGap = "exact measurement point and flow direction"
+	energyCounterGap    = "exact counter scope, period, and reset behavior"
 )
 
 var unboundPoints = map[Coordinate]struct {
@@ -15,11 +16,11 @@ var unboundPoints = map[Coordinate]struct {
 	{0x28, 0x89, bytePoint}: {compressor, shaftRateStatement},
 	{0x28, 0xb3, bytePoint}: {compressor, shaftRateStatement},
 	{0x28, 0xc1, bytePoint}: {compressor, shaftRateStatement},
-	{0x14, 0x04, bytePoint}: {heatGeneratorModule, electricalPower},
-	{0x14, 0x06, bytePoint}: {heatGeneratorModule, electricalEnergy},
-	{0x14, 0x08, bytePoint}: {heatGeneratorModule, electricalEnergy},
-	{0x14, 0x0a, bytePoint}: {heatGeneratorModule, electricalEnergy},
-	{0x14, 0x0c, bytePoint}: {heatGeneratorModule, electricalEnergy},
-	{0x14, 0x10, bytePoint}: {heatGeneratorModule, electricalEnergy},
-	{0x14, 0x14, bytePoint}: {heatGeneratorModule, electricalPower},
+	{0x14, 0x04, bytePoint}: {electricalPower, powerMeasurementGap},
+	{0x14, 0x06, bytePoint}: {electricalEnergy, energyCounterGap},
+	{0x14, 0x08, bytePoint}: {electricalEnergy, energyCounterGap},
+	{0x14, 0x0a, bytePoint}: {electricalEnergy, energyCounterGap},
+	{0x14, 0x0c, bytePoint}: {electricalEnergy, energyCounterGap},
+	{0x14, 0x10, bytePoint}: {electricalEnergy, energyCounterGap},
+	{0x14, 0x14, bytePoint}: {electricalPower, powerMeasurementGap},
 }

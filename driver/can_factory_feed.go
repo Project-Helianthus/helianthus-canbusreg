@@ -15,6 +15,7 @@ import (
 	canbusreg "github.com/Project-Helianthus/helianthus-canbusreg"
 	"github.com/Project-Helianthus/helianthus-canbusreg/driver/certification"
 	"github.com/Project-Helianthus/helianthus-canbusreg/driver/rows/bms"
+	"github.com/Project-Helianthus/helianthus-canbusreg/driver/rows/link"
 	references "github.com/Project-Helianthus/helianthus-canbusreg/driverdata/certification"
 )
 
@@ -47,12 +48,25 @@ func (i *instance) publishReceived(ctx context.Context, session semdriver.Sessio
 	if session == nil || session.Publisher() == nil || i.withdrawn() {
 		return
 	}
-	facts, err := i.boundFacts(evidence)
+	evals, err := i.boundEvaluations(evidence)
 	samples := i.takeGreeSamples()
-	if err != nil || len(facts) == 0 && !i.greeStructureReady() {
+	if err != nil {
 		return
 	}
-	i.stage(ctx, session, evidence, facts, greeSamplesFor(facts, samples))
+	facts := orderedFacts(evals)
+	if len(facts) == 0 && !i.greeStructureReady() {
+		return
+	}
+	project := i.config.Options.Profile == ProfileLINK || i.config.Options.Profile == ProfilePCS
+	if project {
+		facts, samples = i.projectPublication(session, facts, evals)
+	} else {
+		samples = greeSamplesFor(facts, samples)
+	}
+	committed := i.stage(ctx, session, evidence, facts, samples)
+	if project {
+		facts = committed
+	}
 	i.certify(ctx, session, evidence, facts)
 }
 
@@ -94,31 +108,31 @@ func (i *instance) withdrawn() bool {
 	return i.fenced
 }
 
-func (i *instance) boundFacts(evidence canbusreg.Evidence) ([]semreg.FactCandidate, error) {
+func (i *instance) boundEvaluations(evidence canbusreg.Evidence) (map[string]roweval.Evaluation, error) {
 	frame := evidence.Frame
-	var (
-		evals map[string]roweval.Evaluation
-		err   error
-	)
 	switch i.config.Options.Profile {
 	case ProfileV104:
-		table := bms.V104Table()
-		evals, _, err = bms.EvaluateFrame(table, frame, i.acquired(evidence, table.Bindings))
+		acquired := i.acquired(evidence, bms.V104PublicationBindings())
+		acquired.Observation = acquired.Template.Evidence[0]
+		return bms.EvaluateV104Publication(frame, acquired)
 	case ProfileV108:
 		table := bms.V108Table()
-		evals, _, err = bms.EvaluateV108Frame(frame, i.acquired(evidence, table.Bindings))
+		evals, _, err := bms.EvaluateV108Frame(frame, i.acquired(evidence, table.Bindings))
+		return evals, err
 	case ProfileCommon:
 		table := bms.CommonTable(i.commonScope())
-		evals, _, err = bms.EvaluateCommonFrame(i.commonScope(), frame, i.acquired(evidence, table.Bindings))
+		evals, _, err := bms.EvaluateCommonFrame(i.commonScope(), frame, i.acquired(evidence, table.Bindings))
+		return evals, err
 	case ProfileMonitor:
 		table := bms.MonitorTable(frame.ID().Value())
-		evals, _, err = bms.EvaluateMonitorFrame(frame, i.acquired(evidence, table.Bindings))
+		evals, _, err := bms.EvaluateMonitorFrame(frame, i.acquired(evidence, table.Bindings))
+		return evals, err
 	default:
-		evals, err = i.profileFacts(evidence)
+		return i.profileFacts(evidence)
 	}
-	if err != nil {
-		return nil, err
-	}
+}
+
+func orderedFacts(evals map[string]roweval.Evaluation) []semreg.FactCandidate {
 	facts := make([]semreg.FactCandidate, 0, len(evals))
 	for _, ev := range evals {
 		if ev.Candidate != nil {
@@ -126,7 +140,7 @@ func (i *instance) boundFacts(evidence canbusreg.Evidence) ([]semreg.FactCandida
 		}
 	}
 	sort.Slice(facts, func(a, b int) bool { return facts[a].CandidateID < facts[b].CandidateID })
-	return facts, nil
+	return facts
 }
 
 // commonScope is the publisher scope of a separately selected common
@@ -294,34 +308,139 @@ func greeSamplesFor(facts []semreg.FactCandidate, samples []semdriver.Sample) []
 	return out
 }
 
-func (i *instance) stage(ctx context.Context, session semdriver.Session, evidence canbusreg.Evidence, facts []semreg.FactCandidate, samples []semdriver.Sample) {
-	facts = qualifyProjectPacks(string(i.key), i.config.Options.Profile, facts)
+func (i *instance) stage(ctx context.Context, session semdriver.Session, evidence canbusreg.Evidence, facts []semreg.FactCandidate, samples []semdriver.Sample) []semreg.FactCandidate {
+	if i.config.Options.Profile == ProfileLINK || i.config.Options.Profile == ProfilePCS {
+		samples = authoritativeProjectSamples(samples)
+		for _, sample := range samples {
+			facts = append(facts, sample.Candidate)
+		}
+		if len(facts) == 0 {
+			return nil
+		}
+		sort.Slice(facts, func(a, b int) bool { return facts[a].CandidateID < facts[b].CandidateID })
+		if session.Native() == nil {
+			samples = nil
+		}
+	}
 	batch, err := i.publicationBatchFor(evidence, facts)
 	if err != nil {
-		return
+		return nil
 	}
 	tx, err := session.Publisher().Begin(ctx)
 	if err != nil {
-		return
+		return nil
 	}
 	if err := tx.Stage(batch); err != nil {
 		_ = tx.Abort(ctx)
-		return
+		return nil
 	}
 	for _, sample := range samples {
 		if err := tx.DeclareSource(sample.From); err != nil {
 			_ = tx.Abort(ctx)
-			return
+			return nil
 		}
 		if err := tx.StageSample(sample); err != nil {
 			_ = tx.Abort(ctx)
-			return
+			return nil
 		}
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return
+		return nil
 	}
 	i.acceptGreeRevisions(facts)
+	return facts
+}
+
+func (i *instance) projectPublication(session semdriver.Session, facts []semreg.FactCandidate, evals map[string]roweval.Evaluation) ([]semreg.FactCandidate, []semdriver.Sample) {
+	profile := i.config.Options.Profile
+	priorities := link.SourcePriorities()
+	if profile == ProfilePCS {
+		priorities = link.PCSSourcePriorities()
+	}
+	paths := make(map[semreg.CandidateID]string, len(evals))
+	for _, ev := range evals {
+		if ev.Candidate != nil && ev.Native != nil {
+			paths[ev.Candidate.CandidateID] = ev.Native.RowID
+		}
+	}
+	var producer semdriver.NodeRef
+	if native := session.Native(); native != nil {
+		producer = native.Root()
+	}
+	var direct []semreg.FactCandidate
+	samples := make([]semdriver.Sample, 0, len(facts))
+	for _, fact := range qualifyProjectPacks(string(i.key), profile, facts) {
+		path := paths[fact.CandidateID]
+		pack := packDimensionText(fact)
+		if pack == "" || path == "" {
+			continue
+		}
+		priority, ranked := projectSourcePriority(priorities, path, fact.Key.FactID)
+		if !ranked {
+			// A PCS bank has one selected flavor. Its direct bindings have
+			// no declared priority and use the batch publication path.
+			if profile == ProfilePCS {
+				direct = append(direct, fact)
+			}
+			continue
+		}
+		samples = append(samples, semdriver.Sample{
+			From: semdriver.Source{
+				For: semdriver.Element{
+					Subject: semdriver.NodeRef{Bridge: producer.Bridge, ID: semreg.ResourceID(pack)},
+					Key:     fact.Key,
+				},
+				Producer: producer, PathKey: path, Priority: priority,
+			},
+			Candidate: fact,
+		})
+	}
+	return direct, samples
+}
+
+func projectSourcePriority(policy []link.SourcePriority, path string, fact semreg.DefinitionID) (int32, bool) {
+	for _, source := range policy {
+		if source.NativeID == path && source.Fact == fact {
+			return source.Priority, true
+		}
+	}
+	return 0, false
+}
+
+// authoritativeProjectSamples admits a unique leader per element in this
+// transaction. Native rows keep every same-frame representation.
+func authoritativeProjectSamples(samples []semdriver.Sample) []semdriver.Sample {
+	type element struct {
+		subject semdriver.NodeRef
+		key     string
+	}
+	type leader struct {
+		index int
+		tied  bool
+	}
+	leaders := make(map[element]leader, len(samples))
+	for n, sample := range samples {
+		raw, err := semreg.CanonicalJSON(sample.From.For.Key)
+		if err != nil {
+			continue
+		}
+		e := element{subject: sample.From.For.Subject, key: string(raw)}
+		best, found := leaders[e]
+		switch {
+		case !found || sample.From.Priority > samples[best.index].From.Priority:
+			leaders[e] = leader{index: n}
+		case sample.From.Priority == samples[best.index].From.Priority:
+			leaders[e] = leader{index: best.index, tied: true}
+		}
+	}
+	out := make([]semdriver.Sample, 0, len(leaders))
+	for _, best := range leaders {
+		if !best.tied {
+			out = append(out, samples[best.index])
+		}
+	}
+	sort.Slice(out, func(a, b int) bool { return out[a].Candidate.CandidateID < out[b].Candidate.CandidateID })
+	return out
 }
 
 func publicationBatch(instance semdriver.InstanceKey, profile Profile, evidence canbusreg.Evidence, facts []semreg.FactCandidate) (semreg.PublicationBatch, error) {

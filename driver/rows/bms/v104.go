@@ -166,13 +166,8 @@ func withoutEmptySlots(c map[string]string) map[string]string {
 // enforces frame admission itself: a 0x312 frame whose count bytes are outside
 // 1 through 254, or a 0x313 frame whose SOC is above 100, yields no rows.
 //
-// The bindings are the signed EX03 patterns and the pack-voltage sibling. The
-// cell bindings (cellBindings) are not in this table: they are added at
-// evaluation, so the table validates against the pack role alone. Values with
-// no signed pattern are not bound here and are listed in the package report as
-// stop items: the protection, warning and interlock symbols, the operating-state
-// symbols, the device limits, the power product, and the resource and relation
-// rows.
+// The cell bindings are added during evaluation. EvaluateV104Publication adds
+// the qualified status bindings and the pack power product.
 func V104Table() roweval.Table[Selector] {
 	rows := []roweval.NativeRow[Selector]{
 		nativeRow(0x311, "charge_voltage_limit", signalSlice{0, 16, bigEndian, false}, "native.decivolt"),

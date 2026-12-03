@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"math/big"
@@ -13,6 +14,8 @@ import (
 	"time"
 
 	"github.com/Project-Helianthus/helianthus-canbus/receiver"
+	"github.com/Project-Helianthus/helianthus-canbusreg/driver/replay"
+	semhost "github.com/Project-Helianthus/helianthus-semreg/semreg/host"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 )
@@ -24,6 +27,8 @@ const v104PayloadProfile = `{"profile":"growatt-bms-can-v104","cache_age":1}`
 type recordingPublisher struct {
 	mu        sync.Mutex
 	batches   []semreg.PublicationBatch
+	sources   []semdriver.Source
+	samples   []semdriver.Sample
 	beginErr  error
 	stageErr  error
 	commitErr error
@@ -48,6 +53,7 @@ func (p *recordingPublisher) snapshot() []semreg.PublicationBatch {
 type recordingTx struct {
 	pub     *recordingPublisher
 	batch   semreg.PublicationBatch
+	sources []semdriver.Source
 	samples []semdriver.Sample
 	links   []semdriver.LinkClaim
 }
@@ -56,7 +62,10 @@ func (t *recordingTx) OperatorLinks([]semreg.NativeBinding) []semreg.IdentityLin
 func (t *recordingTx) AdmitManufacturerSerial(semdriver.ManufacturerSerialClaim) error {
 	return nil
 }
-func (t *recordingTx) DeclareSource(semdriver.Source) error             { return nil }
+func (t *recordingTx) DeclareSource(s semdriver.Source) error {
+	t.sources = append(t.sources, s)
+	return nil
+}
 func (t *recordingTx) DeclareSettingRoute(semdriver.SettingRoute) error { return nil }
 func (t *recordingTx) StageSample(s semdriver.Sample) error {
 	t.samples = append(t.samples, s)
@@ -88,6 +97,8 @@ func (t *recordingTx) Commit(context.Context) error {
 		return t.pub.commitErr
 	}
 	t.pub.batches = append(t.pub.batches, t.batch)
+	t.pub.sources = append(t.pub.sources, t.sources...)
+	t.pub.samples = append(t.pub.samples, t.samples...)
 	return nil
 }
 
@@ -208,8 +219,9 @@ func TestReceivedFrameStagesBoundRowUnits(t *testing.T) {
 	if factByID(batch.FactUpserts, "storage.state.soh") != nil {
 		t.Fatal("SOH staged while its validity bit is clear")
 	}
-	if len(batch.FactUpserts) != 3 {
-		t.Fatalf("facts = %d, want the three bound rows", len(batch.FactUpserts))
+	assertQuantity(t, batch.FactUpserts, "storage.pack.power", "unit.watt", "0.002")
+	if len(batch.FactUpserts) != 4 {
+		t.Fatalf("facts = %d, want voltage, current, SOC and power", len(batch.FactUpserts))
 	}
 	assertNoAccuracy(t, batch.FactUpserts)
 	for _, fact := range batch.FactUpserts {
@@ -223,19 +235,247 @@ func TestReceivedFrameStagesBoundRowUnits(t *testing.T) {
 	record := evidenceOf(t, r, 1, 0x313, false, []byte{0, 1, 0, 2, 0, 0, 50, 90}).RawRecord
 	sum := sha256.Sum256(record[:])
 	got := batch.FactUpserts[0].Evidence[0].Digest
-	if got != semreg.Digest("sha256:"+hexBytes(sum[:])) {
+	if got != semreg.Digest("sha256:"+hex.EncodeToString(sum[:])) {
 		t.Fatalf("evidence digest %s", got)
+	}
+	power := factByID(batch.FactUpserts, "storage.pack.power")
+	if power.Origin.Kind != semreg.OriginDerived || power.Quality.Assertion != semreg.AssertionInferred ||
+		power.Derivation == nil || len(power.Derivation.Inputs) != 2 || len(power.Derivation.Evidence) != 1 ||
+		power.Derivation.Evidence[0].Digest != got || len(power.Evidence) != 1 || power.Evidence[0].Digest != got {
+		t.Fatalf("power provenance %+v", power)
+	}
+	for n, id := range []string{"storage.pack.current", "storage.pack.voltage"} {
+		input := power.Derivation.Inputs[n]
+		operand := factByID(batch.FactUpserts, id)
+		wantPath := semreg.SourcePathRef{
+			BindingID: *operand.BindingID, SourceID: *operand.Origin.SourceID,
+			SourceEpochID: *operand.SourceEpochID, DriverGeneration: *operand.DriverGeneration,
+		}
+		if input.CandidateID != operand.CandidateID || input.CandidateRevision != operand.Revision ||
+			len(input.SourcePaths) != 1 || input.SourcePaths[0] != wantPath ||
+			power.Times.ReceiptMonotonic != operand.Times.ReceiptMonotonic || power.Times.ReceivedAt != operand.Times.ReceivedAt {
+			t.Fatalf("power input %+v does not identify %s", input, id)
+		}
 	}
 }
 
-func hexBytes(raw []byte) string {
-	const digits = "0123456789abcdef"
-	out := make([]byte, len(raw)*2)
-	for i, b := range raw {
-		out[i*2] = digits[b>>4]
-		out[i*2+1] = digits[b&0x0f]
+func TestLinkFeedPublishesFineSOCOverTheWholeEstimate(t *testing.T) {
+	raw, err := marshalProject(Options{Profile: ProfileLINK, CacheAge: time.Second, Sources: twoSources()})
+	if err != nil {
+		t.Fatal(err)
 	}
-	return string(out)
+	scripts := map[string]replay.Script{
+		"can0": scriptOf("can0", 1, replay.Frame{ID: 0x1807F402, Extended: true,
+			Data: []byte{0, 0, 0, 0, 0xF5, 0x01, 45, 0}, Monotonic: time.Millisecond}),
+		"can1": scriptOf("can1", 1, measurementFrame()),
+	}
+	instances := []semhost.InstanceConfig{
+		hostInstance("module-soc", "can0", string(raw)),
+		hostInstance("bank-soc", "can1", pcsOptions("1000000000", "["+openText(1)+"]")),
+	}
+	site, tracked, sources := openHost(t, time.Unix(0, 0), scripts, instances)
+	waitReplay(t, sources["can0"], tracked.take("module-soc"))
+	waitReplay(t, sources["can1"], tracked.take("bank-soc"))
+	const modulePack = "can/module-soc/pack.02"
+	capture := publishedLines(t, site)
+	requirePublished(t, capture, modulePack, "storage.state.soc", "unit.ratio", "0.501")
+	requirePublished(t, capture, "can/bank-soc/pack", "storage.state.soc", "unit.ratio", "0.5")
+	service := hostRuntimeService(site)
+	view, err := service.CaptureView(context.Background(), semdriver.Filter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var links int
+	for _, source := range view.Sources {
+		if source.For.Key.FactID != "storage.state.soc" {
+			continue
+		}
+		if source.For.Subject.ID == modulePack {
+			links++
+			if source.Priority != 200 || source.PathKey != "growatt.bms.link.1807.b4" {
+				t.Fatalf("LINK authority %+v", source)
+			}
+			state := service.Element(source.For, view)
+			if state.Value == nil || state.Value.Quantity == nil ||
+				decimalRat(t, state.Value.Quantity.Number).Cmp(big.NewRat(501, 1000)) != 0 {
+				t.Fatalf("LINK authority sample %+v", state)
+			}
+		}
+	}
+	if links != 1 {
+		t.Fatalf("LINK SOC sources = %d", links)
+	}
+}
+
+func TestLinkPublicationRejectsTiedSourcesWithoutDroppingOtherFacts(t *testing.T) {
+	raw, err := marshalProject(Options{Profile: ProfileLINK, CacheAge: time.Second, Sources: twoSources()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst := plannedNamespace(t, "tied-soc", "can0", string(raw))
+	r := newFakeReceiver(t, "can0", 1)
+	evidence := evidenceOf(t, r, 1, 0x1807F402, true, []byte{0, 0, 0, 0, 0xF5, 0x01, 45, 0})
+	pub := &recordingPublisher{}
+	session := nativeSession{feedSession: feedSession{pub: pub}, reg: &memRegistry{}}
+	evals, err := inst.boundEvaluations(evidence)
+	if err != nil {
+		t.Fatal(err)
+	}
+	direct, overlap := inst.projectPublication(session, orderedFacts(evals), evals)
+	if len(direct) != 0 {
+		t.Fatalf("LINK SOC bypassed source authority: %+v", direct)
+	}
+	if len(overlap) != 2 || overlap[0].From.PathKey == overlap[1].From.PathKey ||
+		overlap[0].From.Priority == overlap[1].From.Priority {
+		t.Fatalf("expected two ranked LINK sources: %+v", overlap)
+	}
+	overlap[1].From.Priority = overlap[0].From.Priority
+	other := overlap[0]
+	other.Candidate.CandidateID += ".other"
+	other.Candidate.Key.FactID = "storage.state.soh"
+	other.From.For.Key = other.Candidate.Key
+	other.From.PathKey = "other.source"
+	inst.stage(context.Background(), session, evidence, nil, append(overlap, other))
+	batches := pub.snapshot()
+	if len(batches) != 1 || len(batches[0].FactUpserts) != 1 ||
+		batches[0].FactUpserts[0].CandidateID != other.Candidate.CandidateID {
+		t.Fatalf("tied SOC must leave the unrelated fact intact: %+v", batches)
+	}
+	if len(pub.sources) != 1 || pub.sources[0].PathKey != other.From.PathKey ||
+		len(pub.samples) != 1 || pub.samples[0].Candidate.CandidateID != other.Candidate.CandidateID {
+		t.Fatalf("transaction recorded sources %+v and samples %+v", pub.sources, pub.samples)
+	}
+}
+
+func TestProjectAuthorityKeepsDistinctElementKeysSeparate(t *testing.T) {
+	const (
+		packID      = "can/module-soc/pack.02"
+		storagePack = "helianthus.pack.storage"
+		version     = "1.1.0"
+		soc         = "storage.state.soc"
+	)
+	subject := semdriver.NodeRef{Bridge: "bridge.synthetic", ID: packID}
+	// Text "true" and Boolean true must stay distinct if all other fields match.
+	pack, peerPack, yes := "true", "can/module-soc/pack.03", true
+	packValue := semreg.Value{Kind: semreg.ValueText, Text: &pack}
+	dimensions := []semreg.Dimension{{ID: "storage.dimension.pack", Value: packValue}}
+	tests := []struct {
+		name       string
+		subject    semdriver.NodeRef
+		packID     semreg.DefinitionID
+		version    semreg.SemanticVersion
+		factID     semreg.DefinitionID
+		dimensions []semreg.Dimension
+	}{
+		{"subject bridge", semdriver.NodeRef{Bridge: "bridge.other", ID: packID}, storagePack, version, soc, dimensions},
+		{"subject resource", semdriver.NodeRef{Bridge: subject.Bridge, ID: "can/peer/pack.02"}, storagePack, version, soc, dimensions},
+		{"pack definition", subject, "helianthus.pack.synthetic", version, soc, dimensions},
+		{"pack version", subject, storagePack, "1.2.0", soc, dimensions},
+		{"fact definition", subject, storagePack, version, "storage.state.soh", dimensions},
+		{"dimension definition", subject, storagePack, version, soc, []semreg.Dimension{
+			{ID: "storage.dimension.module", Value: packValue},
+		}},
+		{"dimension presence", subject, storagePack, version, soc, []semreg.Dimension{}},
+		{"dimension value", subject, storagePack, version, soc, []semreg.Dimension{
+			{ID: "storage.dimension.pack", Value: semreg.Value{Kind: semreg.ValueText, Text: &peerPack}},
+		}},
+		{"dimension kind", subject, storagePack, version, soc, []semreg.Dimension{
+			{ID: "storage.dimension.pack", Value: semreg.Value{Kind: semreg.ValueBoolean, Boolean: &yes}},
+		}},
+	}
+	base := semdriver.Element{
+		Subject: subject,
+		Key: semreg.FactKey{
+			PackID: storagePack, PackVersion: version, FactID: soc, Dimensions: dimensions,
+		},
+	}
+	first := semdriver.Sample{
+		From:      semdriver.Source{For: base, PathKey: "fine", Priority: 200},
+		Candidate: semreg.FactCandidate{CandidateID: "candidate.fine", Key: base.Key},
+	}
+	for _, tc := range tests {
+		second := first
+		second.From.For = semdriver.Element{
+			Subject: tc.subject,
+			Key: semreg.FactKey{
+				PackID: tc.packID, PackVersion: tc.version, FactID: tc.factID, Dimensions: tc.dimensions,
+			},
+		}
+		second.From.PathKey = "other"
+		second.Candidate.CandidateID = "candidate.other"
+		second.Candidate.Key = second.From.For.Key
+		got := authoritativeProjectSamples([]semdriver.Sample{first, second})
+		if len(got) != 2 || got[0].Candidate.CandidateID != first.Candidate.CandidateID ||
+			got[1].Candidate.CandidateID != second.Candidate.CandidateID {
+			t.Errorf("%s: two equal priorities on distinct elements must not contend: %+v", tc.name, got)
+		}
+	}
+}
+
+func TestV104HostPublishesSignedPowerAndWithholdsRejectedObservations(t *testing.T) {
+	const key = "signed-power"
+	good := replay.Frame{ID: 0x313, Data: []byte{0x14, 0x01, 0xFF, 0x9C, 0, 0, 50, 90}, Monotonic: time.Millisecond}
+	bad := replay.Frame{ID: 0x313, Data: []byte{0x12, 0x34, 0, 0x7B, 0, 0, 101, 90}, Monotonic: 2 * time.Millisecond}
+	scripts := map[string]replay.Script{"can0": scriptOf("can0", 1, good, bad)}
+	site, tracked, sources := openHost(t, time.Unix(0, 0), scripts, []semhost.InstanceConfig{
+		hostInstance(key, "can0", profileMeasurement),
+	})
+	waitReplay(t, sources["can0"], tracked.take(key))
+	requirePublished(t, publishedLines(t, site), "can/"+key+"/battery", "storage.pack.power", "unit.watt", "-512.1")
+
+	inst := plannedNamespace(t, "missing-voltage", "can0", v104PayloadProfile)
+	r := newFakeReceiver(t, "can0", 1)
+	rejectedVoltage := evidenceOf(t, r, 2, 0x313, false, []byte{0xFF, 0xFF, 0, 0x7B, 0, 0, 50, 90})
+	publishFacts(t, inst, evidenceOf(t, r, 1, good.ID, false, good.Data))
+	facts := publishFacts(t, inst, rejectedVoltage)
+	assertQuantity(t, facts, "storage.pack.current", "unit.ampere", "12.3")
+	if factByID(facts, "storage.pack.power") != nil || factByID(facts, "storage.pack.voltage") != nil {
+		t.Fatal("a refused voltage supplied an operand")
+	}
+}
+
+func TestV104StatusUsesOnlyAdmittedFrameDispositions(t *testing.T) {
+	tests := []struct {
+		name string
+		id   uint32
+		data []byte
+		want map[semreg.DefinitionID]string
+	}{
+		{"soft start and limits stay native", 0x311, []byte{2, 58, 0, 123, 1, 89, 0xDF, 0xFC}, nil},
+		{"standby", 0x311, []byte{2, 58, 0, 123, 1, 89, 0xDF, 0xFD}, map[semreg.DefinitionID]string{"storage.status.operating": "standby"}},
+		{"charging", 0x311, []byte{0, 0, 0, 0, 0, 0, 0, 2}, map[semreg.DefinitionID]string{"storage.status.operating": "active"}},
+		{"discharging", 0x311, []byte{0, 0, 0, 0, 0, 0, 0, 3}, map[semreg.DefinitionID]string{"storage.status.operating": "active"}},
+		{"protection only", 0x312, []byte{0, 4, 0x21, 8, 1, 0, 0, 16}, map[semreg.DefinitionID]string{"storage.status.protection": "active", "storage.status.warning": "clear"}},
+		{"warning only", 0x312, []byte{0, 3, 0x21, 1, 1, 0, 0, 16}, map[semreg.DefinitionID]string{"storage.status.protection": "clear", "storage.status.warning": "present"}},
+		{"first byte of both groups", 0x312, []byte{0x80, 3, 0x23, 8, 1, 0, 0, 16}, map[semreg.DefinitionID]string{"storage.status.protection": "active", "storage.status.warning": "present"}},
+		{"reserved bits only", 0x312, []byte{0, 3, 0x21, 8, 1, 0, 0, 16}, map[semreg.DefinitionID]string{"storage.status.protection": "clear", "storage.status.warning": "clear"}},
+		{"rejected pack count", 0x312, []byte{0, 0, 0, 0, 0, 0, 0, 16}, nil},
+		{"rejected cell count", 0x312, []byte{0, 0, 0, 0, 1, 0, 0, 255}, nil},
+	}
+	inst := plannedNamespace(t, "status", "can0", v104PayloadProfile)
+	r := newFakeReceiver(t, "can0", 1)
+	for n, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			evidence := evidenceOf(t, r, uint64(n+1), tc.id, false, tc.data)
+			facts := publishFacts(t, inst, evidence)
+			if len(facts) != len(tc.want) {
+				t.Fatalf("published %d facts, want %d", len(facts), len(tc.want))
+			}
+			for _, fact := range facts {
+				id := fact.Key.FactID
+				token, ok := tc.want[id]
+				if !ok || fact.Value == nil || fact.Value.Symbol == nil ||
+					*fact.Value.Symbol != (semreg.Symbol{Namespace: id, Token: string(id) + "." + token, Known: true}) {
+					t.Fatalf("%s symbol %+v", id, fact.Value)
+				}
+				if fact.Times.ReceiptMonotonic.Nanoseconds != semreg.Uint64(strconv.FormatInt(evidence.Monotonic.Nanoseconds(), 10)) ||
+					fact.Times.SourceAt != nil || fact.Times.PhenomenonAt != nil ||
+					len(fact.Evidence) != 1 || fact.Evidence[0] != frameEvidence(evidence.RawRecord[:]) {
+					t.Fatalf("%s observation time or evidence: %+v", id, fact)
+				}
+			}
+		})
+	}
 }
 
 func TestRefusedAndMalformedFramesStageNothing(t *testing.T) {
@@ -266,9 +506,8 @@ func TestRefusedAndMalformedFramesStageNothing(t *testing.T) {
 
 func TestCommonProjectionStagesOnlyASelectedScope(t *testing.T) {
 	payload := []byte{0, 1, 0, 2, 0, 0, 50, 90}
-	selection := func(scope string) string {
-		return `{"profile":"growatt-bms-can-common","selection":{"scope":"` + scope + `","flavor":"pcs-standard","project_code":"QAAA","release":"0006","direction":"bms-to-pcs","bank":"ordinary","endpoint":"coordinator","epoch":1}}`
-	}
+	const selectionPrefix = `{"profile":"growatt-bms-can-common","selection":{"scope":"`
+	const selectionSuffix = `","flavor":"pcs-standard","project_code":"QAAA","release":"0006","direction":"bms-to-pcs","bank":"ordinary","endpoint":"coordinator","epoch":1}}`
 	t.Run("unknown scope", func(t *testing.T) {
 		pub := &recordingPublisher{}
 		inst, r := startFeed(t, "a", "can0", 3, `{"profile":"growatt-bms-can-common"}`, pub)
@@ -282,7 +521,7 @@ func TestCommonProjectionStagesOnlyASelectedScope(t *testing.T) {
 	for _, scope := range []string{"local", "aggregate"} {
 		t.Run(scope, func(t *testing.T) {
 			pub := &recordingPublisher{}
-			_, r := startFeed(t, "a", "can0", 3, selection(scope), pub)
+			_, r := startFeed(t, "a", "can0", 3, selectionPrefix+scope+selectionSuffix, pub)
 			r.push(1, 0x313, false, payload...)
 			batch := waitBatches(t, pub, 1)[0]
 			assertQuantity(t, batch.FactUpserts, "storage.state.soc", "unit.ratio", "0.5")
@@ -293,7 +532,7 @@ func TestCommonProjectionStagesOnlyASelectedScope(t *testing.T) {
 	}
 	t.Run("short frame", func(t *testing.T) {
 		pub := &recordingPublisher{}
-		inst, r := startFeed(t, "a", "can0", 3, selection("local"), pub)
+		inst, r := startFeed(t, "a", "can0", 3, selectionPrefix+"local"+selectionSuffix, pub)
 		r.push(1, 0x311, false, 1, 2, 3)
 		waitFor(t, "frame", func() bool { _, _, latest := inst.counts(); return latest != nil })
 		time.Sleep(20 * time.Millisecond)

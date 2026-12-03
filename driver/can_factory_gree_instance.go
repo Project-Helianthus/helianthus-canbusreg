@@ -12,6 +12,7 @@ import (
 	"github.com/Project-Helianthus/helianthus-canbus"
 
 	canbusreg "github.com/Project-Helianthus/helianthus-canbusreg"
+	"github.com/Project-Helianthus/helianthus-canbusreg/driver/certification"
 	"github.com/Project-Helianthus/helianthus-canbusreg/driver/rows/gree"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
@@ -385,7 +386,7 @@ func (i *instance) greeEvaluations() (map[string]roweval.Evaluation, error) {
 	for _, item := range touched {
 		anchor, ok := i.anchorOf(item.point.Key.Unit)
 		row, bound := greeReadBinding(item.point)
-		if !ok || !bound || !greeSubject(row.Subject) {
+		if !ok || !bound || !greeFactoryBinding(row) {
 			continue
 		}
 		i.evaluateGreePoint(out, item, row, anchor, classes[anchor], bridge)
@@ -393,8 +394,8 @@ func (i *instance) greeEvaluations() (map[string]roweval.Evaluation, error) {
 	return out, nil
 }
 
-func greeSubject(subject string) bool {
-	return subject == "terminal_unit" || subject == "zone"
+func greeFactoryBinding(row gree.ReadBinding) bool {
+	return row.Subject == "terminal_unit" || row.Subject == "zone" || row.Field == gree.ModuleOperation
 }
 
 func greeReadBinding(point canbusreg.GreeVRFTypedPoint) (gree.ReadBinding, bool) {
@@ -423,16 +424,26 @@ func (i *instance) evaluateGreePoint(out map[string]roweval.Evaluation, item gre
 	if err != nil {
 		return
 	}
-	power := i.greePower(evidence, point.Key.Family, point.Key.Unit)
+	if row.Field == gree.ModuleOperation {
+		priority := certification.LowestPriority
+		i.admitGree(out, item, point, gree.ReadInput{
+			Equipment: eq, Subject: eq.Producer, Dimension: string(eq.Producer.ID), Priority: &priority,
+		}, greeBindingID(string(i.key), anchor, "", false), eq.Producer.ID, row.Subject, "")
+		return
+	}
 	if row.Subject == "terminal_unit" {
 		priority := greeDeclaredPriority(i.config.Options.Units, anchor)
 		i.admitGree(out, item, point, gree.ReadInput{
 			Equipment: eq, Subject: eq.Producer, Dimension: string(eq.Producer.ID),
-			Priority: priority, Power: power,
+			Priority: priority, Power: i.greePower(evidence, point.Key.Family, point.Key.Unit),
 		}, greeBindingID(string(i.key), anchor, "", false), eq.Producer.ID, row.Subject, "")
 		return
 	}
 	unit, _ := i.config.Options.Units.find(anchor)
+	if row.Field == gree.ZoneHumidity {
+		i.evaluateGreeHumidity(out, item, row, eq, unit, bridge)
+		return
+	}
 	for _, zone := range unit.Zones {
 		priority, ok := i.config.Options.Units.Priority(anchor, zone.Zone)
 		ref, err := ZoneKey(bridge, i.key, zone.Zone).Ref()
@@ -441,7 +452,7 @@ func (i *instance) evaluateGreePoint(out map[string]roweval.Evaluation, item gre
 		}
 		i.admitGree(out, item, point, gree.ReadInput{
 			Equipment: eq, Subject: ref, Dimension: string(ref.ID),
-			ZoneBasis: relationBasis(unit, zone), Priority: priority, Power: power,
+			ZoneBasis: relationBasis(unit, zone), Priority: priority,
 		}, greeBindingID(string(i.key), anchor, zone.Zone, true), ref.ID, row.Subject, zone.Zone)
 	}
 }
@@ -649,13 +660,13 @@ func greeRoleIndex() semreg.DefinitionIndex {
 	}
 	seen := map[semreg.DefinitionID]bool{}
 	for _, row := range gree.ReadRows() {
-		if !greeSubject(row.Subject) || seen[row.Field] {
+		if !greeFactoryBinding(row) || seen[row.Field] {
 			continue
 		}
 		seen[row.Field] = true
 		idx.Fields = append(idx.Fields, ref(row.Field))
 	}
-	for _, role := range []string{"terminal_unit", "zone"} {
+	for _, role := range []string{"terminal_unit", "zone", "heat_generator"} {
 		idx.Services = append(idx.Services, ref(semreg.DefinitionID("thermal.service."+role)))
 		idx.Capabilities = append(idx.Capabilities, ref(semreg.DefinitionID("thermal.capability.read."+role)))
 	}
@@ -695,27 +706,41 @@ func (i *instance) greeRecords() ([]semreg.Resource, []semreg.RelationInstance) 
 	}
 	var resources []semreg.Resource
 	var relations []semreg.RelationInstance
-	seenZone := map[string]semreg.ResourceID{}
+	zones := map[string]semreg.ResourceID{}
 	for _, unit := range i.config.Options.Units {
-		if classes[unit.Anchor] != canbusreg.GreeVRFIndoorUnit {
+		class := classes[unit.Anchor]
+		if class == 0 {
 			continue
 		}
 		from, err := GreeEquipmentKey(bridge, i.key, unit.Anchor).Ref()
 		if err != nil {
 			continue
 		}
-		resources = append(resources, greeEquipmentResource(string(i.key), unit.Anchor, from.ID))
+		for _, zone := range []*GreeHumidityZone{unit.HumiditySensorZone, unit.WiredRemoteHumidityZone} {
+			if zone != nil && zone.Priority != nil {
+				if to, err := ZoneKey(bridge, i.key, zone.Zone).Ref(); err == nil {
+					zones[zone.Zone] = to.ID
+				}
+			}
+		}
+		if class == canbusreg.GreeVRFOutdoorUnit {
+			resources = append(resources, greeEquipmentResource(string(i.key), unit.Anchor, from.ID, "resource.heat_generator"))
+		}
+		if class != canbusreg.GreeVRFIndoorUnit {
+			continue
+		}
+		resources = append(resources, greeEquipmentResource(string(i.key), unit.Anchor, from.ID, "resource.terminal_unit"))
 		for _, zone := range unit.Zones {
 			to, err := ZoneKey(bridge, i.key, zone.Zone).Ref()
 			if err != nil {
 				continue
 			}
-			if _, ok := seenZone[zone.Zone]; !ok {
-				resources = append(resources, greeZoneResource(string(i.key), zone.Zone, to.ID))
-				seenZone[zone.Zone] = to.ID
-			}
+			zones[zone.Zone] = to.ID
 			relations = append(relations, greeAirSupply(string(i.key), unit, zone, from.ID, to.ID))
 		}
+	}
+	for zone, id := range zones {
+		resources = append(resources, greeZoneResource(string(i.key), zone, id))
 	}
 	sort.Slice(resources, func(a, b int) bool { return resources[a].ResourceID < resources[b].ResourceID })
 	sort.Slice(relations, func(a, b int) bool {
@@ -733,10 +758,10 @@ func (i *instance) greeRecords() ([]semreg.Resource, []semreg.RelationInstance) 
 	return resources, relations
 }
 
-func greeEquipmentResource(instance, anchor string, id semreg.ResourceID) semreg.Resource {
+func greeEquipmentResource(instance, anchor string, id semreg.ResourceID, kind semreg.DefinitionID) semreg.Resource {
 	evidence := greeConfigEvidence("gree-equipment." + instance + "." + anchor)
 	return semreg.Resource{
-		ResourceID: id, Kind: "resource.terminal_unit",
+		ResourceID: id, Kind: kind,
 		Anchor: semreg.ResourceAnchor{
 			Class: semreg.AnchorEquipment, Basis: semreg.AnchorOperatorSlot,
 			Slot: textPtr(anchor), Evidence: []semreg.EvidenceRef{evidence},

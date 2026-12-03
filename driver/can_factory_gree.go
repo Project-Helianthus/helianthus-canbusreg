@@ -16,6 +16,7 @@ import (
 	"github.com/Project-Helianthus/helianthus-canbusreg/driver/rows/gree"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
+	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/roweval"
 )
 
 // GreeZoneRelation is one configured association of a unit with a zone.
@@ -29,13 +30,23 @@ type GreeZoneRelation struct {
 	SettingOwner bool   `json:"setting_owner,omitempty"`
 }
 
+// GreeHumidityZone declares the measured zone and the installer basis for one
+// humidity point as reported by a configured unit.
+type GreeHumidityZone struct {
+	Zone     string `json:"zone"`
+	Basis    string `json:"basis"`
+	Priority *int32 `json:"priority,omitempty"`
+}
+
 // GreeUnit is one configured unit: the operator's equipment anchor, the
 // documented unit coordinate of its register image and addressed-write target,
-// and its optional zone relations.
+// and its optional air-supply and humidity associations.
 type GreeUnit struct {
-	Anchor string             `json:"anchor"`
-	Unit   uint8              `json:"unit"`
-	Zones  []GreeZoneRelation `json:"zones,omitempty"`
+	Anchor                  string             `json:"anchor"`
+	Unit                    uint8              `json:"unit"`
+	Zones                   []GreeZoneRelation `json:"zones,omitempty"`
+	HumiditySensorZone      *GreeHumidityZone  `json:"humidity_sensor_zone,omitempty"`
+	WiredRemoteHumidityZone *GreeHumidityZone  `json:"wired_remote_humidity_zone,omitempty"`
 }
 
 // GreeUnits is the instance-local set of configured units.
@@ -71,8 +82,47 @@ func (u GreeUnits) Validate() error {
 			}
 			zones[z.Zone] = true
 		}
+		for _, z := range []*GreeHumidityZone{unit.HumiditySensorZone, unit.WiredRemoteHumidityZone} {
+			if z != nil && (!identityPart.MatchString(z.Zone) || z.Basis == "") {
+				return fmt.Errorf("gree unit %q has a humidity association without a valid zone and basis", unit.Anchor)
+			}
+		}
 	}
 	return nil
+}
+
+func (u GreeUnit) humidityZone(point gree.Coordinate) *GreeHumidityZone {
+	switch point {
+	case (gree.Coordinate{Type: 0x20, Start: 0x09, Kind: canbusreg.GreeVRFDictionaryByte}):
+		return u.HumiditySensorZone
+	case (gree.Coordinate{Type: 0x20, Start: 0x18, Kind: canbusreg.GreeVRFDictionaryByte}):
+		return u.WiredRemoteHumidityZone
+	}
+	return nil
+}
+
+func humidityZoneBasis(unit GreeUnit, point gree.Coordinate, zone GreeHumidityZone) []semreg.EvidenceRef {
+	raw := fmt.Sprintf("%s|%d|%s|%s|%s", unit.Anchor, unit.Unit, point.String(), zone.Zone, zone.Basis)
+	return []semreg.EvidenceRef{{
+		Owner: "driver.canbusreg", Kind: "evidence.configuration.gree_humidity_zone",
+		Digest:   semreg.Digest(fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(raw)))),
+		Contract: "native.can/v1", Access: semreg.EvidenceAccessPublic, Redaction: semreg.RedactionNone,
+	}}
+}
+
+func (i *instance) evaluateGreeHumidity(out map[string]roweval.Evaluation, item greeTouch, row gree.ReadBinding, eq gree.Equipment, unit GreeUnit, bridge semdriver.BridgeID) {
+	zone := unit.humidityZone(row.Point)
+	if zone == nil || zone.Priority == nil {
+		return
+	}
+	ref, err := ZoneKey(bridge, i.key, zone.Zone).Ref()
+	if err != nil {
+		return
+	}
+	i.admitGree(out, item, item.point, gree.ReadInput{
+		Equipment: eq, Subject: ref, Dimension: string(ref.ID), Priority: zone.Priority,
+		MeasuredZone: map[gree.Coordinate][]semreg.EvidenceRef{row.Point: humidityZoneBasis(unit, row.Point, *zone)},
+	}, greeBindingID(string(i.key), unit.Anchor, zone.Zone, true), ref.ID, row.Subject, zone.Zone)
 }
 
 func (u GreeUnits) find(anchor string) (GreeUnit, bool) {

@@ -1,8 +1,11 @@
 package gree
 
 import (
+	"crypto/sha256"
 	"fmt"
+	"slices"
 	"strconv"
+	"strings"
 
 	reg "github.com/Project-Helianthus/helianthus-canbusreg"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
@@ -22,6 +25,11 @@ const (
 	circuit   = "refrigerant_circuit"
 	generator = "heat_generator"
 	setpoint  = "thermal.setpoint.temperature_setpoint"
+
+	// ModuleOperation is the thermal operation field of one outdoor module.
+	ModuleOperation = "thermal.status.heat_generator_operation"
+	// ZoneHumidity is the thermal relative humidity field of one zone.
+	ZoneHumidity = "thermal.measurement.humidity"
 )
 
 var thermalPack = semreg.PackRef{ID: "helianthus.pack.thermal", Version: "1.0.0"}
@@ -32,6 +40,7 @@ func thermal(id semreg.DefinitionID) semreg.DefinitionRef {
 
 var indoorPower = Coordinate{0x1f, 0, bitPoint}
 var setTemperature = Coordinate{0x73, 0, bytePoint}
+var wiredRemoteHumidity = Coordinate{0x20, 0x18, bytePoint}
 
 // ReadBinding associates one typed point with one thermal field and subject role.
 type ReadBinding struct {
@@ -75,12 +84,13 @@ func ReadRows() []ReadBinding {
 		enum(Coordinate{0x1f, 4, bitPoint}, indoor, terminal, "thermal.status.terminal_unit_operation", false, nil, "idle", "active"),
 		{Coordinate{0x20, 0, bytePoint}, indoor, zone, "thermal.measurement.air_temperature", kelvin, false, nil, temperature()},
 		{setTemperature, indoor, zone, setpoint, kelvin, false, []string{"setting.73:00"}, temperature()},
-		{Coordinate{0x20, 9, bytePoint}, 0, zone, "thermal.measurement.humidity", "unit.ratio", false, nil, numeric(1, 100)},
-		{Coordinate{0x20, 0x18, bytePoint}, 0, zone, "thermal.measurement.humidity", "unit.ratio", false, nil, numeric(1, 100)},
+		{Coordinate{0x20, 9, bytePoint}, 0, zone, ZoneHumidity, "unit.ratio", false, nil, numeric(1, 100)},
+		{wiredRemoteHumidity, 0, zone, ZoneHumidity, "unit.ratio", false, nil, numeric(1, 100)},
 		enum(Coordinate{0x21, 0x51, bytePoint}, outdoor, system, "thermal.mode.system", true, nil, "", "off", "cool", "dry", "fan_only", "heat"),
 		enum(Coordinate{0x1f, 0x51, bitPoint}, outdoor, system, "thermal.status.operation", true, nil, "idle", "active"),
 		enum(Coordinate{0x1e, 0x51, bitPoint}, outdoor, system, "thermal.status.fault", true, nil, "clear", "present"),
 		enum(Coordinate{0x1e, 0x8a, bitPoint}, outdoor, generator, "thermal.status.heat_generator_fault", false, nil, "clear", "present"),
+		{Coordinate{0x31, 0x85, bytePoint}, outdoor, generator, ModuleOperation, ModuleOperation, false, nil, roweval.Convert{Hook: "positive-capacity"}},
 		{Coordinate{0x31, 0x91, bytePoint}, outdoor, circuit, "thermal.measurement.refrigerant_high_side_pressure", "unit.pascal", false, nil, numeric(1000, 1)},
 		{Coordinate{0x31, 0x93, bytePoint}, outdoor, circuit, "thermal.measurement.refrigerant_low_side_pressure", "unit.pascal", false, nil, numeric(1000, 1)},
 		{Coordinate{0x20, 0x50, bytePoint}, outdoor, system, "thermal.measurement.outdoor_air_temperature", kelvin, true, nil, temperature()},
@@ -159,7 +169,7 @@ func bindingFor(p reg.GreeVRFTypedPoint, in ReadInput) (ReadBinding, string) {
 		}
 		if row.Subject == zone {
 			basis := in.ZoneBasis
-			if row.Field == "thermal.measurement.humidity" {
+			if row.Field == ZoneHumidity {
 				basis = in.MeasuredZone[c]
 			}
 			if len(basis) == 0 {
@@ -241,6 +251,10 @@ func Evaluate(p reg.GreeVRFTypedPoint, in ReadInput) (ReadResult, error) {
 		out.Missing = "native point absent"
 		return out, nil
 	}
+	if row.Field == ModuleOperation && (p.Value.Status != reg.GreeVRFValueDecoded || p.Value.Denominator <= 0 || p.Value.Numerator <= 0) {
+		out.Missing = "positive running capacity"
+		return out, nil
+	}
 	if row.Field == "thermal.mode.terminal_unit" {
 		power := in.Power
 		if power == nil || !power.Present || coordinate(power.Row) != indoorPower || !in.Equipment.matches(power.Key) || power.Key.Family != p.Key.Family {
@@ -278,14 +292,62 @@ func Evaluate(p reg.GreeVRFTypedPoint, in ReadInput) (ReadResult, error) {
 		return out, nil
 	}
 	b := roweval.BindingRow{NativeID: row.Point.String(), SubjectRole: row.Subject, SpecRef: row.Point.String(), Service: thermal(semreg.DefinitionID("thermal.service." + row.Subject)), Capability: thermal(semreg.DefinitionID("thermal.capability.read." + row.Subject)), Read: &roweval.ReadRow{Fact: thermal(row.Field), Unit: row.Unit, Policy: in.Template.FreshnessPolicy.PolicyID, Dimensions: map[semreg.DefinitionID]string{semreg.DefinitionID("thermal.dimension." + row.Subject): "subject_anchor"}, ToRegistry: row.convert}}
-	t := roweval.Table[Coordinate]{Native: []roweval.NativeRow[Coordinate]{{ID: b.NativeID, At: row.Point, SpecRef: b.SpecRef, Unit: "native.gree", Wire: wire(p.Row.Width)}}, Bindings: []roweval.BindingRow{b}, Hooks: map[string]roweval.RowHook{"power-off": func(_ roweval.DetachedInputs, _ roweval.RowID, _ roweval.Direction, _ roweval.TypedValue) (roweval.DerivedValue, roweval.Reason) {
-		return roweval.DerivedValue{Value: semreg.Value{Kind: semreg.ValueSymbol, Symbol: &semreg.Symbol{Namespace: row.Field, Token: string(row.Field) + ".off", Known: true}}}, ""
-	}}}
+	t := roweval.Table[Coordinate]{Native: []roweval.NativeRow[Coordinate]{{ID: b.NativeID, At: row.Point, SpecRef: b.SpecRef, Unit: "native.gree", Wire: wire(p.Row.Width)}}, Bindings: []roweval.BindingRow{b}, Hooks: map[string]roweval.RowHook{
+		"power-off":         fixedSymbol(row.Field, "off"),
+		"positive-capacity": fixedSymbol(row.Field, "active"),
+	}}
 	d := descriptors[Coordinate](roweval.Codec{Decode: func(_ uint64, _ uint16) (semreg.Decimal, error) { return pointNumber(p) }, Encode: func(n semreg.Decimal, _ uint16) (uint64, error) { return uintNumber(n) }})
-	ev, err := roweval.Evaluate(t, roweval.Acquired[Coordinate]{Selector: row.Point, Payload: p.Value.Raw, Roles: in.Roles, Template: in.Template, Coordinates: map[string]string{"subject_anchor": in.Dimension}, Descriptors: d})
+	ev, err := roweval.Evaluate(t, roweval.Acquired[Coordinate]{Selector: row.Point, Payload: p.Value.Raw, Roles: in.Roles, Template: readProvenance(row, in), Coordinates: map[string]string{"subject_anchor": in.Dimension}, Descriptors: d})
 	out.Evaluation = ev
 	if err != nil {
 		return out, err
 	}
 	return out, nil
+}
+
+func fixedSymbol(field semreg.DefinitionID, suffix string) roweval.RowHook {
+	return func(_ roweval.DetachedInputs, _ roweval.RowID, _ roweval.Direction, _ roweval.TypedValue) (roweval.DerivedValue, roweval.Reason) {
+		return roweval.DerivedValue{Value: semreg.Value{Kind: semreg.ValueSymbol, Symbol: &semreg.Symbol{Namespace: field, Token: string(field) + "." + suffix, Known: true}}}, ""
+	}
+}
+
+func readProvenance(row ReadBinding, in ReadInput) semreg.FactCandidate {
+	tpl := in.Template
+	var extra []semreg.EvidenceRef
+	if row.Field == ZoneHumidity {
+		extra = in.MeasuredZone[row.Point]
+	}
+	var statement string
+	switch {
+	case row.Field == ModuleOperation:
+		statement = "Gree VRF module 31:85 above zero establishes module operation"
+	case row.Point == wiredRemoteHumidity:
+		statement = "Gree VRF wired remote 20:18 measures the zone where the installer declares it located"
+	case row.Field != ZoneHumidity:
+		return tpl
+	}
+	if statement != "" {
+		cert := semreg.EvidenceRef{
+			Owner: "driver.canbusreg", Kind: semreg.EvidenceKindCertification,
+			Digest:   semreg.Digest(fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(statement)))),
+			Contract: "native.can/v1", Access: semreg.EvidenceAccessPublic, Redaction: semreg.RedactionNone,
+		}
+		extra = append(slices.Clone(extra), cert)
+		tpl.Quality.Assertion = semreg.AssertionInferred
+		tpl.BindingID, tpl.SourceEpochID, tpl.DriverGeneration, tpl.Derivation = nil, nil, nil, nil
+		tpl.Origin = semreg.OriginRef{OriginID: tpl.Origin.OriginID, Kind: semreg.OriginDeclared, Evidence: tpl.Origin.Evidence}
+	}
+	tpl.Evidence = mergeReadEvidence(tpl.Evidence, extra)
+	tpl.Origin.Evidence = mergeReadEvidence(tpl.Origin.Evidence, extra)
+	return tpl
+}
+
+func mergeReadEvidence(base, extra []semreg.EvidenceRef) []semreg.EvidenceRef {
+	refs := append(slices.Clone(base), extra...)
+	key := func(ref semreg.EvidenceRef) string {
+		return string(ref.Owner) + "\x00" + string(ref.Kind) + "\x00" + string(ref.Contract) + "\x00" + string(ref.Digest)
+	}
+	compare := func(a, b semreg.EvidenceRef) int { return strings.Compare(key(a), key(b)) }
+	slices.SortFunc(refs, compare)
+	return slices.CompactFunc(refs, func(a, b semreg.EvidenceRef) bool { return compare(a, b) == 0 })
 }

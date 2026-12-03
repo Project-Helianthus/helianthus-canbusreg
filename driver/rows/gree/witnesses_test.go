@@ -211,7 +211,14 @@ func TestReadBindingsPreserveNativeAndCandidateMetadata(t *testing.T) {
 			if err != nil || cand == nil || got.Source == nil || !reflect.DeepEqual(got.Point, p) {
 				t.Fatalf("read: %+v, %v", got, err)
 			}
-			if cand.Key.FactID != field || len(cand.Key.Dimensions) != 1 || cand.Key.Dimensions[0].ID != semreg.DefinitionID("thermal.dimension."+role) || *cand.Key.Dimensions[0].Value.Text != in.Dimension || !reflect.DeepEqual(cand.Quality, in.Template.Quality) || !reflect.DeepEqual(cand.Times, in.Template.Times) || got.Source.For.Subject != in.Subject || got.Source.Priority != -12 {
+			quality := in.Template.Quality
+			if field == ModuleOperation || coordinate(p.Row) == wiredRemoteHumidity {
+				quality.Assertion = semreg.AssertionInferred
+				if cand.Origin.Kind != semreg.OriginDeclared || cand.BindingID != nil || cand.Derivation != nil {
+					t.Fatalf("declared provenance: %+v", cand)
+				}
+			}
+			if cand.Key.FactID != field || len(cand.Key.Dimensions) != 1 || cand.Key.Dimensions[0].ID != semreg.DefinitionID("thermal.dimension."+role) || *cand.Key.Dimensions[0].Value.Text != in.Dimension || !reflect.DeepEqual(cand.Quality, quality) || !reflect.DeepEqual(cand.Times, in.Template.Times) || got.Source.For.Subject != in.Subject || got.Source.Priority != -12 {
 				t.Fatalf("metadata %+v %+v", cand, got.Source)
 			}
 			if cand.Value.Quantity != nil {

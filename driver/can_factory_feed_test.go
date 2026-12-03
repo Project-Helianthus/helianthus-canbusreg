@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"math/big"
@@ -234,7 +235,7 @@ func TestReceivedFrameStagesBoundRowUnits(t *testing.T) {
 	record := evidenceOf(t, r, 1, 0x313, false, []byte{0, 1, 0, 2, 0, 0, 50, 90}).RawRecord
 	sum := sha256.Sum256(record[:])
 	got := batch.FactUpserts[0].Evidence[0].Digest
-	if got != semreg.Digest("sha256:"+hexBytes(sum[:])) {
+	if got != semreg.Digest("sha256:"+hex.EncodeToString(sum[:])) {
 		t.Fatalf("evidence digest %s", got)
 	}
 	power := factByID(batch.FactUpserts, "storage.pack.power")
@@ -347,34 +348,45 @@ func TestLinkPublicationRejectsTiedSourcesWithoutDroppingOtherFacts(t *testing.T
 }
 
 func TestProjectAuthorityKeepsDistinctElementKeysSeparate(t *testing.T) {
+	const (
+		packID      = "can/module-soc/pack.02"
+		storagePack = "helianthus.pack.storage"
+		version     = "1.1.0"
+		soc         = "storage.state.soc"
+	)
+	subject := semdriver.NodeRef{Bridge: "bridge.synthetic", ID: packID}
+	// Text "true" and Boolean true must stay distinct if all other fields match.
+	pack, peerPack, yes := "true", "can/module-soc/pack.03", true
+	packValue := semreg.Value{Kind: semreg.ValueText, Text: &pack}
+	dimensions := []semreg.Dimension{{ID: "storage.dimension.pack", Value: packValue}}
 	tests := []struct {
-		name   string
-		change func(*semdriver.Element)
+		name       string
+		subject    semdriver.NodeRef
+		packID     semreg.DefinitionID
+		version    semreg.SemanticVersion
+		factID     semreg.DefinitionID
+		dimensions []semreg.Dimension
 	}{
-		{"subject bridge", func(e *semdriver.Element) { e.Subject.Bridge = "bridge.other" }},
-		{"subject resource", func(e *semdriver.Element) { e.Subject.ID = "can/peer/pack.02" }},
-		{"pack definition", func(e *semdriver.Element) { e.Key.PackID = "helianthus.pack.synthetic" }},
-		{"pack version", func(e *semdriver.Element) { e.Key.PackVersion = "1.2.0" }},
-		{"fact definition", func(e *semdriver.Element) { e.Key.FactID = "storage.state.soh" }},
-		{"dimension definition", func(e *semdriver.Element) { e.Key.Dimensions[0].ID = "storage.dimension.module" }},
-		{"dimension presence", func(e *semdriver.Element) { e.Key.Dimensions = []semreg.Dimension{} }},
-		{"dimension value", func(e *semdriver.Element) {
-			other := "can/module-soc/pack.03"
-			e.Key.Dimensions[0].Value.Text = &other
+		{"subject bridge", semdriver.NodeRef{Bridge: "bridge.other", ID: packID}, storagePack, version, soc, dimensions},
+		{"subject resource", semdriver.NodeRef{Bridge: subject.Bridge, ID: "can/peer/pack.02"}, storagePack, version, soc, dimensions},
+		{"pack definition", subject, "helianthus.pack.synthetic", version, soc, dimensions},
+		{"pack version", subject, storagePack, "1.2.0", soc, dimensions},
+		{"fact definition", subject, storagePack, version, "storage.state.soh", dimensions},
+		{"dimension definition", subject, storagePack, version, soc, []semreg.Dimension{
+			{ID: "storage.dimension.module", Value: packValue},
 		}},
-		{"dimension kind", func(e *semdriver.Element) {
-			yes := true
-			e.Key.Dimensions[0].Value = semreg.Value{Kind: semreg.ValueBoolean, Boolean: &yes}
+		{"dimension presence", subject, storagePack, version, soc, []semreg.Dimension{}},
+		{"dimension value", subject, storagePack, version, soc, []semreg.Dimension{
+			{ID: "storage.dimension.pack", Value: semreg.Value{Kind: semreg.ValueText, Text: &peerPack}},
+		}},
+		{"dimension kind", subject, storagePack, version, soc, []semreg.Dimension{
+			{ID: "storage.dimension.pack", Value: semreg.Value{Kind: semreg.ValueBoolean, Boolean: &yes}},
 		}},
 	}
-	const packID = "can/module-soc/pack.02"
-	// Text "true" and Boolean true must stay distinct if all other fields match.
-	pack := "true"
 	base := semdriver.Element{
-		Subject: semdriver.NodeRef{Bridge: "bridge.synthetic", ID: packID},
+		Subject: subject,
 		Key: semreg.FactKey{
-			PackID: "helianthus.pack.storage", PackVersion: "1.1.0", FactID: "storage.state.soc",
-			Dimensions: []semreg.Dimension{{ID: "storage.dimension.pack", Value: semreg.Value{Kind: semreg.ValueText, Text: &pack}}},
+			PackID: storagePack, PackVersion: version, FactID: soc, Dimensions: dimensions,
 		},
 	}
 	first := semdriver.Sample{
@@ -382,19 +394,21 @@ func TestProjectAuthorityKeepsDistinctElementKeysSeparate(t *testing.T) {
 		Candidate: semreg.FactCandidate{CandidateID: "candidate.fine", Key: base.Key},
 	}
 	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			second := first
-			second.From.For.Key.Dimensions = append([]semreg.Dimension(nil), base.Key.Dimensions...)
-			tc.change(&second.From.For)
-			second.From.PathKey = "other"
-			second.Candidate.CandidateID = "candidate.other"
-			second.Candidate.Key = second.From.For.Key
-			got := authoritativeProjectSamples([]semdriver.Sample{first, second})
-			if len(got) != 2 || got[0].Candidate.CandidateID != first.Candidate.CandidateID ||
-				got[1].Candidate.CandidateID != second.Candidate.CandidateID {
-				t.Fatalf("two equal priorities on distinct elements must not contend: %+v", got)
-			}
-		})
+		second := first
+		second.From.For = semdriver.Element{
+			Subject: tc.subject,
+			Key: semreg.FactKey{
+				PackID: tc.packID, PackVersion: tc.version, FactID: tc.factID, Dimensions: tc.dimensions,
+			},
+		}
+		second.From.PathKey = "other"
+		second.Candidate.CandidateID = "candidate.other"
+		second.Candidate.Key = second.From.For.Key
+		got := authoritativeProjectSamples([]semdriver.Sample{first, second})
+		if len(got) != 2 || got[0].Candidate.CandidateID != first.Candidate.CandidateID ||
+			got[1].Candidate.CandidateID != second.Candidate.CandidateID {
+			t.Errorf("%s: two equal priorities on distinct elements must not contend: %+v", tc.name, got)
+		}
 	}
 }
 
@@ -464,16 +478,6 @@ func TestV104StatusUsesOnlyAdmittedFrameDispositions(t *testing.T) {
 	}
 }
 
-func hexBytes(raw []byte) string {
-	const digits = "0123456789abcdef"
-	out := make([]byte, len(raw)*2)
-	for i, b := range raw {
-		out[i*2] = digits[b>>4]
-		out[i*2+1] = digits[b&0x0f]
-	}
-	return string(out)
-}
-
 func TestRefusedAndMalformedFramesStageNothing(t *testing.T) {
 	t.Run("state of charge above the row gate", func(t *testing.T) {
 		pub := &recordingPublisher{}
@@ -502,9 +506,8 @@ func TestRefusedAndMalformedFramesStageNothing(t *testing.T) {
 
 func TestCommonProjectionStagesOnlyASelectedScope(t *testing.T) {
 	payload := []byte{0, 1, 0, 2, 0, 0, 50, 90}
-	selection := func(scope string) string {
-		return `{"profile":"growatt-bms-can-common","selection":{"scope":"` + scope + `","flavor":"pcs-standard","project_code":"QAAA","release":"0006","direction":"bms-to-pcs","bank":"ordinary","endpoint":"coordinator","epoch":1}}`
-	}
+	const selectionPrefix = `{"profile":"growatt-bms-can-common","selection":{"scope":"`
+	const selectionSuffix = `","flavor":"pcs-standard","project_code":"QAAA","release":"0006","direction":"bms-to-pcs","bank":"ordinary","endpoint":"coordinator","epoch":1}}`
 	t.Run("unknown scope", func(t *testing.T) {
 		pub := &recordingPublisher{}
 		inst, r := startFeed(t, "a", "can0", 3, `{"profile":"growatt-bms-can-common"}`, pub)
@@ -518,7 +521,7 @@ func TestCommonProjectionStagesOnlyASelectedScope(t *testing.T) {
 	for _, scope := range []string{"local", "aggregate"} {
 		t.Run(scope, func(t *testing.T) {
 			pub := &recordingPublisher{}
-			_, r := startFeed(t, "a", "can0", 3, selection(scope), pub)
+			_, r := startFeed(t, "a", "can0", 3, selectionPrefix+scope+selectionSuffix, pub)
 			r.push(1, 0x313, false, payload...)
 			batch := waitBatches(t, pub, 1)[0]
 			assertQuantity(t, batch.FactUpserts, "storage.state.soc", "unit.ratio", "0.5")
@@ -529,7 +532,7 @@ func TestCommonProjectionStagesOnlyASelectedScope(t *testing.T) {
 	}
 	t.Run("short frame", func(t *testing.T) {
 		pub := &recordingPublisher{}
-		inst, r := startFeed(t, "a", "can0", 3, selection("local"), pub)
+		inst, r := startFeed(t, "a", "can0", 3, selectionPrefix+"local"+selectionSuffix, pub)
 		r.push(1, 0x311, false, 1, 2, 3)
 		waitFor(t, "frame", func() bool { _, _, latest := inst.counts(); return latest != nil })
 		time.Sleep(20 * time.Millisecond)

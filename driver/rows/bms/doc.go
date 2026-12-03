@@ -12,23 +12,27 @@
 // binds to the pack instead. The V1.08 0x324 serial response has native rows
 // selected by the frame number's layout.
 //
+// V1.04 publication includes charge-positive pack power from same-frame
+// voltage and current, the operating-state crosswalk, and frame-scoped
+// protection and warning. The native status words and named bits retain the
+// individual observations.
+//
 // # Native-only values
 //
 // These fields keep their native rows and evidence but produce no SemReg
 // candidate:
 //
-//   - V1.04 and V1.08 protection_flags and warning_flags and their named
-//     protection and warning bits (including V1.08 extended status bits): no
-//     signed row pattern maps the bytes and bits to storage status symbols.
+//   - V1.08 protection_flags and warning_flags and their named protection
+//     and warning bits, including the extended status bits.
 //     Common projection protection_flags and warning_flags stay raw without a
 //     selected revision.
 //   - V1.04, V1.08 and common charge_voltage_limit, charge_current_limit and
 //     discharge_current_limit, and monitor permitted_charge_current and
 //     permitted_discharge_current: these are device-reported limits, not
 //     measurements; the read row has no value-limit carriage.
-//   - V1.04 and V1.08 operating_state: no mapping from the four operating codes
-//     to the storage operating symbols. For charge_enable, discharge_enable
-//     and force_charge_request, no SemReg interlock condition class is defined.
+//   - V1.04 soft-starting and V1.08 operating_state. The charge_enable,
+//     discharge_enable and force_charge_request bits have no SemReg interlock
+//     condition class.
 //   - Monitor usoc, soh and asoc: the scale is specified but the unit is not.
 //     Monitor protection/alarm, system fault, other error and hardware error
 //     code bytes and named subfields: no severity mapping is assigned.
@@ -39,8 +43,4 @@
 //     V1.08 0x322 highest_cell_temperature, lowest_cell_temperature and their
 //     indices: no binding associates these temperature extrema with SemReg
 //     cell subjects.
-//
-// V1.04, V1.08 and common pack_voltage and pack_current each have native rows
-// and individual bindings. Their derived power product is not a native field
-// and produces no candidate: no signed read-row pattern combines the two operands.
 package bms

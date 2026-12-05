@@ -787,10 +787,10 @@ func greeZoneResource(instance, zone string, id semreg.ResourceID) semreg.Resour
 func greeAirSupply(instance string, unit GreeUnit, zone GreeZoneRelation, from, to semreg.ResourceID) semreg.RelationInstance {
 	basis := relationBasis(unit, zone)
 	return semreg.RelationInstance{
-		Definition: semreg.DefinitionRef{
+		Definition: semreg.PackElement(semreg.DefinitionRef{
 			Pack: semreg.PackRef{ID: greeThermalPack, Version: "1.0.0"},
 			ID:   "thermal.relation.air_supply", Version: "1.0.0",
-		},
+		}),
 		From: from, To: to, State: semreg.LinkQualified,
 		BasisClass: semreg.RelationConfiguration, Basis: basis, Revision: "1",
 		Origin: greeOperatorOrigin("relation."+instance+"."+unit.Anchor+"."+zone.Zone, basis[0]),

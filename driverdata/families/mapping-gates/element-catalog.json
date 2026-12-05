@@ -1057,6 +1057,42 @@
           "kind": "core",
           "contract": "helianthus.semantic.kernel/v1"
         },
+        "id": "relation.storage_system_inverter",
+        "version": "1.0.0"
+      },
+      "element_kind": "relation",
+      "disposition": "member",
+      "planes": [
+        "physical"
+      ],
+      "admission": {
+        "arm": "owner_decision",
+        "evidence": [
+          "https://github.com/Project-Helianthus/helianthus-docs-semantic/issues/391"
+        ]
+      },
+      "attributes": {
+        "core_type": "contains",
+        "orientation": "as_core",
+        "from_kinds": [
+          "resource.storage_system"
+        ],
+        "to_kinds": [
+          "resource.inverter"
+        ],
+        "cardinality": "one_to_many",
+        "over_time": false,
+        "basis_classes": [
+          "configuration"
+        ]
+      }
+    },
+    {
+      "ref": {
+        "owner": {
+          "kind": "core",
+          "contract": "helianthus.semantic.kernel/v1"
+        },
         "id": "relation.thermal_control",
         "version": "1.0.0"
       },

@@ -30,6 +30,12 @@ const (
 
 type openFunc func(string) (receiver.Receiver, error)
 
+type interfaceOpenError struct{ error }
+
+func (e interfaceOpenError) Unwrap() error { return e.error }
+
+func (interfaceOpenError) Retryable() bool { return true }
+
 // writeFunc opens the transport writer for a receiver without Submit.
 type writeFunc func(string) (periodic.Sender, error)
 
@@ -108,6 +114,17 @@ func (f *Factory) Plan(c semdriver.Config) ([]semdriver.InstancePlan, error) {
 			Provider: transportProvider, ConfigKey: config.Interface,
 			AccessDomain: transportAccessDomain, Share: semdriver.ShareSerialized,
 		}},
+		RetryPolicy: semdriver.RetryPolicy{
+			Budget:       5,
+			InitialDelay: time.Second,
+			MaxDelay:     30 * time.Second,
+			JitterRatio:  0.2,
+			Persistent: semdriver.PersistentRetry{
+				Enabled:      true,
+				InitialDelay: time.Second,
+				MaxDelay:     5 * time.Minute,
+			},
+		},
 	}
 	if err := plan.Validate(); err != nil {
 		return nil, err
@@ -249,7 +266,7 @@ func (i *instance) Start(ctx context.Context, session semdriver.Session) error {
 	}
 	recv, err := i.open(i.config.Interface)
 	if err != nil {
-		return fmt.Errorf("open %s: %w", i.config.Interface, err)
+		return interfaceOpenError{fmt.Errorf("open %s: %w", i.config.Interface, err)}
 	}
 	identity := recv.Identity()
 	if identity.Name() != i.config.Interface {

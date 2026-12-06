@@ -20,6 +20,7 @@ import (
 )
 
 const greeThermalPack = "helianthus.pack.thermal"
+const greeUnitsSeenMember = "diagnostic.units_seen"
 
 func finishGree(iface string, o Options) (InstanceConfig, error) {
 	if err := requireCache(o.CacheAge); err != nil {
@@ -64,6 +65,8 @@ type greeHold struct {
 	bindings map[semreg.NativeBindingID]semreg.ResourceID
 	issued   map[semreg.CandidateID]semreg.FactCandidate
 	samples  []semdriver.Sample
+
+	unitsSeen [1 << 7]bool
 }
 
 var greeHolds sync.Map
@@ -121,7 +124,14 @@ func (i *instance) greeDecoder(identity canbus.InterfaceIdentity) (decoder, erro
 			return nil, false
 		}
 		id, ok := canbusreg.ClassifyGreeVRFIdentifier(e.Frame.ID())
-		if !ok || !greeDataFamily(id.Family) || !i.unitConfigured(id.Unit) {
+		if !ok || !greeDataFamily(id.Family) {
+			return nil, false
+		}
+		h := greeHoldOf(i)
+		h.mu.Lock()
+		h.unitsSeen[id.Unit] = true
+		h.mu.Unlock()
+		if !i.unitConfigured(id.Unit) {
 			return nil, false
 		}
 		return id, true

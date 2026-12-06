@@ -203,18 +203,18 @@ func (i *instance) observeNamespace(e canbusreg.Evidence) {
 		return
 	}
 	ev, reason, err := i.profileEvaluation(e)
+	admitted := i.greeReceiveAdmitted(e)
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if err != nil {
 		b.status = "rejected"
 		return
 	}
-	decoded := reason == "" && len(ev) > 0
-	keep, status := rawAdmission(i.config.Options.Profile, e, decoded)
-	if keep && !i.suppressRaw {
+	keep, status := rawAdmission(i.config.Options.Profile, e, reason == "" && len(ev) > 0)
+	if keep && admitted && !i.suppressRaw {
 		b.raw = i.admitRaw(b.raw, e)
 	}
-	if decoded {
+	if reason == "" {
 		for id, one := range ev {
 			if one.Native == nil {
 				continue

@@ -1150,8 +1150,8 @@ func TestMixedLinkRowsKeepTheSelectionScope(t *testing.T) {
 }
 
 func TestEarlierProfilesKeepTheFirstRawRecord(t *testing.T) {
-	// Nine admitted frames must still begin with the first record. The PCS
-	// and LINK window drops that record; these profiles are outside it.
+	// V1.04 and Common still keep the first record. The PCS, LINK and Gree
+	// window drops that record after nine admitted frames.
 	greeRaw, err := json.Marshal(Options{Profile: ProfileGree, CacheAge: 30 * time.Second, Units: GreeUnits{{Anchor: "equip-one", Unit: 32}}})
 	if err != nil {
 		t.Fatal(err)
@@ -1176,6 +1176,17 @@ func TestEarlierProfilesKeepTheFirstRawRecord(t *testing.T) {
 		}
 		var seq []string
 		readJSON(t, reg, "raw.sequence", &seq)
+		if tc.name == "gree" {
+			if len(seq) != rawDocumentWindow {
+				t.Fatalf("%s sequences %v", tc.name, seq)
+			}
+			for i, sequence := range seq {
+				if sequence != strconv.Itoa(i+2) {
+					t.Fatalf("%s sequences %v", tc.name, seq)
+				}
+			}
+			continue
+		}
 		if len(seq) != limit || seq[0] != "1" || seq[len(seq)-1] != strconv.Itoa(limit) {
 			t.Fatalf("%s sequences %v", tc.name, seq)
 		}

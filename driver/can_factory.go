@@ -204,8 +204,8 @@ type instance struct {
 	stopErr     error
 	stopping    bool
 	// suppressRaw drops raw retention while the receive loop is running and
-	// raw.documents is not registered. While it is registered, a PCS or LINK
-	// instance keeps at most rawDocumentWindow records that belong to its
+	// raw.documents is not registered. A registered PCS, LINK or Gree instance
+	// keeps at most rawDocumentWindow records that belong to its
 	// opened interface, including a frame that decodes to no row. Another
 	// profile keeps every admitted record. A direct observation before Start
 	// uses the same retention.
@@ -801,14 +801,14 @@ func retainRaw(docs []nsRaw, doc nsRaw) []nsRaw {
 	return docs
 }
 
-// admitRaw stores one admitted document. PCS and LINK keep the opened
-// interface's records inside rawDocumentWindow. A record whose name or index
-// differs is not evidence of that instance and does not enter the window.
-// Every other profile keeps the admitted history in full.
+// admitRaw stores one admitted document. PCS, LINK and Gree use rawDocumentWindow.
+// PCS and LINK require the configured interface identity. Gree's interface
+// admission happens in observeNamespace. Other profiles keep the admitted
+// history in full.
 func (i *instance) admitRaw(docs []nsRaw, e canbusreg.Evidence) []nsRaw {
 	profile := i.config.Options.Profile
-	if profile == ProfilePCS || profile == ProfileLINK {
-		if !i.ownsRecord(e) {
+	if profile == ProfilePCS || profile == ProfileLINK || profile == ProfileGree {
+		if profile != ProfileGree && !i.ownsRecord(e) {
 			return docs
 		}
 		return retainRaw(docs, rawDocument(e, false))

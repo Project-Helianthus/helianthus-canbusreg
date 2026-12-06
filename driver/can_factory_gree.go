@@ -399,6 +399,21 @@ func (p *Path) unitConfigured(unit uint8) bool {
 	return false
 }
 
+func (i *instance) greeUnitNumbersSeen() []int {
+	units := make([]int, 0)
+	if v, ok := greeHolds.Load(i); ok {
+		h := v.(*greeHold)
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		for unit, seen := range h.unitsSeen {
+			if seen {
+				units = append(units, unit)
+			}
+		}
+	}
+	return units
+}
+
 // offerGreeReports forwards decoded setting reports from the receive loop.
 // The queue keeps a report only while a setting call is waiting, so a report
 // that arrives during submit is kept and an idle report is not.

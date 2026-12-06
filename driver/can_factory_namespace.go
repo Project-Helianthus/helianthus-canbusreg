@@ -508,6 +508,9 @@ func (b *nsBook) bindDiagnostics(node semdriver.NodeRef) error {
 			return err
 		}
 	}
+	if b.inst.config.Options.Profile == ProfileGree {
+		return b.bind(node, readingSpec(greeUnitsSeenMember, "canbusreg.diagnostic.units_seen", "", "instance"))
+	}
 	return nil
 }
 func (b *nsBook) bindRows(node semdriver.NodeRef) error {
@@ -740,6 +743,8 @@ func (b *nsBook) read(local string) ([]byte, error) {
 }
 func (b *nsBook) payload(local string, stale bool, received, skipped uint64) ([]byte, error) {
 	switch {
+	case local == greeUnitsSeenMember:
+		return json.Marshal(b.inst.greeUnitNumbersSeen())
 	case strings.HasPrefix(local, "diagnostic."):
 		return diagnosticPayload(local, b.status, stale, received, skipped)
 	case strings.HasPrefix(local, "raw."):

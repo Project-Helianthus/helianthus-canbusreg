@@ -57,7 +57,7 @@ func TestStopDeadlineClosesReceiverBeforeWaitingForSubmit(t *testing.T) {
 			`{"year":26,"month":11,"day":26,"hour":13,"minute":45,"second":30}`},
 		{Options{Profile: ProfileLINK, CacheAge: time.Second, Sources: twoSources()}, link.Commands()[0].ID,
 			`{"destination":245,"source":1,"year":2026,"month":11,"day":26,"hour":13,"minute":45,"second":30,"extra":7}`},
-		{Options{Profile: ProfileGree}, "time",
+		{Options{Profile: ProfileGree, CacheAge: 30 * time.Second}, "time",
 			`{"year":24,"month":12,"day":31,"hour":23,"minute":59,"second":58,"weekday":7}`},
 	} {
 		t.Run(string(tc.options.Profile), func(t *testing.T) {
@@ -177,7 +177,7 @@ func TestStopWithoutDeadlineClosesReceiverBeforeWaitingForSubmit(t *testing.T) {
 	}
 	factory := NewFactory()
 	factory.open = func(string) (receiver.Receiver, error) { return recv, nil }
-	inst := startedInstance(t, factory, config("stop-close", `{"interface":"can0"}`, `{"profile":"gree-vrf-can"}`))
+	inst := startedInstance(t, factory, config("stop-close", `{"interface":"can0"}`, `{"profile":"gree-vrf-can","cache_age":30000000000}`))
 	t.Cleanup(func() {
 		release()
 		recv.once.Do(func() { close(recv.closed) })

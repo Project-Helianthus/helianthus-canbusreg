@@ -96,8 +96,8 @@ func (i *instance) contextAt(index int) associationContext {
 	return i.config.Context[index].aged(elapsed)
 }
 
-func lowVoltageFreshness(o Options) (string, string, bool) {
-	if o.Profile != ProfileV104 || o.CacheAge <= 0 {
+func configuredFreshness(o Options) (string, string, bool) {
+	if (o.Profile != ProfileV104 && o.Profile != ProfileGree) || o.CacheAge <= 0 {
 		return "", "", false
 	}
 	age := int64(o.CacheAge)

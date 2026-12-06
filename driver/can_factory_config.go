@@ -65,7 +65,8 @@ type CommonSelection struct {
 }
 
 // Options is the strict options operand of an instance.
-// CacheAge is the configured freshness window of a V1.04, PCS or LINK instance.
+// CacheAge is the operator's freshness window in nanoseconds for V1.04, PCS,
+// LINK and Gree instances.
 // PCS is that instance's one selection. Sources is a LINK instance's ordered
 // per-source selections, including the coordinator route when one is configured.
 // Context is one association entry for PCS, or one entry per LINK source in

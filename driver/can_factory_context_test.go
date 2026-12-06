@@ -181,22 +181,26 @@ func TestLowVoltageFreshnessWindow(t *testing.T) {
 		{`{"profile":"growatt-bms-can-v104","cache_age":2500000000,"cache_age":null}`, "cache_age is duplicated"},
 		{`{"profile":"growatt-bms-can-v104","cache_age":2500000000,"Cache_Age":1000000000}`, "cache_age is duplicated"},
 		{`{"profile":"growatt-bms-can-v104","cache_age":9223372036854775807}`, "cache_age cannot be retained"},
-		{`{"profile":"growatt-bms-can-v108","cache_age":1}`, "cache_age applies only to the V1.04, PCS and LINK profiles"},
-		{`{"profile":"growatt-bms-can-v108","cache_age":0}`, "cache_age applies only to the V1.04, PCS and LINK profiles"},
-		{`{"profile":"growatt-bms-can-v108","cache_age":null}`, "cache_age applies only to the V1.04, PCS and LINK profiles"},
-		{`{"profile":"growatt-bms-can-common","cache_age":1}`, "cache_age applies only to the V1.04, PCS and LINK profiles"},
-		{`{"profile":"growatt-bms-can-common","cache_age":0}`, "cache_age applies only to the V1.04, PCS and LINK profiles"},
-		{`{"profile":"growatt-bms-can-common","cache_age":null}`, "cache_age applies only to the V1.04, PCS and LINK profiles"},
-		{`{"profile":"growatt-bms-can-monitor","cache_age":1}`, "cache_age applies only to the V1.04, PCS and LINK profiles"},
-		{`{"profile":"growatt-bms-can-monitor","cache_age":0}`, "cache_age applies only to the V1.04, PCS and LINK profiles"},
-		{`{"profile":"growatt-bms-can-monitor","cache_age":null}`, "cache_age applies only to the V1.04, PCS and LINK profiles"},
-		{`{"profile":"gree-vrf-can","cache_age":1}`, "cache_age applies only to the V1.04, PCS and LINK profiles"},
-		{`{"profile":"gree-vrf-can","cache_age":0}`, "cache_age applies only to the V1.04, PCS and LINK profiles"},
-		{`{"profile":"gree-vrf-can","cache_age":null}`, "cache_age applies only to the V1.04, PCS and LINK profiles"},
+		{`{"profile":"growatt-bms-can-v108","cache_age":1}`, "cache_age applies only to the V1.04, PCS, LINK and Gree profiles"},
+		{`{"profile":"growatt-bms-can-v108","cache_age":0}`, "cache_age applies only to the V1.04, PCS, LINK and Gree profiles"},
+		{`{"profile":"growatt-bms-can-v108","cache_age":null}`, "cache_age applies only to the V1.04, PCS, LINK and Gree profiles"},
+		{`{"profile":"growatt-bms-can-common","cache_age":1}`, "cache_age applies only to the V1.04, PCS, LINK and Gree profiles"},
+		{`{"profile":"growatt-bms-can-common","cache_age":0}`, "cache_age applies only to the V1.04, PCS, LINK and Gree profiles"},
+		{`{"profile":"growatt-bms-can-common","cache_age":null}`, "cache_age applies only to the V1.04, PCS, LINK and Gree profiles"},
+		{`{"profile":"growatt-bms-can-monitor","cache_age":1}`, "cache_age applies only to the V1.04, PCS, LINK and Gree profiles"},
+		{`{"profile":"growatt-bms-can-monitor","cache_age":0}`, "cache_age applies only to the V1.04, PCS, LINK and Gree profiles"},
+		{`{"profile":"growatt-bms-can-monitor","cache_age":null}`, "cache_age applies only to the V1.04, PCS, LINK and Gree profiles"},
+		{`{"profile":"gree-vrf-can"}`, "cache_age is required"},
+		{`{"profile":"gree-vrf-can","cache_age":0}`, "cache_age is required"},
+		{`{"profile":"gree-vrf-can","cache_age":null}`, "cache_age is required"},
 		{`{"profile":"growatt-bms-can-v104","cache_age":1,"context":[]}`, "context applies only to the PCS and LINK profiles"},
 	}
 	for _, tc := range refusals {
 		requireOptionError(t, tc.options, tc.needle)
+	}
+	gree, err := parseOptions(t, `{"profile":"gree-vrf-can","cache_age":2500000000}`)
+	if err != nil || gree.Options.CacheAge != 2500*time.Millisecond {
+		t.Fatalf("Gree cache_age = %s, error %v", gree.Options.CacheAge, err)
 	}
 	pub := &recordingPublisher{}
 	_, recv := startFeed(t, "low-voltage", "can0", 3, `{"profile":"growatt-bms-can-v104","cache_age":2500000000}`, pub)

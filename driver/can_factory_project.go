@@ -41,10 +41,10 @@ func finishParse(iface string, raw json.RawMessage, o Options) (InstanceConfig, 
 		return InstanceConfig{}, errors.New("options: context applies only to the PCS and LINK profiles")
 	}
 	switch o.Profile {
-	case ProfilePCS, ProfileLINK, ProfileV104:
+	case ProfilePCS, ProfileLINK, ProfileV104, ProfileGree:
 	default:
 		if o.CacheAge != 0 || cacheAgeMemberSet(raw) {
-			return InstanceConfig{}, errors.New("options: cache_age applies only to the V1.04, PCS and LINK profiles")
+			return InstanceConfig{}, errors.New("options: cache_age applies only to the V1.04, PCS, LINK and Gree profiles")
 		}
 	}
 	var (

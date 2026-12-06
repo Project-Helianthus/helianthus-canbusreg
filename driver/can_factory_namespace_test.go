@@ -936,7 +936,7 @@ func TestRunningRegistryKeepsRawUntilStop(t *testing.T) {
 }
 
 func TestGreeRawRecordKeepsFrameWithoutDictionaryRow(t *testing.T) {
-	raw, err := json.Marshal(Options{Profile: ProfileGree, Units: GreeUnits{{Anchor: "equip-one", Unit: 32}}})
+	raw, err := json.Marshal(Options{Profile: ProfileGree, CacheAge: 30 * time.Second, Units: GreeUnits{{Anchor: "equip-one", Unit: 32}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1152,7 +1152,7 @@ func TestMixedLinkRowsKeepTheSelectionScope(t *testing.T) {
 func TestEarlierProfilesKeepTheFirstRawRecord(t *testing.T) {
 	// Nine admitted frames must still begin with the first record. The PCS
 	// and LINK window drops that record; these profiles are outside it.
-	greeRaw, err := json.Marshal(Options{Profile: ProfileGree, Units: GreeUnits{{Anchor: "equip-one", Unit: 32}}})
+	greeRaw, err := json.Marshal(Options{Profile: ProfileGree, CacheAge: 30 * time.Second, Units: GreeUnits{{Anchor: "equip-one", Unit: 32}}})
 	if err != nil {
 		t.Fatal(err)
 	}

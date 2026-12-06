@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strconv"
 	"testing"
 	"time"
 
@@ -21,16 +22,29 @@ import (
 
 func TestFactoryPublishesCertifiedOperationForPositiveCapacity(t *testing.T) {
 	const field = "thermal.status.heat_generator_operation"
-	options := fmt.Sprintf(`{"profile":%q,"units":[{"anchor":"module-a","unit":8},{"anchor":"module-b","unit":9}]}`, candriver.ProfileGree)
+	options := fmt.Sprintf(`{"profile":%q,"cache_age":30000000000,"units":[{"anchor":"module-a","unit":8},{"anchor":"module-b","unit":9}]}`, candriver.ProfileGree)
 	positive := frame(4, 9, 0x31, 0x85, 1, 0)
+	identity := frame(5, 9, 0x10, 4, 0x30, 0x60)
 	site, batches := openFactory(t, options, []replay.Frame{
 		frame(1, 8, 0x10, 4, 0x30, 0x60),
 		frame(2, 8, 0x31, 0x85, 0, 0),
 		frame(3, 9, 0x31, 0x85, 0),
 		positive,
-		frame(5, 9, 0x10, 4, 0x30, 0x60),
+		identity,
 	})
-	batch := waitForBatch(t, batches, field)
+	var declarations int
+	batch := waitForBatch(t, batches, field, func(batch semreg.PublicationBatch) {
+		for _, source := range batch.SourceUpserts {
+			declarations++
+			want := replayWall(identity.Monotonic)
+			if source.StartedAt != want || batch.ObservedAt != want {
+				t.Fatalf("source start = %+v, batch observation = %+v, want %+v", source.StartedAt, batch.ObservedAt, want)
+			}
+		}
+	})
+	if declarations != 1 {
+		t.Fatalf("source declarations = %d, want 1", declarations)
+	}
 	if len(batch.FactUpserts) != 1 {
 		t.Fatalf("operation candidates = %+v, want only the positive module", batch.FactUpserts)
 	}
@@ -39,6 +53,10 @@ func TestFactoryPublishesCertifiedOperationForPositiveCapacity(t *testing.T) {
 	if fact.Value == nil || fact.Value.Symbol == nil || fact.Value.Symbol.Token != field+".active" ||
 		subject(fact, "heat_generator") != module || fact.Times.ReceiptMonotonic.Nanoseconds != "4000000" {
 		t.Fatalf("module operation = %+v", fact)
+	}
+	wall := replayWall(positive.Monotonic)
+	if fact.Times.ReceivedAt != wall || fact.Times.EvaluatedAt != wall {
+		t.Fatalf("operation wall points = %+v, want %+v", fact.Times, wall)
 	}
 	assertProvenance(t, fact, semreg.OriginDeclared, positive,
 		"Gree VRF module 31:85 above zero establishes module operation")
@@ -71,7 +89,7 @@ func TestFactoryUsesOnlyTheDeclaredZoneForEachHumidityPoint(t *testing.T) {
 		{"both locations", sensor + remote, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			options := fmt.Sprintf(`{"profile":%q,"units":[
+			options := fmt.Sprintf(`{"profile":%q,"cache_age":30000000000,"units":[
 				{"anchor":"unit-a","unit":32,"zones":[{"zone":"supply-room","basis":"supply","priority":1}]%s},
 				{"anchor":"unit-b","unit":33}]}`, candriver.ProfileGree, tc.associations)
 			site, batches := openFactory(t, options, []replay.Frame{
@@ -174,6 +192,15 @@ func subject(fact semreg.FactCandidate, role string) string {
 
 func frame(ms int, unit, typ uint32, data ...byte) replay.Frame {
 	return replay.Frame{ID: 0x1effc000 | unit<<7 | typ, Extended: true, Data: data, Monotonic: time.Duration(ms) * time.Millisecond}
+}
+
+func replayWall(offset time.Duration) semreg.TimePoint {
+	reference := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	receipt := reference.Add(offset - receiver.MonotonicAt(reference))
+	return semreg.TimePoint{
+		UnixNanoseconds: semreg.Int64(strconv.FormatInt(receipt.UnixNano(), 10)),
+		ClockID:         "clock.utc", UncertaintyNS: "0",
+	}
 }
 
 func cutFacts(cut semdriver.SemanticCut, id semreg.DefinitionID) []semreg.FactCandidate {
@@ -314,7 +341,7 @@ func (tx *recordingTx) Commit(ctx context.Context) error {
 	if err := tx.PublicationTransaction.Commit(ctx); err != nil {
 		return err
 	}
-	if len(tx.batch.FactUpserts) > 0 {
+	if len(tx.batch.FactUpserts) > 0 || len(tx.batch.SourceUpserts) > 0 {
 		tx.batches <- tx.batch
 	}
 	return nil

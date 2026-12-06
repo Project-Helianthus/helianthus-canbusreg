@@ -22,8 +22,8 @@ import (
 const greeThermalPack = "helianthus.pack.thermal"
 
 func finishGree(iface string, o Options) (InstanceConfig, error) {
-	if o.CacheAge != 0 {
-		return InstanceConfig{}, fmt.Errorf("options: cache_age applies only to the PCS and LINK profiles")
+	if err := requireCache(o.CacheAge); err != nil {
+		return InstanceConfig{}, err
 	}
 	if o.PCS != nil {
 		return InstanceConfig{}, fmt.Errorf("options: pcs applies only to the PCS profile")
@@ -839,7 +839,7 @@ func (i *instance) greeIdentityLinks(asset semreg.AssetID, facts []semreg.FactCa
 func textResource(id semreg.ResourceID) *semreg.ResourceID { return &id }
 
 func (i *instance) publicationBatchFor(evidence canbusreg.Evidence, facts []semreg.FactCandidate) (semreg.PublicationBatch, error) {
-	batch, err := publicationBatch(i.key, i.config.Options.Profile, evidence, facts)
+	batch, err := i.publicationBatch(evidence, facts)
 	if err != nil || i.config.Options.Profile != ProfileGree {
 		return batch, err
 	}

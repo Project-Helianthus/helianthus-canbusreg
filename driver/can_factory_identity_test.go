@@ -262,7 +262,7 @@ func TestGreePriorityStaysKeyedToItsSource(t *testing.T) {
 func TestGreeProfilePlansTwoUnits(t *testing.T) {
 	mainPriority, sidePriority := int32(1), int32(2)
 	raw, err := json.Marshal(Options{
-		Profile: ProfileGree,
+		Profile: ProfileGree, CacheAge: 30 * time.Second,
 		Units: GreeUnits{
 			{Anchor: "equip-one", Unit: 32, Zones: []GreeZoneRelation{{
 				Zone: "zone-main", Basis: "supply-main", Priority: &mainPriority, SettingOwner: true,
@@ -305,9 +305,9 @@ func startedConfig(t *testing.T, options string) InstanceConfig {
 
 func TestGreeDuplicateAnchorCoordinateAndRelation(t *testing.T) {
 	cases := []struct{ name, options, text string }{
-		{"anchor", `{"profile":"gree-vrf-can","units":[{"anchor":"equip-one","unit":32},{"anchor":"equip-one","unit":33}]}`, "configured twice"},
-		{"coordinate", `{"profile":"gree-vrf-can","units":[{"anchor":"equip-one","unit":32},{"anchor":"equip-two","unit":32}]}`, "claim the same coordinate"},
-		{"relation", `{"profile":"gree-vrf-can","units":[{"anchor":"equip-one","unit":32,"zones":[{"zone":"","basis":""}]}]}`, "relation without a valid zone and basis"},
+		{"anchor", `{"profile":"gree-vrf-can","cache_age":30000000000,"units":[{"anchor":"equip-one","unit":32},{"anchor":"equip-one","unit":33}]}`, "configured twice"},
+		{"coordinate", `{"profile":"gree-vrf-can","cache_age":30000000000,"units":[{"anchor":"equip-one","unit":32},{"anchor":"equip-two","unit":32}]}`, "claim the same coordinate"},
+		{"relation", `{"profile":"gree-vrf-can","cache_age":30000000000,"units":[{"anchor":"equip-one","unit":32,"zones":[{"zone":"","basis":""}]}]}`, "relation without a valid zone and basis"},
 		{"profile", `{"profile":"growatt-bms-can-v104","units":[{"anchor":"equip-one","unit":32}]}`, `units applies only to profile "gree-vrf-can"`},
 	}
 	for _, tc := range cases {
@@ -330,7 +330,7 @@ func TestGreePlanningRejectsUnitOutsideTheField(t *testing.T) {
 		{anchor: "equip-high", unit: 255, ok: false},
 		{anchor: "equip-last", unit: 127, ok: true},
 	} {
-		raw, err := json.Marshal(Options{Profile: ProfileGree, Units: GreeUnits{{Anchor: tc.anchor, Unit: tc.unit}}})
+		raw, err := json.Marshal(Options{Profile: ProfileGree, CacheAge: 30 * time.Second, Units: GreeUnits{{Anchor: tc.anchor, Unit: tc.unit}}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -362,8 +362,8 @@ func TestGreeUnitsMemberIsRejectedWhenPresentOnAnotherProfile(t *testing.T) {
 		t.Fatalf("omitted units: %v %v", plans, err)
 	}
 	for _, options := range []string{
-		`{"profile":"gree-vrf-can","units":[]}`,
-		`{"profile":"gree-vrf-can","units":null}`,
+		`{"profile":"gree-vrf-can","cache_age":30000000000,"units":[]}`,
+		`{"profile":"gree-vrf-can","cache_age":30000000000,"units":null}`,
 	} {
 		if plans, err := NewFactory().Plan(config("gree-empty", `{"interface":"can0"}`, options)); err != nil || len(plans) != 1 {
 			t.Fatalf("%s: %v %v", options, plans, err)

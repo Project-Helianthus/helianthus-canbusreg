@@ -29,7 +29,7 @@ func TestGreeSettingReachesConfiguredUnitOnce(t *testing.T) {
 	}
 	factory.write = func(string) (periodic.Sender, error) { return bus, nil }
 	mainPriority, sidePriority := int32(1), int32(2)
-	raw, err := json.Marshal(Options{Profile: ProfileGree, Units: GreeUnits{
+	raw, err := json.Marshal(Options{Profile: ProfileGree, CacheAge: 30 * time.Second, Units: GreeUnits{
 		{Anchor: "equip-one", Unit: 32, Zones: []GreeZoneRelation{{Zone: "zone-main", Basis: "supply-main", Priority: &mainPriority, SettingOwner: true}}},
 		{Anchor: "equip-two", Unit: 33, Zones: []GreeZoneRelation{{Zone: "zone-side", Basis: "supply-side", Priority: &sidePriority, SettingOwner: true}}},
 	}})
@@ -123,7 +123,7 @@ func TestGreePropertyOmitsValueSendsNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 	factory.write = func(string) (periodic.Sender, error) { return bus, nil }
-	raw, err := json.Marshal(Options{Profile: ProfileGree, Units: GreeUnits{{Anchor: "equip-one", Unit: 32}}})
+	raw, err := json.Marshal(Options{Profile: ProfileGree, CacheAge: 30 * time.Second, Units: GreeUnits{{Anchor: "equip-one", Unit: 32}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -147,7 +147,7 @@ func TestGreePropertyOmitsSeedSendsNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 	factory.write = func(string) (periodic.Sender, error) { return bus, nil }
-	raw, err := json.Marshal(Options{Profile: ProfileGree, Units: GreeUnits{
+	raw, err := json.Marshal(Options{Profile: ProfileGree, CacheAge: 30 * time.Second, Units: GreeUnits{
 		{Anchor: "equip-one", Unit: 32},
 		{Anchor: "equip-two", Unit: 33},
 	}})
@@ -203,7 +203,7 @@ func TestGreeSettingOmitsValueSendsNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 	factory.write = func(string) (periodic.Sender, error) { return bus, nil }
-	raw, err := json.Marshal(Options{Profile: ProfileGree, Units: GreeUnits{{Anchor: "equip-one", Unit: 32}}})
+	raw, err := json.Marshal(Options{Profile: ProfileGree, CacheAge: 30 * time.Second, Units: GreeUnits{{Anchor: "equip-one", Unit: 32}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -249,7 +249,7 @@ func TestGreeHostedSettingObservesMatchingReport(t *testing.T) {
 			recv.push(10, greeDataID(32, 0x73), true, 0, 0xe6, 0)
 		}}, nil
 	}
-	raw, err := json.Marshal(Options{Profile: ProfileGree, Units: GreeUnits{{Anchor: "equip-one", Unit: 32}}})
+	raw, err := json.Marshal(Options{Profile: ProfileGree, CacheAge: 30 * time.Second, Units: GreeUnits{{Anchor: "equip-one", Unit: 32}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -377,7 +377,7 @@ func TestGreeOmittedPriorityWithholdsTerminalFact(t *testing.T) {
 
 func greeReady(t *testing.T, units GreeUnits) *instance {
 	t.Helper()
-	raw, err := json.Marshal(Options{Profile: ProfileGree, Units: units})
+	raw, err := json.Marshal(Options{Profile: ProfileGree, CacheAge: 30 * time.Second, Units: units})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -433,7 +433,7 @@ func TestIdleGreeReportsDoNotAccumulate(t *testing.T) {
 		t.Fatal(err)
 	}
 	factory.write = func(string) (periodic.Sender, error) { return bus, nil }
-	raw, err := json.Marshal(Options{Profile: ProfileGree, Units: GreeUnits{{Anchor: "equip-one", Unit: 32}}})
+	raw, err := json.Marshal(Options{Profile: ProfileGree, CacheAge: 30 * time.Second, Units: GreeUnits{{Anchor: "equip-one", Unit: 32}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -640,6 +640,9 @@ func TestGreePowerReevaluatesRetainedMode(t *testing.T) {
 	if replayedCool == nil || greeSymbol(replayedCool) != "thermal.mode.terminal_unit.cool" || string(replayedCool.Times.ReceiptMonotonic.Nanoseconds) != strconv.FormatInt(modeAt.Nanoseconds(), 10) || !citesMode || !citesOn || !citesModeOrigin || !citesOnOrigin || !ordered || !originOrdered {
 		t.Fatalf("identity replay %+v symbol %s", replayedCool, greeSymbol(replayedCool))
 	}
+	if replayedCool.Times.ReceivedAt != cool.Times.ReceivedAt || replayedCool.Times.EvaluatedAt != cool.Times.EvaluatedAt {
+		t.Fatalf("identity replay changed mode wall points from %+v to %+v", cool.Times, replayedCool.Times)
+	}
 	off := greeFrame(t, 4, 4*time.Millisecond, greeDataID(32, 0x1f), []byte{0, 0})
 	inst.retainGree(off)
 	unpowered, err := inst.greeEvaluations()
@@ -650,6 +653,9 @@ func TestGreePowerReevaluatesRetainedMode(t *testing.T) {
 	offDigest := frameEvidence(off.RawRecord[:]).Digest
 	if got == nil || greeSymbol(got) != "thermal.mode.terminal_unit.off" || len(got.Evidence) != 2 || got.Evidence[0].Digest != modeDigest || got.Evidence[1].Digest != offDigest || string(got.Times.ReceiptMonotonic.Nanoseconds) != strconv.FormatInt(modeAt.Nanoseconds(), 10) {
 		t.Fatalf("power-off mode %+v symbol %s", got, greeSymbol(got))
+	}
+	if got.Times.ReceivedAt != cool.Times.ReceivedAt || got.Times.EvaluatedAt != cool.Times.EvaluatedAt {
+		t.Fatalf("power-off replay changed mode wall points from %+v to %+v", cool.Times, got.Times)
 	}
 }
 
@@ -691,7 +697,7 @@ func TestGreeSetTemperatureRejectsBoundUnconfiguredUnit(t *testing.T) {
 		t.Fatal(err)
 	}
 	path, err := NewPath(InstanceConfig{Interface: "can0", Options: Options{
-		Profile: ProfileGree, Units: GreeUnits{{Anchor: "equip-one", Unit: 32}},
+		Profile: ProfileGree, CacheAge: 30 * time.Second, Units: GreeUnits{{Anchor: "equip-one", Unit: 32}},
 	}}, id, sim, liveClock())
 	if err != nil {
 		t.Fatal(err)
@@ -756,8 +762,8 @@ func TestConcurrentGreeSettingsKeepSeparateReports(t *testing.T) {
 		t.Fatal(err)
 	}
 	path, err := NewPath(InstanceConfig{Interface: "can0", Options: Options{
-		Profile: ProfileGree,
-		Units:   GreeUnits{{Anchor: "equip-one", Unit: 32}, {Anchor: "equip-two", Unit: 33}},
+		Profile: ProfileGree, CacheAge: 30 * time.Second,
+		Units: GreeUnits{{Anchor: "equip-one", Unit: 32}, {Anchor: "equip-two", Unit: 33}},
 	}}, id, sender, liveClock())
 	if err != nil {
 		t.Fatal(err)
@@ -802,7 +808,7 @@ func TestGreeMatchingReportSurvivesAFullReadback(t *testing.T) {
 		t.Fatal(err)
 	}
 	path, err := NewPath(InstanceConfig{Interface: "can0", Options: Options{
-		Profile: ProfileGree, Units: GreeUnits{{Anchor: "equip-one", Unit: 32}},
+		Profile: ProfileGree, CacheAge: 30 * time.Second, Units: GreeUnits{{Anchor: "equip-one", Unit: 32}},
 	}}, id, sender, liveClock())
 	if err != nil {
 		t.Fatal(err)
@@ -901,7 +907,7 @@ func TestGreeSettingReportOfferedDuringSubmitSurvivesTheDeadline(t *testing.T) {
 		t.Fatal(err)
 	}
 	path, err := NewPath(InstanceConfig{Interface: "can0", Options: Options{
-		Profile: ProfileGree, Units: GreeUnits{{Anchor: "equip-one", Unit: 32}},
+		Profile: ProfileGree, CacheAge: 30 * time.Second, Units: GreeUnits{{Anchor: "equip-one", Unit: 32}},
 	}}, id, sender, liveClock())
 	if err != nil {
 		t.Fatal(err)
@@ -927,7 +933,7 @@ func TestGreeExpiredSettingReturnsWhileReportsKeepArriving(t *testing.T) {
 		t.Fatal(err)
 	}
 	path, err := NewPath(InstanceConfig{Interface: "can0", Options: Options{
-		Profile: ProfileGree, Units: GreeUnits{{Anchor: "equip-one", Unit: 32}},
+		Profile: ProfileGree, CacheAge: 30 * time.Second, Units: GreeUnits{{Anchor: "equip-one", Unit: 32}},
 	}}, id, sender, liveClock())
 	if err != nil {
 		t.Fatal(err)

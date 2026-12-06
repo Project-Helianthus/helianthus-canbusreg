@@ -859,7 +859,7 @@ func TestGreeExportedSendRejectsUnconfiguredCoordinate(t *testing.T) {
 		t.Fatal(err)
 	}
 	path, err := NewPath(InstanceConfig{Interface: "can0", Options: Options{
-		Profile: ProfileGree, Units: GreeUnits{{Anchor: "equip-one", Unit: 32}},
+		Profile: ProfileGree, CacheAge: 30 * time.Second, Units: GreeUnits{{Anchor: "equip-one", Unit: 32}},
 	}}, id, sender, liveClock())
 	if err != nil {
 		t.Fatal(err)

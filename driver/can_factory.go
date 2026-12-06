@@ -35,12 +35,19 @@ type writeFunc func(string) (periodic.Sender, error)
 
 // Factory is the SemReg driver factory of the CAN driver.
 type Factory struct {
-	mu      sync.Mutex
-	planned map[semdriver.InstanceKey]InstanceConfig
-	open    openFunc
-	write   writeFunc
-	clock   Clock
+	mu            sync.Mutex
+	planned       map[semdriver.InstanceKey]InstanceConfig
+	open          openFunc
+	write         writeFunc
+	clock         Clock
+	receiveOrigin time.Time
 }
+
+// A wall-only reference recovers the receiver's wall origin from its offset.
+var transportReceiveOrigin = func() time.Time {
+	now := time.Now().UTC()
+	return now.Add(-receiver.MonotonicAt(now))
+}()
 
 // NewFactory returns the CAN driver factory. Instances open their interface
 // through receiver.Open and use the transport writer for eligible send paths.
@@ -125,17 +132,25 @@ func (f *Factory) Construct(_ context.Context, plan semdriver.InstancePlan) (sem
 	if !ok {
 		return nil, fmt.Errorf("instance %q was not planned by this factory", plan.Instance)
 	}
-	return &instance{key: plan.Instance, config: config, open: f.open, write: f.write, clock: f.clock}, nil
+	return &instance{
+		key: plan.Instance, config: config, open: f.open, write: f.write,
+		clock: f.clock, receiveOrigin: f.receiveOrigin,
+	}, nil
 }
 
 type decoder func(canbusreg.Evidence) (any, bool)
 
 type instance struct {
-	key    semdriver.InstanceKey
-	config InstanceConfig
-	open   openFunc
-	write  writeFunc
-	clock  Clock
+	key           semdriver.InstanceKey
+	config        InstanceConfig
+	open          openFunc
+	write         writeFunc
+	clock         Clock
+	receiveOrigin time.Time
+
+	// Only the receive loop declares the source. A failed publication
+	// leaves the declaration for the next batch.
+	sourcePublished bool
 
 	mu       sync.Mutex
 	started  bool

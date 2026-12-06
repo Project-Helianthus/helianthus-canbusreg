@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strconv"
 	"sync"
+	"time"
 
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
@@ -211,14 +212,14 @@ func roleCatalog(bindings []roweval.BindingRow) []semreg.DefinitionIndex {
 }
 
 func freshFor(o Options) semreg.Uint64 {
-	if fresh, _, ok := lowVoltageFreshness(o); ok {
+	if fresh, _, ok := configuredFreshness(o); ok {
 		return semreg.Uint64(fresh)
 	}
 	return feedFreshForNS
 }
 
 func retainFor(o Options) semreg.Uint64 {
-	if _, retain, ok := lowVoltageFreshness(o); ok {
+	if _, retain, ok := configuredFreshness(o); ok {
 		return semreg.Uint64(retain)
 	}
 	return feedRetainForNS
@@ -232,7 +233,7 @@ func (i *instance) template(evidence canbusreg.Evidence) semreg.FactCandidate {
 	generation := semreg.Uint64("1")
 	revision := semreg.Uint64(strconv.FormatUint(evidence.Sequence, 10))
 	evidenceRef := frameEvidence(evidence.RawRecord[:])
-	point := transportPoint(evidence.Monotonic, key)
+	point := i.transportPoint(evidence.Monotonic)
 	return semreg.FactCandidate{
 		CandidateID: semreg.CandidateID("candidate." + key),
 		Revision:    revision,
@@ -265,11 +266,23 @@ type transportTimes struct {
 	mono semreg.MonotonicPoint
 }
 
-func transportPoint(monotonic interface{ Nanoseconds() int64 }, instance string) transportTimes {
+func (i *instance) transportPoint(monotonic time.Duration) transportTimes {
+	origin := i.receiveOrigin
+	if origin.IsZero() {
+		origin = transportReceiveOrigin
+	}
+	clockID := semreg.DefinitionID("clock.transport")
+	// Only profiles with a configured window can be aged by the host wall clock.
+	if i.config.Options.CacheAge > 0 {
+		clockID = "clock.utc"
+	}
 	return transportTimes{
-		wall: semreg.TimePoint{UnixNanoseconds: "0", ClockID: "clock.transport", UncertaintyNS: "0"},
+		wall: semreg.TimePoint{
+			UnixNanoseconds: semreg.Int64(strconv.FormatInt(origin.Add(monotonic).UnixNano(), 10)),
+			ClockID:         clockID, UncertaintyNS: "0",
+		},
 		mono: semreg.MonotonicPoint{
-			ClockEpochID: semreg.ClockEpochID("clock-epoch.transport." + instance),
+			ClockEpochID: semreg.ClockEpochID("clock-epoch.transport." + string(i.key)),
 			Nanoseconds:  semreg.Uint64(strconv.FormatInt(monotonic.Nanoseconds(), 10)),
 		},
 	}
@@ -347,6 +360,7 @@ func (i *instance) stage(ctx context.Context, session semdriver.Session, evidenc
 	if err := tx.Commit(ctx); err != nil {
 		return nil
 	}
+	i.sourcePublished = true
 	i.acceptGreeRevisions(facts)
 	return facts
 }
@@ -443,10 +457,11 @@ func authoritativeProjectSamples(samples []semdriver.Sample) []semdriver.Sample 
 	return out
 }
 
-func publicationBatch(instance semdriver.InstanceKey, profile Profile, evidence canbusreg.Evidence, facts []semreg.FactCandidate) (semreg.PublicationBatch, error) {
-	key := string(instance)
+func (i *instance) publicationBatch(evidence canbusreg.Evidence, facts []semreg.FactCandidate) (semreg.PublicationBatch, error) {
+	key := string(i.key)
+	profile := i.config.Options.Profile
 	sequence := semreg.Uint64(strconv.FormatUint(evidence.Sequence, 10))
-	point := transportPoint(evidence.Monotonic, key)
+	point := i.transportPoint(evidence.Monotonic)
 	source := semreg.SourceID("source." + key)
 	epoch := semreg.SourceEpochID("epoch." + key)
 	asset := semreg.AssetID("asset." + key)
@@ -458,7 +473,7 @@ func publicationBatch(instance semdriver.InstanceKey, profile Profile, evidence 
 		AssetID:  asset, SourceID: source,
 		SourceEpochID: epoch, DriverGeneration: "1",
 		Sequence: sequence, ExpectedSemanticRevision: "0", ObservedAt: point.wall,
-		SourceUpserts:       []semreg.SourceDescriptor{publicationSource(key, profile, source, epoch, point.wall)},
+		SourceUpserts:       []semreg.SourceDescriptor{},
 		SourceRetirements:   []semreg.SourceEpochID{},
 		BindingUpserts:      bindings,
 		IdentityLinkUpserts: links,
@@ -468,6 +483,9 @@ func publicationBatch(instance semdriver.InstanceKey, profile Profile, evidence 
 		ResourceUpserts:  resources,
 		GenerationFences: []semreg.GenerationFence{},
 	}
+	if !i.sourcePublished {
+		batch.SourceUpserts = append(batch.SourceUpserts, publicationSource(key, profile, source, epoch, point.wall))
+	}
 	digest, err := batch.ComputedDigest()
 	if err != nil {
 		return semreg.PublicationBatch{}, err
@@ -476,10 +494,8 @@ func publicationBatch(instance semdriver.InstanceKey, profile Profile, evidence 
 	return batch, nil
 }
 
-// publicationSource is the instance's native source. The descriptor is stable
-// across frames: a later batch repeats it, and an identical upsert is not a
-// metadata change. The host rejects a batch whose header source is neither
-// current nor in this list.
+// publicationSource declares the instance's native source at the receipt
+// time of its first committed batch.
 func publicationSource(key string, profile Profile, source semreg.SourceID, epoch semreg.SourceEpochID, started semreg.TimePoint) semreg.SourceDescriptor {
 	return semreg.SourceDescriptor{
 		SourceID: source, SourceEpochID: epoch,

@@ -368,7 +368,7 @@ func migrationCandidate(t *testing.T, input migrationFrame) any {
 	if !ok {
 		t.Fatal("candidate frame was refused")
 	}
-	options := mustJSON(t, Options{Profile: ProfileGree, Units: GreeUnits{{Anchor: "sim-equipment", Unit: p.Unit7}}})
+	options := mustJSON(t, Options{Profile: ProfileGree, CacheAge: 30 * time.Second, Units: GreeUnits{{Anchor: "sim-equipment", Unit: p.Unit7}}})
 	inst, reg := registerPlanned(t, "migration-gree", "sim0", options)
 	// Both snapshot surfaces receive an already decoded candidate. The configured
 	// Gree register-image receive path is distinct from this candidate boundary.

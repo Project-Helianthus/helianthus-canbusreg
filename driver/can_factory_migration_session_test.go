@@ -251,6 +251,7 @@ func openProjectSession(t *testing.T, config semhost.InstanceConfig, script repl
 	if err != nil {
 		t.Fatal(err)
 	}
+	factory.receiveOrigin = at.Add(-time.Second)
 	tracked := &hostFactory{Factory: factory, built: map[string]*instance{}}
 	calendar := "UTC"
 	ctx := context.Background()

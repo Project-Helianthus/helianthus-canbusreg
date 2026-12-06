@@ -96,7 +96,7 @@ func TestRecordedSourceHostsProjectFacts(t *testing.T) {
 	calendar := "UTC"
 	site, err := semhost.Open(context.Background(), semhost.Config{
 		InstallationKey: "installation.synthetic", BridgeID: "bridge.synthetic",
-		StateDir: t.TempDir(), Clock: projectClock{}, Calendar: &calendar,
+		StateDir: t.TempDir(), Clock: projectClock{at: time.Now().Add(time.Second)}, Calendar: &calendar,
 		Instances: []semhost.InstanceConfig{
 			{Kind: driver.Kind, Instance: "pcs-host", Enabled: true, Transport: json.RawMessage(`{"interface":"can0"}`), Options: pcsRaw},
 			{Kind: driver.Kind, Instance: "link-host", Enabled: true, Transport: json.RawMessage(`{"interface":"can1"}`), Options: linkRaw},
@@ -145,9 +145,9 @@ func hostAsset(instance string) (semreg.AssetID, error) {
 	return semreg.AssetID("asset:instance:" + hex.EncodeToString(sum[:8])), nil
 }
 
-type projectClock struct{}
+type projectClock struct{ at time.Time }
 
-func (projectClock) Now() time.Time { return time.Unix(0, 0).UTC() }
+func (c projectClock) Now() time.Time { return c.at }
 
 func (projectClock) Sample() (uint64, error) { return 1, nil }
 
@@ -298,7 +298,7 @@ func TestInstallationCutKeepsProjectPacks(t *testing.T) {
 	calendar := "UTC"
 	site, err := semhost.Open(context.Background(), semhost.Config{
 		InstallationKey: "installation.synthetic", BridgeID: "bridge.synthetic",
-		StateDir: t.TempDir(), Clock: projectClock{}, Calendar: &calendar,
+		StateDir: t.TempDir(), Clock: projectClock{at: time.Now().Add(time.Second)}, Calendar: &calendar,
 		Instances: []semhost.InstanceConfig{
 			{Kind: driver.Kind, Instance: "pcs-a", Enabled: true, Transport: json.RawMessage(`{"interface":"can0"}`), Options: pcsARaw},
 			{Kind: driver.Kind, Instance: "pcs-b", Enabled: true, Transport: json.RawMessage(`{"interface":"can1"}`), Options: pcsBRaw},
@@ -362,7 +362,7 @@ func TestInstallationCutKeepsProjectPacks(t *testing.T) {
 func TestRecordedSourceHostsGreeUnits(t *testing.T) {
 	mainPriority, sidePriority := int32(1), int32(2)
 	raw, err := json.Marshal(driver.Options{
-		Profile: driver.ProfileGree,
+		Profile: driver.ProfileGree, CacheAge: 30 * time.Second,
 		Units: driver.GreeUnits{
 			{Anchor: "equip-one", Unit: 32, Zones: []driver.GreeZoneRelation{{
 				Zone: "zone-main", Basis: "supply-main", Priority: &mainPriority, SettingOwner: true,
@@ -393,7 +393,7 @@ func TestRecordedSourceHostsGreeUnits(t *testing.T) {
 	calendar := "UTC"
 	site, err := semhost.Open(context.Background(), semhost.Config{
 		InstallationKey: "installation.synthetic", BridgeID: "bridge.synthetic",
-		StateDir: t.TempDir(), Clock: projectClock{}, Calendar: &calendar,
+		StateDir: t.TempDir(), Clock: projectClock{at: time.Now().Add(time.Second)}, Calendar: &calendar,
 		Instances: []semhost.InstanceConfig{{
 			Kind: driver.Kind, Instance: "gree-host", Enabled: true,
 			Transport: json.RawMessage(`{"interface":"can0"}`), Options: raw,

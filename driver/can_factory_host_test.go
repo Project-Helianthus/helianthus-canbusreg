@@ -22,6 +22,7 @@ import (
 	"github.com/Project-Helianthus/helianthus-canbus/receiver"
 	semhost "github.com/Project-Helianthus/helianthus-semreg/semreg/host"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/runtime"
+	"github.com/Project-Helianthus/helianthus-semreg/semreg/runtime/life"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 
@@ -100,14 +101,19 @@ func hostInstance(key, iface, options string) semhost.InstanceConfig {
 func openHost(t *testing.T, at time.Time, scripts map[string]replay.Script, instances []semhost.InstanceConfig) (*semhost.Site, *hostFactory, map[string]*replayBarrier) {
 	t.Helper()
 	sources := make(map[string]*replayBarrier, len(scripts))
+	var latestOffset time.Duration
 	for name, script := range scripts {
 		source, err := replay.Open(script)
 		if err != nil {
 			t.Fatal(err)
 		}
 		sources[name] = &replayBarrier{Source: source, count: len(script.Frames), done: make(chan struct{})}
+		for _, frame := range script.Frames {
+			latestOffset = max(latestOffset, frame.Monotonic)
+		}
 	}
 	factory := NewFactory()
+	factory.receiveOrigin = at.Add(-latestOffset)
 	factory.write = nil
 	factory.open = func(name string) (receiver.Receiver, error) {
 		source, ok := sources[name]
@@ -116,17 +122,23 @@ func openHost(t *testing.T, at time.Time, scripts map[string]replay.Script, inst
 		}
 		return source, nil
 	}
-	site, tracked := openConfiguredHost(t, at, factory, instances)
+	site, tracked := openConfiguredHostWithClock(t, steadyClock{at: at}, factory, instances)
 	return site, tracked, sources
 }
 
 func openConfiguredHost(t *testing.T, at time.Time, factory *Factory, instances []semhost.InstanceConfig) (*semhost.Site, *hostFactory) {
 	t.Helper()
+	factory.receiveOrigin = at.Add(-time.Hour)
+	return openConfiguredHostWithClock(t, steadyClock{at: at}, factory, instances)
+}
+
+func openConfiguredHostWithClock(t *testing.T, clock life.Clock, factory *Factory, instances []semhost.InstanceConfig) (*semhost.Site, *hostFactory) {
+	t.Helper()
 	tracked := &hostFactory{Factory: factory, built: map[string]*instance{}}
 	calendar := "UTC"
 	site, err := semhost.Open(context.Background(), semhost.Config{
 		InstallationKey: "installation.synthetic", BridgeID: "bridge.synthetic",
-		StateDir: t.TempDir(), Clock: steadyClock{at: at}, Calendar: &calendar, Instances: instances,
+		StateDir: t.TempDir(), Clock: clock, Calendar: &calendar, Instances: instances,
 	}, tracked)
 	if err != nil {
 		t.Fatal(err)
@@ -659,7 +671,7 @@ func TestGreeForeignInterfaceDoesNotChangeTheCut(t *testing.T) {
 
 func greeUnitsJSON(t *testing.T, units GreeUnits) string {
 	t.Helper()
-	raw, err := json.Marshal(Options{Profile: ProfileGree, Units: units})
+	raw, err := json.Marshal(Options{Profile: ProfileGree, CacheAge: 30 * time.Second, Units: units})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -704,6 +716,8 @@ func (r *pushReceiver) push(seq uint64, iface canbus.InterfaceIdentity, id uint3
 func openPushHost(t *testing.T, key, options string, recv *pushReceiver) (*semhost.Site, *hostFactory) {
 	t.Helper()
 	factory := NewFactory()
+	at := time.Unix(0, 0).UTC()
+	factory.receiveOrigin = at.Add(-time.Second)
 	factory.write = nil
 	factory.open = func(name string) (receiver.Receiver, error) {
 		if name != recv.identity.Name() {
@@ -715,7 +729,7 @@ func openPushHost(t *testing.T, key, options string, recv *pushReceiver) (*semho
 	calendar := "UTC"
 	site, err := semhost.Open(context.Background(), semhost.Config{
 		InstallationKey: "installation.synthetic", BridgeID: "bridge.synthetic",
-		StateDir: t.TempDir(), Clock: steadyClock{at: time.Unix(0, 0).UTC()}, Calendar: &calendar,
+		StateDir: t.TempDir(), Clock: steadyClock{at: at}, Calendar: &calendar,
 		Instances: []semhost.InstanceConfig{hostInstance(key, recv.identity.Name(), options)},
 	}, tracked)
 	if err != nil {

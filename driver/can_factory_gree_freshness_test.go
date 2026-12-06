@@ -104,6 +104,27 @@ func TestGreeValueFreshnessFollowsCacheAge(t *testing.T) {
 	})
 }
 
+func TestProfilesWithoutCacheAgeReadUnknownFreshness(t *testing.T) {
+	measurement := measurementFrame()
+	measurement.Monotonic = freshnessReceiptOffset
+	for _, tc := range []struct {
+		name, options string
+		frame         replay.Frame
+		field         semreg.DefinitionID
+	}{
+		{"V108", profileEvents, measurement, "storage.state.soc"},
+		{"Common", profileLocal, measurement, "storage.state.soc"},
+		{"Monitor", profileWatch, replay.Frame{
+			ID: 0x04010001, Extended: true, Data: []byte{0x64, 0x00, 0x3a, 0x75, 0, 0, 0, 0}, Monotonic: freshnessReceiptOffset,
+		}, "storage.pack.voltage"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			site, _ := openFreshnessHost(t, tc.options, tc.frame)
+			checkLensFreshness(t, site, "lens.electrical", "can/freshness/battery", tc.field, semreg.FreshnessUnknown, semreg.AvailabilityDegraded)
+		})
+	}
+}
+
 func TestReceiptIsUtcForEveryProfile(t *testing.T) {
 	const v104Options = `{"profile":"growatt-bms-can-v104","cache_age":2000000000}`
 	measurement := measurementFrame()

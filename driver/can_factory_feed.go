@@ -271,10 +271,15 @@ func (i *instance) transportPoint(monotonic time.Duration) transportTimes {
 	if origin.IsZero() {
 		origin = transportReceiveOrigin
 	}
+	clockID := semreg.DefinitionID("clock.transport")
+	// Only profiles with a configured window can be aged by the host wall clock.
+	if i.config.Options.CacheAge > 0 {
+		clockID = "clock.utc"
+	}
 	return transportTimes{
 		wall: semreg.TimePoint{
 			UnixNanoseconds: semreg.Int64(strconv.FormatInt(origin.Add(monotonic).UnixNano(), 10)),
-			ClockID:         "clock.utc", UncertaintyNS: "0",
+			ClockID:         clockID, UncertaintyNS: "0",
 		},
 		mono: semreg.MonotonicPoint{
 			ClockEpochID: semreg.ClockEpochID("clock-epoch.transport." + string(i.key)),

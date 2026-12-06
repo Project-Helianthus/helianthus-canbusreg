@@ -159,6 +159,17 @@ func (i *instance) counts() (received, skipped uint64, latest any) {
 
 func TestPlanOnePlanPerConfiguredInterfaceAndProfile(t *testing.T) {
 	f := NewFactory()
+	wantRetry := semdriver.RetryPolicy{
+		Budget:       5,
+		InitialDelay: time.Second,
+		MaxDelay:     30 * time.Second,
+		JitterRatio:  0.2,
+		Persistent: semdriver.PersistentRetry{
+			Enabled:      true,
+			InitialDelay: time.Second,
+			MaxDelay:     5 * time.Minute,
+		},
+	}
 	for _, tc := range []struct{ name, key, transport, options string }{
 		{"v104", "a", `{"interface":"can0"}`, `{"profile":"growatt-bms-can-v104","cache_age":1}`},
 		{"v108", "b", `{"interface":"can1"}`, `{"profile":"growatt-bms-can-v108"}`},
@@ -176,6 +187,9 @@ func TestPlanOnePlanPerConfiguredInterfaceAndProfile(t *testing.T) {
 		}
 		if p.Driver != Kind || string(p.Instance) != tc.key || len(p.Transports) != 1 || p.Transports[0].ConfigKey != tr.Interface || p.Transports[0].Provider != transportProvider {
 			t.Fatalf("%s: unexpected plan %+v", tc.name, p)
+		}
+		if p.RetryPolicy != wantRetry {
+			t.Fatalf("%s: retry policy %+v, want %+v", tc.name, p.RetryPolicy, wantRetry)
 		}
 		if err := p.Validate(); err != nil {
 			t.Fatal(err)

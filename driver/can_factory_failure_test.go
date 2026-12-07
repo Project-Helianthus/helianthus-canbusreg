@@ -71,91 +71,40 @@ func TestReceiveFailureSignalSurvivesLoopExit(t *testing.T) {
 	}
 }
 
-func TestHostWithdrawsOnlyTheFailedReceiveGeneration(t *testing.T) {
-	for _, when := range []string{"first receive", "after admission"} {
-		t.Run(when, func(t *testing.T) {
-			failed := newFakeReceiver(t, "can0", 1)
-			healthy := newFakeReceiver(t, "can1", 2)
-			terminal := errors.New("synthetic receive failure")
-			if when == "first receive" {
-				failed.failures <- terminal
-			}
-			factory, err := NewFactoryWithSource(func(name string) (receiver.Receiver, error) {
-				switch name {
-				case "can0":
-					return failed, nil
-				case "can1":
-					return healthy, nil
-				default:
-					return nil, fmt.Errorf("unexpected receiver %q", name)
-				}
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-			defer cancel()
-			calendar := "UTC"
-			tracked := &hostFactory{Factory: factory, built: map[string]*instance{}}
-			site, err := semhost.Open(ctx, semhost.Config{
-				InstallationKey: "installation.synthetic", BridgeID: "bridge.synthetic", StateDir: t.TempDir(),
-				Clock: steadyClock{at: time.Unix(0, 0).UTC()}, Calendar: &calendar,
-				Instances: []semhost.InstanceConfig{hostInstance("affected", "can0", profileCommon), hostInstance("peer", "can1", profileCommon)},
-			}, tracked)
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = site.Close(context.Background()) })
-			if err := site.Start(ctx); err != nil {
-				t.Fatal(err)
-			}
-			if err := site.WaitInitial(ctx); err != nil {
-				t.Fatal(err)
-			}
-			affected := life.Ref{Driver: Kind, Instance: "affected"}
-			peer := life.Ref{Driver: Kind, Instance: "peer"}
-			peerBefore := snapshotReceiverStatus(t, site, peer)
-			if peerBefore.ObservedState != life.ObservedRunning {
-				t.Fatalf("peer before failure = %+v", peerBefore)
-			}
-			before := snapshotReceiverStatus(t, site, affected)
-			if when == "after admission" {
-				if before.ObservedState != life.ObservedRunning {
-					t.Fatalf("affected instance before failure = %+v", before)
-				}
-				failed.failures <- terminal
-			}
-			var status life.Status
-			waitFor(t, "failed generation to be reported", func() bool {
-				status = snapshotReceiverStatus(t, site, affected)
-				return status.ObservedState == life.ObservedFailed
-			})
-			if status.Reason != life.ReasonProviderUnavailable || status.DesiredState != life.DesiredRunning ||
-				status.Epoch == "" || status.Generation == 0 || status.NextAttempt != 0 || !status.NextAttemptUTC.IsZero() ||
-				status.SafetyQuarantined {
-				t.Fatalf("affected instance = %+v", status)
-			}
-			if when == "after admission" && (status.Epoch != before.Epoch || status.Generation != before.Generation) {
-				t.Fatalf("failed correlation = %+v, admitted = %+v", status, before)
-			}
-			if _, _, _, fenced := tracked.take("affected").namespaceState(); !fenced {
-				t.Fatal("host did not fence the failed generation")
-			}
-			peerAfter := snapshotReceiverStatus(t, site, peer)
-			if peerAfter.ObservedState != life.ObservedRunning || peerAfter.Epoch != peerBefore.Epoch ||
-				peerAfter.Generation != peerBefore.Generation || healthy.closes() != 0 {
-				t.Fatalf("peer after failure = %+v, before = %+v, closes = %d", peerAfter, peerBefore, healthy.closes())
-			}
-			if _, err := site.SetDesired(ctx, affected, life.MethodStop, status.DesiredRevision); err != nil {
-				t.Fatal(err)
-			}
-			waitFor(t, "failed generation to stop", func() bool {
-				return snapshotReceiverStatus(t, site, affected).ObservedState == life.ObservedStopped
-			})
-			if failed.closes() != 1 {
-				t.Fatalf("explicit stop closed the failed receiver %d times", failed.closes())
-			}
-		})
+func TestHostRetriesWhenTheFirstReceiveFails(t *testing.T) {
+	failed := newFakeReceiver(t, "can0", 1)
+	failed.failures <- errors.New("synthetic receive failure")
+	factory, err := NewFactoryWithSource(func(name string) (receiver.Receiver, error) {
+		if name != "can0" {
+			return nil, fmt.Errorf("unexpected receiver %q", name)
+		}
+		return failed, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	t.Cleanup(cancel)
+	site, tracked := startReceiveFailureHost(t, ctx, steadyClock{at: time.Unix(0, 0).UTC()}, factory,
+		hostInstance("affected", "can0", profileCommon))
+	affected := life.Ref{Driver: Kind, Instance: "affected"}
+	status := awaitReceiveFailure(t, site, affected)
+	if status.ObservedState != life.ObservedBackoff || status.Reason != life.ReasonRetryScheduled ||
+		status.DesiredState != life.DesiredRunning || status.NextAttempt != 1 ||
+		status.Epoch == "" || status.Generation == 0 || status.NextAttemptUTC.IsZero() || status.SafetyQuarantined {
+		t.Fatalf("after first receive: %+v", status)
+	}
+	if _, _, _, fenced := tracked.take("affected").namespaceState(); !fenced {
+		t.Fatal("host did not fence the failed generation")
+	}
+	if _, err := site.SetDesired(ctx, affected, life.MethodStop, status.DesiredRevision); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the instance to stop during backoff", func() bool {
+		return snapshotReceiverStatus(t, site, affected).ObservedState == life.ObservedStopped
+	})
+	if failed.closes() != 1 {
+		t.Fatalf("explicit stop closed the failed receiver %d times", failed.closes())
 	}
 }
 

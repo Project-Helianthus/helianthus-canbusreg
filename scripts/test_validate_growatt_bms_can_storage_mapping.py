@@ -229,11 +229,118 @@ def test_module_source_is_not_pack():
     reject(set_member("link", "maximum_cell_voltage", "emitted", True), "module_source_emitted_as_pack")
 
 
+CYCLE_SOURCES = (
+    ("v1_04", "cycle_count", "0x314", []),
+    ("pcs_standard", "cycle_count", "0x314", []),
+    ("pcs_extended", "cycle_count", "0x1904", [{"name": "slot", "role": "stack_address"}]),
+    ("pcs_gauge", "fine_cycle_count", "0x316", []),
+    ("pcs_parallel", "cycle_count", "0x63X", [{"name": "bank", "role": "caller_resolved_bank"}]),
+)
+CYCLE_GRADES = {"pcs_parallel": "Unknown"}
+
+
+def test_pack_cycle_counts_are_mapped():
+    """Five selectors map the pack count unchanged. The module report stays withheld.
+
+    Each selector's cycle row is read from the record, field by field. The mapped
+    emitted totals of the six selectors, in selector order, are 5, 5, 5, 1, 3, 0.
+    """
+    document = gate.load()
+    for profile, source, frame, qualifiers in CYCLE_SOURCES:
+        field = row(document, profile, source)
+        want = {
+            "frame": frame, "native_unit": "cycles", "element": "storage.state.cycle_count",
+            "dimension": "pack", "qualifiers": qualifiers, "disposition": "mapped",
+            "grade": CYCLE_GRADES.get(profile, "Proven"), "subject_kind": "resource.battery_pack",
+            "measurement_point": "pack_as_a_whole", "loss": [], "emitted": True,
+            "package_e": None, "reason": None,
+        }
+        for member, value in want.items():
+            if field[member] != value:
+                raise AssertionError(f"{profile} {source} {member}: {field[member]!r}")
+        conversion = field["conversion"]
+        if conversion["rule"] != "count_unchanged" or conversion["canonical_unit"] is not None:
+            raise AssertionError(f"{profile} {source} conversion")
+        if conversion["factor"] != gate.ONE or conversion["offset"] != gate.ZERO:
+            raise AssertionError(f"{profile} {source} factor")
+    link = row(document, "link", "fine_cycle_count")
+    if (link["frame"], link["dimension"], link["disposition"], link["element"], link["emitted"], link["reason"], link["grade"]) != (
+        "0x180B", "module", "not_admitted", None, False, "module_report_is_not_the_pack", "Proven",
+    ):
+        raise AssertionError("link fine_cycle_count is not withheld as a module report")
+    if row(document, "link", "fine_cycle_count")["qualifiers"] != [{"name": "slot", "role": "module_source"}]:
+        raise AssertionError("link fine_cycle_count lost its module source")
+    totals = [
+        sum(1 for field in profile["fields"] if field["disposition"] == "mapped" and field["emitted"])
+        for profile in document["profiles"]
+    ]
+    if [profile["id"] for profile in document["profiles"]] != list(gate.SELECTORS) or totals != [5, 5, 5, 1, 3, 0]:
+        raise AssertionError(f"emitted totals {totals}")
+    if any(item["element"] == "storage.state.cycle_count" for item in document["package_e_elements"]):
+        raise AssertionError("cycle count still waits as a package E element")
+    print("pack cycle counts: PASS")
+
+
+def test_pack_cycle_count_refusals():
+    """A module mapped as a pack, lost qualifiers, a higher grade and split dispositions are refused.
+
+    Each mutation changes one member of one cycle row alone.
+    """
+    def module_as_pack(document):
+        row(document, "link", "fine_cycle_count").update(
+            element="storage.state.cycle_count", dimension="pack", disposition="mapped",
+            subject_kind="resource.battery_pack", measurement_point="pack_as_a_whole",
+            emitted=True, reason=None,
+        )
+    reject(module_as_pack, "module_source_emitted_as_pack")
+    reject(set_member("link", "fine_cycle_count", "emitted", True), "module_source_emitted_as_pack")
+    reject(set_member("link", "fine_cycle_count", "disposition", "mapped"), "disposition")
+    reject(set_member("link", "fine_cycle_count", "reason", None), "reason")
+    reject(set_member("pcs_extended", "cycle_count", "qualifiers", []), "qualifiers")
+    reject(set_member("pcs_parallel", "cycle_count", "qualifiers", []), "qualifiers")
+    reject(set_member("pcs_parallel", "cycle_count", "qualifiers", [{"name": "slot", "role": "stack_address"}]), "qualifiers")
+    reject(set_member("pcs_extended", "cycle_count", "qualifiers", [{"name": "bank", "role": "caller_resolved_bank"}]), "qualifiers")
+    reject(set_member("pcs_parallel", "cycle_count", "grade", "Hypothesis"), "grade")
+    reject(set_member("pcs_parallel", "cycle_count", "grade", "Proven"), "grade")
+    reject(set_member("pcs_gauge", "fine_cycle_count", "grade", "Unknown"), "grade")
+    for profile, source, _frame, _qualifiers in CYCLE_SOURCES:
+        reject(set_member(profile, source, "disposition", "waiting"), "disposition")
+        reject(set_member(profile, source, "emitted", False), "emitted")
+        reject(set_member(profile, source, "package_e", "cycle_count"), "package_e")
+        reject(set_member(profile, source, "subject_kind", None), "subject_kind")
+        reject(set_member(profile, source, "measurement_point", None), "measurement_point")
+        reject(set_member(profile, source, "dimension", "module"), "dimension")
+        reject(set_member(profile, source, "element", None), "element")
+        reject(set_member(profile, source, "frame", "0x31F"), "frame")
+        reject(set_member(profile, source, "native_unit", "unassigned"), "native_unit")
+        reject(set_member(profile, source, "conversion", None), "conversion")
+    reject(lambda document: row(document, "v1_04", "cycle_count")["conversion"].update(canonical_unit="unit.one"), "conversion")
+    reject(lambda document: row(document, "v1_04", "cycle_count")["conversion"]["factor"].update(coefficient="2"), "conversion")
+    reject(lambda document: row(document, "v1_04", "cycle_count")["conversion"].update(rule="identity"), "conversion")
+    reject(lambda document: row(document, "pcs_standard", "cycle_count")["loss"].append({"kind": "unit", "reversible": True}), "loss")
+    reject(lambda document: document["package_e_elements"].append(
+        {"concern": "cycle_count", "element": "storage.state.cycle_count", "dimension": "pack"}), "package_e_elements")
+    reject(lambda document: document["field_rules"].pop(), "field_rules")
+    document = gate.load()
+    catalog = copy.deepcopy(gate.catalog_document())
+    catalog["elements"] = [item for item in catalog["elements"] if item["ref"]["id"] != "storage.state.cycle_count"]
+    try:
+        gate.validate_contract(document, catalog)
+    except (ValueError, RuntimeError):
+        print("cycle count absent from the catalog: REJECTED")
+    else:
+        raise AssertionError("mapped cycle count accepted without its catalog element")
+
+
 def test_page_rows_follow_record():
     """A page row whose disposition, element or conversion drifts from the record is refused."""
     original = gate.DOC.read_text(encoding="utf-8")
     drifts = (
         ("| `percent_over_100` | `not_admitted` | Hypothesis |", "| `percent_over_100` | `mapped` | Hypothesis |"),
+        ("| `cycle_count` | `0x1904` | `storage.state.cycle_count` | `pack` | slot=stack_address | `count_unchanged` | `mapped` | Proven |",
+         "| `cycle_count` | `0x1904` | `storage.state.cycle_count` | `pack` | slot=stack_address | `count_unchanged` | `waiting` | Proven |"),
+        ("| `fine_cycle_count` | `0x180B` | `module_report_is_not_the_pack` | `module` |",
+         "| `fine_cycle_count` | `0x180B` | `storage.state.cycle_count` | `pack` |"),
         ("| `pack_voltage` | `0x313` | `storage.pack.voltage` |", "| `pack_voltage` | `0x313` | `storage.pack.current` |"),
         ("| `minimum_cell_voltage` | `0x1806` | `storage.cell.voltage_minimum` | `cell` | slot=module_source | `millivolt_to_volt` |",
          "| `minimum_cell_voltage` | `0x1806` | `storage.cell.voltage_minimum` | `cell` | slot=module_source | `identity` |"),
@@ -265,6 +372,8 @@ def main():
     test_profile_and_field_members()
     test_conversions_and_package_e()
     test_module_source_is_not_pack()
+    test_pack_cycle_counts_are_mapped()
+    test_pack_cycle_count_refusals()
     test_page_rows_follow_record()
     print("can storage mapping mutations: PASS")
 

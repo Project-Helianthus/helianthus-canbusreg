@@ -13,11 +13,13 @@ import (
 	"github.com/Project-Helianthus/helianthus-canbus"
 	"github.com/Project-Helianthus/helianthus-canbus/periodic"
 	"github.com/Project-Helianthus/helianthus-canbus/receiver"
+	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/catalog"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 
 	canbusreg "github.com/Project-Helianthus/helianthus-canbusreg"
 	"github.com/Project-Helianthus/helianthus-canbusreg/driver/rows/link"
 	"github.com/Project-Helianthus/helianthus-canbusreg/driver/rows/pcs"
+	"github.com/Project-Helianthus/helianthus-canbusreg/driverdata/families"
 )
 
 // Kind is the driver kind of every instance this factory plans.
@@ -89,7 +91,10 @@ func (p *Path) runHeartbeat() {
 
 // Descriptor returns the families the factory declares.
 func (f *Factory) Descriptor() semdriver.Descriptor {
-	return semdriver.Descriptor{Kinds: []semdriver.DriverKind{Kind}}
+	return semdriver.Descriptor{
+		Families: []catalog.Family{families.GrowattLowVoltageBMS()},
+		Kinds:    []semdriver.DriverKind{Kind},
+	}
 }
 
 // Plan plans one instance for one enabled configuration. It dials nothing.

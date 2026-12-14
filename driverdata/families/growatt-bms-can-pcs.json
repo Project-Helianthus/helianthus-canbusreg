@@ -1,0 +1,31 @@
+{
+  "family_id": "growatt-bms-can-pcs",
+  "name": "Growatt low-voltage BMS CAN PCS",
+  "native_owner": "Project-Helianthus/helianthus-canbusreg",
+  "semantic_pack": "helianthus.pack.storage@1.1.0",
+  "state": "qualified",
+  "composition": "not_composed",
+  "reason": "declared_by_specification",
+  "evidence": [
+    {
+      "owner": "Project-Helianthus/helianthus-docs-canbus@main",
+      "kind": "specification",
+      "locator": "protocols/growatt/growatt-low-voltage-bms-can-pcs-protocol-v1.md",
+      "statement": "The PCS contract defines distinct standard, extended 19xx and parallel profiles. Its standard telemetry includes 0x316 gauge layouts with fine cycle counts where the selected layout and scope establish them. Parallel operation shares the PCS bus and has its own role and group gates."
+    },
+    {
+      "owner": "Project-Helianthus/helianthus-canbusreg@main",
+      "kind": "native_registry",
+      "locator": "driver/can_factory_project.go",
+      "statement": "The registered PCS profile uses the caller's PCS flavor and dispatches standard 0x315 through 0x318 telemetry to the gauge evaluator. The extended and parallel paths keep their respective selection and admission rules."
+    },
+    {
+      "owner": "Project-Helianthus/helianthus-docs-semantic@main",
+      "kind": "semantic_contract",
+      "locator": "api/v1/mappings/growatt-bms-can-storage-v1.md",
+      "statement": "The accepted read-only storage gate associates pcs_standard, pcs_extended, pcs_gauge and pcs_parallel with Storage 1.1.0. It maps fine_cycle_count at 0x316 to storage.state.cycle_count on the pack. Field grades and emission conditions are those of the gate."
+    }
+  ],
+  "composition_verified": false,
+  "verification": "not_tested_on_hardware"
+}

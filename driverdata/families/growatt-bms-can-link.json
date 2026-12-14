@@ -1,0 +1,31 @@
+{
+  "family_id": "growatt-bms-can-link",
+  "name": "Growatt low-voltage BMS CAN LINK",
+  "native_owner": "Project-Helianthus/helianthus-canbusreg",
+  "semantic_pack": "helianthus.pack.storage@1.1.0",
+  "state": "qualified",
+  "composition": "not_composed",
+  "reason": "declared_by_specification",
+  "evidence": [
+    {
+      "owner": "Project-Helianthus/helianthus-docs-canbus@main",
+      "kind": "specification",
+      "locator": "protocols/growatt/growatt-low-voltage-bms-can-link-protocol-v1.md",
+      "statement": "LINK is the addressed module bus for module telemetry, stack coordination and service. Peer identity, message format, source, destination and role govern selection independently of the PCS bus."
+    },
+    {
+      "owner": "Project-Helianthus/helianthus-canbusreg@main",
+      "kind": "native_registry",
+      "locator": "driver/can_factory_project.go",
+      "statement": "The factory configures LINK with explicit per-source selections and uses those selections in the LINK evaluator."
+    },
+    {
+      "owner": "Project-Helianthus/helianthus-docs-semantic@main",
+      "kind": "semantic_contract",
+      "locator": "api/v1/mappings/growatt-bms-can-storage-v1.md",
+      "statement": "The accepted link selector maps cell extrema and temperature quantities to Storage 1.1.0 on the cell dimension. The gate publishes no cell resource and emits no LINK fields. Module voltage and current reports are excluded from pack facts."
+    }
+  ],
+  "composition_verified": false,
+  "verification": "not_tested_on_hardware"
+}

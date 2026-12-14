@@ -26,6 +26,15 @@ type storageGate struct {
 	Profiles []struct {
 		ID       string `json:"id"`
 		Selector string `json:"selector"`
+		Fields   []struct {
+			Source      string `json:"source"`
+			Frame       string `json:"frame"`
+			Element     string `json:"element"`
+			Dimension   string `json:"dimension"`
+			Disposition string `json:"disposition"`
+			Emitted     bool   `json:"emitted"`
+			Reason      string `json:"reason"`
+		} `json:"fields"`
 	} `json:"profiles"`
 }
 
@@ -38,10 +47,10 @@ func readRepositoryFile(t *testing.T, parts ...string) []byte {
 	return raw
 }
 
-func committedFamily(t *testing.T) catalog.Family {
+func committedFamily(t *testing.T, name string) catalog.Family {
 	t.Helper()
 	var f catalog.Family
-	dec := json.NewDecoder(bytes.NewReader(readRepositoryFile(t, "growatt-bms-can-v104.json")))
+	dec := json.NewDecoder(bytes.NewReader(readRepositoryFile(t, name)))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&f); err != nil {
 		t.Fatal(err)
@@ -115,7 +124,7 @@ func TestFactoryDescriptorDeclaresGrowattFamilyFromCommittedDocument(t *testing.
 		t.Fatalf("descriptor declares %d families %q, want 1", len(got), ProfileV104)
 	}
 	f := got[0]
-	if want := committedFamily(t); !reflect.DeepEqual(f, want) {
+	if want := committedFamily(t, "growatt-bms-can-v104.json"); !reflect.DeepEqual(f, want) {
 		t.Fatalf("declared family differs from the committed document:\n got %+v\nwant %+v", f, want)
 	}
 	if f.State != "qualified" || f.Reason != catalog.ReasonDeclaredBySpecification ||
@@ -128,18 +137,35 @@ func TestFactoryDescriptorDeclaresGrowattFamilyFromCommittedDocument(t *testing.
 
 func TestFactoryDescriptorMutationByCallerDoesNotChangeLaterDescriptors(t *testing.T) {
 	f := NewFactory()
-	want := semdriver.Descriptor{Families: []catalog.Family{committedFamily(t)}, Kinds: []semdriver.DriverKind{Kind}}
+	want, err := json.Marshal(f.Descriptor())
+	if err != nil {
+		t.Fatal(err)
+	}
 	first := f.Descriptor()
 	first.Kinds[0] = "mutated"
-	first.Families[0].FamilyID = "mutated"
-	first.Families[0].SemanticPack = "mutated"
-	first.Families[0].FurtherSemanticPacks = append(first.Families[0].FurtherSemanticPacks, "mutated")
-	first.Families[0].Evidence[0].Owner = "mutated"
-	first.Families[0].Packs()[0] = "mutated"
+	for i := range first.Families {
+		family := &first.Families[i]
+		for i := range family.Packs() {
+			family.Packs()[i] = "mutated"
+		}
+		family.FamilyID = "mutated"
+		family.SemanticPack = "mutated"
+		for i := range family.FurtherSemanticPacks {
+			family.FurtherSemanticPacks[i] = "mutated"
+		}
+		family.FurtherSemanticPacks = append(family.FurtherSemanticPacks, "mutated")
+		for i := range family.Evidence {
+			family.Evidence[i] = catalog.Evidence{Owner: "mutated", Kind: "mutated", Locator: "mutated", Statement: "mutated"}
+		}
+	}
 	first.Families = append(first.Families, catalog.Family{FamilyID: "mutated"})
 	for name, d := range map[string]semdriver.Descriptor{"same factory": f.Descriptor(), "new factory": NewFactory().Descriptor()} {
-		if !reflect.DeepEqual(d, want) {
-			t.Fatalf("%s descriptor changed after caller mutation:\n got %+v\nwant %+v", name, d, want)
+		got, err := json.Marshal(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("%s descriptor changed after caller mutation:\n got %s\nwant %s", name, got, want)
 		}
 	}
 }
@@ -167,15 +193,12 @@ func TestFactoryDescriptorFamilyPacksCoverAcceptedStorageGate(t *testing.T) {
 	if err := coversGate(NewFactory().Descriptor(), string(ProfileV104), gate); err != nil {
 		t.Fatal(err)
 	}
-	if got := NewFactory().Descriptor().Families[0].Packs(); len(got) == 0 || got[0] != "helianthus.pack.storage@1.1.0" {
-		t.Fatalf("packs %v", got)
-	}
 }
 
 func TestFamilyPackCoverageCheckCatchesMissingFamilyPackAndVersionAndAdmitsOtherPacks(t *testing.T) {
 	gate := committedGate(t)
 	id := string(ProfileV104)
-	base := committedFamily(t)
+	base := committedFamily(t, "growatt-bms-can-v104.json")
 	with := func(mutate func(f *catalog.Family)) semdriver.Descriptor {
 		f := base
 		f.Evidence = append([]catalog.Evidence(nil), base.Evidence...)
@@ -204,6 +227,9 @@ func TestFamilyPackCoverageCheckCatchesMissingFamilyPackAndVersionAndAdmitsOther
 		"newer version": {with(func(f *catalog.Family) {
 			f.SemanticPack = "helianthus.pack.storage@1.1.1"
 		}), "do not include"},
+		"duplicate pack": {with(func(f *catalog.Family) {
+			f.FurtherSemanticPacks = []string{f.SemanticPack}
+		}), "equals semantic_pack"},
 		"version only in further packs": {with(func(f *catalog.Family) {
 			f.SemanticPack = "helianthus.pack.storage@1.0.0"
 			f.FurtherSemanticPacks = []string{"helianthus.pack.thermal@1.0.0"}

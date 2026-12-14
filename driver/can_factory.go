@@ -96,8 +96,12 @@ func (p *Path) runHeartbeat() {
 // Descriptor returns the families the factory declares.
 func (f *Factory) Descriptor() semdriver.Descriptor {
 	return semdriver.Descriptor{
-		Families: []catalog.Family{families.GrowattLowVoltageBMS()},
-		Kinds:    []semdriver.DriverKind{Kind},
+		Families: []catalog.Family{
+			families.GrowattLowVoltageBMS(),
+			families.GrowattPCS(),
+			families.GrowattLINK(),
+		},
+		Kinds: []semdriver.DriverKind{Kind},
 	}
 }
 

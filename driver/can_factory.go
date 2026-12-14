@@ -36,7 +36,11 @@ type interfaceOpenError struct{ error }
 
 func (e interfaceOpenError) Unwrap() error { return e.error }
 
-func (interfaceOpenError) Retryable() bool { return true }
+func (e interfaceOpenError) ConfigRejected() bool {
+	return errors.Is(e.error, canbus.ErrUnsupportedPlatform)
+}
+
+func (e interfaceOpenError) Retryable() bool { return !e.ConfigRejected() }
 
 // writeFunc opens the transport writer for a receiver without Submit.
 type writeFunc func(string) (periodic.Sender, error)

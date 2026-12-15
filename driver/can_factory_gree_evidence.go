@@ -1,0 +1,137 @@
+package driver
+
+import (
+	"fmt"
+	"strconv"
+
+	canbusreg "github.com/Project-Helianthus/helianthus-canbusreg"
+	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
+	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
+)
+
+type typedPointNote struct {
+	Class             canbusreg.GreeVRFDeviceClass
+	Point             canbusreg.GreeVRFTypedPoint
+	Options           canbusreg.GreeVRFPresentationOptions
+	DeviceIdentifier  *string
+	ReceiveGeneration *string
+}
+
+func pointFrom(note typedPointNote) pointBody {
+	raw := note.Point.Value.Raw
+	nums := make([]int, len(raw))
+	for i, b := range raw {
+		nums[i] = int(b)
+	}
+	body := pointBody{
+		DeviceIdentifier: note.DeviceIdentifier, ReceiveGeneration: note.ReceiveGeneration,
+		NativeLabel: greeEvidenceText(note.Point.Row.Label), ValueType: greeEvidenceText(note.Point.Row.ValueType),
+		DeviceClass: classLabel(note.Class), Raw: nums, Unit: note.Point.Row.Unit,
+		Enumeration: note.Point.EnumerationLabel, LabelOnly: note.Point.Row.LabelOnly,
+		Conflict: note.Point.Row.Conflict, Validity: pointValidity(note.Point),
+	}
+	if note.Point.Received != 0 {
+		body.ReceivedAt = strconv.FormatInt(note.Point.Received.Nanoseconds(), 10)
+	}
+	if text, ok := ratioText(note.Point.Value.Numerator, note.Point.Value.Denominator); ok && note.Point.Value.Status == canbusreg.GreeVRFValueDecoded {
+		body.Value = &text
+	}
+	return body
+}
+
+func pointValidity(p canbusreg.GreeVRFTypedPoint) string {
+	if !p.Present {
+		return "absent"
+	}
+	if p.Row.Conflict != "" {
+		return "conflict"
+	}
+	if p.Row.LabelOnly {
+		return "label_only"
+	}
+	if p.Value.Status != canbusreg.GreeVRFValueDecoded || p.Value.Denominator == 0 {
+		return "invalid"
+	}
+	return "good"
+}
+
+func greeEvidenceText(value string) *string {
+	if value == "" {
+		return nil
+	}
+	return &value
+}
+
+// The receive lifetime belongs to the started instance. Its generation is
+// the ownership stamp prepared by that instance's session before it receives.
+type greeReceiveLifetime struct {
+	generation *string
+}
+
+func greeReceiveGeneration(session semdriver.Session) *string {
+	if session == nil {
+		return nil
+	}
+	// Preparing obtains the session's ownership stamp without staging a publication.
+	batch, err := session.Prepare(func(*semreg.PublicationBatch) {})
+	if err != nil {
+		return nil
+	}
+	generation, err := strconv.ParseUint(string(batch.DriverGeneration), 10, 64)
+	if err != nil || generation == 0 {
+		return nil
+	}
+	return greeEvidenceText(strconv.FormatUint(generation, 10))
+}
+
+type greeIdentityScope struct {
+	register canbusreg.GreeVRFRegisterKey
+	lifetime *greeReceiveLifetime
+}
+
+func greeIdentityKey(key canbusreg.GreeVRFRegisterKey, lifetime *greeReceiveLifetime) greeIdentityScope {
+	key.Type = 0x10
+	return greeIdentityScope{register: key, lifetime: lifetime}
+}
+
+// observeIdentity uses one complete word. A replacement gets a distinct
+// association even if a later device reports the original identifier again.
+func (h *greeHold) observeIdentity(image *canbusreg.GreeVRFRegisterImage, evidence canbusreg.Evidence) (*canbusreg.GreeVRFDeviceIdentity, bool) {
+	key := image.Key()
+	payload := evidence.Frame.Data()
+	if key.Type != 0x10 || payload[0] > 4 || int(payload[0])+len(payload)-1 < 6 {
+		return nil, false
+	}
+	identity := image.DeviceIdentity()
+	if !identity.HasIdentifier {
+		return nil, false
+	}
+	scope := greeIdentityKey(key, h.lifetime)
+	previous := h.identities[scope]
+	if previous != nil && previous.Identifier == identity.Identifier {
+		return previous, false
+	}
+	h.identities[scope] = &identity
+	return &identity, true
+}
+
+func (h *greeHold) managedPoints(items []greeTouch, class canbusreg.GreeVRFDeviceClass) []typedPointNote {
+	notes := make([]typedPointNote, 0, len(items))
+	for _, item := range items {
+		note := typedPointNote{Class: class, Point: item.point}
+		if item.lifetime != nil {
+			note.ReceiveGeneration = item.lifetime.generation
+		}
+		current := h.identities[greeIdentityKey(item.point.Key, item.lifetime)]
+		if item.identity == nil && current != nil {
+			item.identity = current
+			h.seen[item.key] = item
+		}
+		if current != nil && item.identity == current {
+			note.DeviceIdentifier = greeEvidenceText(fmt.Sprintf("0x%04x", current.Identifier))
+			note.Class = current.Class
+		}
+		notes = append(notes, note)
+	}
+	return notes
+}

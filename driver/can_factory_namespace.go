@@ -91,21 +91,20 @@ type projectBody struct {
 	ReceivedAt string  `json:"received_at,omitempty"`
 	Scope      string  `json:"scope"`
 }
-type typedPointNote struct {
-	Class   canbusreg.GreeVRFDeviceClass
-	Point   canbusreg.GreeVRFTypedPoint
-	Options canbusreg.GreeVRFPresentationOptions
-}
 type pointBody struct {
-	DeviceClass string  `json:"device_class"`
-	Raw         []int   `json:"raw"`
-	Value       *string `json:"value,omitempty"`
-	Unit        string  `json:"unit,omitempty"`
-	Enumeration string  `json:"enumeration"`
-	ReceivedAt  string  `json:"received_at,omitempty"`
-	LabelOnly   bool    `json:"label_only"`
-	Conflict    string  `json:"conflict,omitempty"`
-	Validity    string  `json:"validity"`
+	DeviceIdentifier  *string `json:"device_identifier"`
+	NativeLabel       *string `json:"native_label"`
+	ValueType         *string `json:"value_type"`
+	ReceiveGeneration *string `json:"receive_generation"`
+	DeviceClass       string  `json:"device_class"`
+	Raw               []int   `json:"raw"`
+	Value             *string `json:"value,omitempty"`
+	Unit              string  `json:"unit,omitempty"`
+	Enumeration       string  `json:"enumeration"`
+	ReceivedAt        string  `json:"received_at,omitempty"`
+	LabelOnly         bool    `json:"label_only"`
+	Conflict          string  `json:"conflict,omitempty"`
+	Validity          string  `json:"validity"`
 }
 type markedBody struct {
 	Marked     string  `json:"marked"`
@@ -903,40 +902,6 @@ func stamped[T staleReader](m map[string]T, local string, stale bool) ([]byte, e
 		return nil, errNamespaceMissing
 	}
 	return json.Marshal(body.staleCopy(stale))
-}
-func pointFrom(note typedPointNote) pointBody {
-	raw := note.Point.Value.Raw
-	nums := make([]int, len(raw))
-	for i, b := range raw {
-		nums[i] = int(b)
-	}
-	body := pointBody{
-		DeviceClass: classLabel(note.Class), Raw: nums, Unit: note.Point.Row.Unit,
-		Enumeration: note.Point.EnumerationLabel, LabelOnly: note.Point.Row.LabelOnly,
-		Conflict: note.Point.Row.Conflict, Validity: pointValidity(note.Point),
-	}
-	if note.Point.Received != 0 {
-		body.ReceivedAt = strconv.FormatInt(note.Point.Received.Nanoseconds(), 10)
-	}
-	if text, ok := ratioText(note.Point.Value.Numerator, note.Point.Value.Denominator); ok && note.Point.Value.Status == canbusreg.GreeVRFValueDecoded {
-		body.Value = &text
-	}
-	return body
-}
-func pointValidity(p canbusreg.GreeVRFTypedPoint) string {
-	if !p.Present {
-		return "absent"
-	}
-	if p.Row.Conflict != "" {
-		return "conflict"
-	}
-	if p.Row.LabelOnly {
-		return "label_only"
-	}
-	if p.Value.Status != canbusreg.GreeVRFValueDecoded || p.Value.Denominator == 0 {
-		return "invalid"
-	}
-	return "good"
 }
 func presentationFrom(note typedPointNote) markedBody {
 	in := note.Point.Value

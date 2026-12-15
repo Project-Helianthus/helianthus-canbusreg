@@ -5,7 +5,6 @@ import (
 	"maps"
 	"math/big"
 	"reflect"
-	"slices"
 	"sort"
 	"sync"
 
@@ -49,6 +48,8 @@ type greeTouch struct {
 	key, anchor string
 	evidence    canbusreg.Evidence
 	point       canbusreg.GreeVRFTypedPoint
+	lifetime    *greeReceiveLifetime
+	identity    *canbusreg.GreeVRFDeviceIdentity
 	// cause is a second observation the candidate cites. hasCause is set when
 	// the power frame is part of the mode's evidence.
 	cause    canbusreg.Evidence
@@ -66,7 +67,9 @@ type greeHold struct {
 	issued   map[semreg.CandidateID]semreg.FactCandidate
 	samples  []semdriver.Sample
 
-	unitsSeen [1 << 7]bool
+	lifetime   *greeReceiveLifetime
+	identities map[greeIdentityScope]*canbusreg.GreeVRFDeviceIdentity
+	unitsSeen  [1 << 7]bool
 }
 
 var greeHolds sync.Map
@@ -76,23 +79,25 @@ func greeHoldOf(i *instance) *greeHold {
 		return v.(*greeHold)
 	}
 	h := &greeHold{
-		images:   map[string]*canbusreg.GreeVRFRegisterImage{},
-		classes:  map[string]canbusreg.GreeVRFDeviceClass{},
-		seen:     map[string]greeTouch{},
-		bindings: map[semreg.NativeBindingID]semreg.ResourceID{},
-		issued:   map[semreg.CandidateID]semreg.FactCandidate{},
+		images:     map[string]*canbusreg.GreeVRFRegisterImage{},
+		classes:    map[string]canbusreg.GreeVRFDeviceClass{},
+		seen:       map[string]greeTouch{},
+		bindings:   map[semreg.NativeBindingID]semreg.ResourceID{},
+		issued:     map[semreg.CandidateID]semreg.FactCandidate{},
+		identities: map[greeIdentityScope]*canbusreg.GreeVRFDeviceIdentity{},
 	}
 	actual, _ := greeHolds.LoadOrStore(i, h)
 	return actual.(*greeHold)
 }
 
 func (i *instance) noteBridge(session semdriver.Session) {
-	if session == nil || session.Native() == nil {
-		return
-	}
+	lifetime := &greeReceiveLifetime{generation: greeReceiveGeneration(session)}
 	h := greeHoldOf(i)
 	h.mu.Lock()
-	h.bridge = session.Native().Root().Bridge
+	h.lifetime = lifetime
+	if session != nil && session.Native() != nil {
+		h.bridge = session.Native().Root().Bridge
+	}
 	h.mu.Unlock()
 }
 
@@ -162,25 +167,27 @@ func (i *instance) retainGree(evidence canbusreg.Evidence) {
 	if id.Type == 0x1f {
 		fresh = h.includeRetainedMode(anchor, id.Family, evidence, fresh)
 	}
-	if id.Type == 0x10 && slices.ContainsFunc(fresh, func(item greeTouch) bool {
-		// The current fragment must carry the complete identifier at 10:04.
-		return item.point.Row.Coordinate == 4 && item.point.Row.Width == 2
-	}) {
-		class := image.DeviceIdentity().Class
+	managed := fresh
+	if identity, changed := h.observeIdentity(image, evidence); identity != nil {
+		class := identity.Class
+		previous := h.classes[anchor]
+		if changed || previous != class {
+			managed = greeTouchesFor(h.seen, anchor)
+		}
 		if class == 0 {
 			delete(h.classes, anchor)
 		} else {
-			if h.classes[anchor] == 0 {
-				fresh = greeTouchesFor(h.seen, anchor)
+			if previous == 0 {
+				fresh = managed
 			}
 			h.classes[anchor] = class
 		}
 	}
 	h.touched = fresh
-	class := h.classes[anchor]
+	notes := h.managedPoints(managed, h.classes[anchor])
 	h.mu.Unlock()
-	for _, item := range fresh {
-		_ = i.noteTypedPoint(typedPointNote{Class: class, Point: item.point})
+	for _, note := range notes {
+		_ = i.noteTypedPoint(note)
 	}
 	i.rebindGree()
 }
@@ -193,7 +200,7 @@ func (h *greeHold) noteFragment(anchor string, evidence canbusreg.Evidence, imag
 		if !point.Present || !greeFragmentCovers(evidence, point, bits) {
 			continue
 		}
-		item := greeTouch{key: greeTouchKey(anchor, point), anchor: anchor, evidence: evidence, point: point}
+		item := greeTouch{key: greeTouchKey(anchor, point), anchor: anchor, evidence: evidence, point: point, lifetime: h.lifetime}
 		h.seen[item.key] = item
 		fresh = append(fresh, item)
 	}
@@ -242,6 +249,9 @@ func greeFragmentCovers(evidence canbusreg.Evidence, point canbusreg.GreeVRFType
 	}
 	coord := int(point.Row.Coordinate)
 	need := point.Row.Width
+	if point.Row.Kind == canbusreg.GreeVRFDictionaryContainer {
+		need = 8
+	}
 	if need < 1 {
 		need = 1
 	}

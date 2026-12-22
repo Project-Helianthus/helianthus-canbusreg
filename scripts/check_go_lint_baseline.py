@@ -3,6 +3,7 @@
 import argparse
 from collections import Counter
 import json
+import os
 from pathlib import Path, PurePosixPath
 import re
 import subprocess
@@ -111,7 +112,9 @@ def compare(expected, actual):
 
 
 def checked_run(command):
-    result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=150)
+    # Files built only for Linux use declarations that look unused elsewhere.
+    env = dict(os.environ, GOOS='linux', GOARCH='amd64', CGO_ENABLED='0')
+    result = subprocess.run(command, cwd=ROOT, env=env, capture_output=True, text=True, timeout=150)
     if result.returncode:
         raise ValueError(f'tool exit {result.returncode}: {result.stderr.strip()}')
     return result

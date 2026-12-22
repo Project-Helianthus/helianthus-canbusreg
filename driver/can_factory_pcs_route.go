@@ -18,8 +18,8 @@ import (
 // or whose source or destination member is omitted. An omitted address stays
 // zero on the decoded selection and is not a route: that zero would plan the
 // selection and admit its clock command while the local selection decodes no
-// telemetry. routeSeen is the route members still present after the options
-// walk. Standard and parallel selections keep an unset route.
+// telemetry. routeSeen is the route members present on the pcs object.
+// Standard and parallel selections keep an unset route.
 func requireExtendedPCSRoute(s PCSSelection, routeSeen map[string]bool) error {
 	if s.Flavor != "pcs-extended19" {
 		return nil
@@ -30,60 +30,31 @@ func requireExtendedPCSRoute(s PCSSelection, routeSeen map[string]bool) error {
 	return nil
 }
 
-// validatePCSRouteMembers checks source, destination and route_set on every
-// pcs object the decoder merges into the selection. The decoder matches that
-// member without regard to case and writes each object into the same value,
-// so an empty later object leaves earlier route keys in place. A null member
-// clears the selection, so those route members are no longer present. Naming
-// one of them again after the null is still a duplicate: the decoder would
-// otherwise keep the last source. The returned set is the route members still
-// present. Unknown keys stay with the strict options decoder. Omitted keys
-// stay zero. Duplicate, null and mistyped values of these three are refused;
-// other pcs members keep the decoder's own handling.
+// validatePCSRouteMembers checks source, destination and route_set on the pcs
+// object. ParseConfig has already refused a repeated pcs member. The returned
+// set is the route members present; a null or omitted pcs has none. Unknown
+// keys stay with the strict options decoder. Omitted keys stay zero.
+// Duplicate, null and mistyped values of these three are refused; other pcs
+// members keep the decoder's own handling.
 func validatePCSRouteMembers(raw json.RawMessage) (map[string]bool, error) {
-	dec := json.NewDecoder(bytes.NewReader(bytes.TrimSpace(raw)))
-	tok, err := dec.Token()
-	if err != nil {
+	var options struct {
+		PCS json.RawMessage `json:"pcs"`
+	}
+	if json.Unmarshal(raw, &options) != nil {
 		return nil, nil
 	}
-	delim, ok := tok.(json.Delim)
-	if !ok || delim != '{' {
+	trimmed := bytes.TrimSpace(options.PCS)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return nil, nil
 	}
 	seen := map[string]bool{}
-	cleared := map[string]bool{}
-	for dec.More() {
-		keyTok, err := dec.Token()
-		if err != nil {
-			return nil, nil
-		}
-		key, ok := keyTok.(string)
-		if !ok {
-			return nil, nil
-		}
-		var value json.RawMessage
-		if err := dec.Decode(&value); err != nil {
-			return nil, nil
-		}
-		if !strings.EqualFold(key, "pcs") {
-			continue
-		}
-		trimmed := bytes.TrimSpace(value)
-		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-			for name := range seen {
-				cleared[name] = true
-			}
-			seen = map[string]bool{}
-			continue
-		}
-		if err := validatePCSRouteObject(trimmed, seen, cleared); err != nil {
-			return nil, err
-		}
+	if err := validatePCSRouteObject(trimmed, seen); err != nil {
+		return nil, err
 	}
 	return seen, nil
 }
 
-func validatePCSRouteObject(raw json.RawMessage, seen, cleared map[string]bool) error {
+func validatePCSRouteObject(raw json.RawMessage, seen map[string]bool) error {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	tok, err := dec.Token()
 	if err != nil {
@@ -110,7 +81,7 @@ func validatePCSRouteObject(raw json.RawMessage, seen, cleared map[string]bool) 
 		if !route {
 			continue
 		}
-		if seen[name] || cleared[name] {
+		if seen[name] {
 			return fmt.Errorf("options: pcs.%s is duplicated", name)
 		}
 		seen[name] = true

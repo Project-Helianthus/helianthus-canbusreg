@@ -33,16 +33,14 @@ func pcsWithRoute(fragment string) string {
 	return `{"profile":"growatt-bms-can-pcs","cache_age":1000000000,"pcs":` + body + `,"context":[` + openText(1) + `]}`
 }
 
-// pcsMerged appends a second pcs object. The decoder merges every case
-// variant into one selection, so an empty later object leaves the earlier
-// route keys in place.
+// pcsMerged appends a second pcs member. The decoder would merge every case
+// variant into one selection.
 func pcsMerged(fragment, later string) string {
 	return strings.Replace(pcsWithRoute(fragment), `,"context":`, `,"PCS":`+later+`,"context":`, 1)
 }
 
 // pcsNullThenComplete places a null PCS member between two pcs objects.
-// The decoder clears the selection on that null and keeps the later object,
-// so a different source there plans when the earlier source is forgotten.
+// The decoder would clear the selection on that null and keep the later object.
 func pcsNullThenComplete(fragment, source string) string {
 	later := strings.Replace(pcsSelectionJSON, `"epoch":4`, `"source":`+source+`,"route_set":true,"destination":242,"epoch":4`, 1)
 	return strings.Replace(pcsWithRoute(fragment), `,"context":`, `,"PCS":null,"pcs":`+later+`,"context":`, 1)
@@ -64,15 +62,9 @@ func refuseRoute(t *testing.T, options, needle string) {
 
 // TestExtendedPCSRouteMembersAreStrict covers route_set, destination and source.
 // A duplicate, including a case alias, is accepted if the walk keeps the last
-// value. The same duplicate inside an earlier pcs object is accepted when a
-// later empty PCS object is the only one checked: the decoder merges both, so
-// source 2 then Source 3 stays 3. A case alias carried only by the later
-// object is accepted for the same reason. Null is accepted if the decoder's
-// zero is kept. A pcs object, then a null PCS member, then a second complete
-// pcs object is accepted if that null forgets the earlier source: the decoder
-// keeps the later source. A mistyped value or a value outside 0..255 is
-// accepted if the integer or boolean conversion is skipped. Swapping
-// destination and source passes the selection check only when
+// value. Null is accepted if the decoder's zero is kept. A mistyped value or a
+// value outside 0..255 is accepted if the integer or boolean conversion is
+// skipped. Swapping destination and source passes the selection check only when
 // NewPCSSelection drops one of them.
 func TestExtendedPCSRouteMembersAreStrict(t *testing.T) {
 	cfg, err := parseOptions(t, pcsWithRoute(`"route_set":true,"destination":242,"source":2`))
@@ -115,9 +107,6 @@ func TestExtendedPCSRouteMembersAreStrict(t *testing.T) {
 		{pcsWithRoute(`"route_set":true,"destination":242,"source":2,"nope":1`), "unknown field"},
 		{pcsWithRoute(`"route_set":true,"destination":242,"source":2,"source":3`), "pcs.source is duplicated"},
 		{pcsWithRoute(`"route_set":true,"destination":242,"source":2,"Source":3`), "pcs.source is duplicated"},
-		{pcsMerged(`"route_set":true,"destination":242,"source":2,"Source":3`, `{}`), "pcs.source is duplicated"},
-		{pcsMerged(`"route_set":true,"destination":242,"source":2`, `{"Source":3}`), "pcs.source is duplicated"},
-		{pcsNullThenComplete(`"route_set":true,"destination":242,"source":2`, "3"), "pcs.source is duplicated"},
 		{pcsWithRoute(`"route_set":true,"destination":242,"Destination":1,"source":2`), "pcs.destination is duplicated"},
 		{pcsWithRoute(`"route_set":true,"Route_Set":false,"destination":242,"source":2`), "pcs.route_set is duplicated"},
 		{pcsWithRoute(`"route_set":true,"destination":242,"source":null`), "pcs.source is null"},
@@ -494,5 +483,45 @@ func TestPCSContextDoesNotRepeatTheRoute(t *testing.T) {
 	}
 	if left.config.Options.PCS.Source != 2 || left.config.Options.PCS.Destination != 0xF2 || right.config.Options.PCS.Source != 9 || right.config.Options.PCS.Destination != 0x11 {
 		t.Fatal("pcs member did not carry source and destination")
+	}
+}
+
+// TestRepeatedPCSMemberIsRefused covers the top-level pcs member: its spelling,
+// the earlier and later values, and the profile. Matching the name byte for
+// byte admits "PCS" and "Pcs"; lowercasing it admits the long s spelling the
+// decoder also binds to pcs. Counting only objects admits a null beside an
+// object. Comparing only route members admits an empty later object, a later
+// object that replaces the bank and two equal objects. Checking the route
+// first reports a route member of an object that is refused as a whole.
+func TestRepeatedPCSMemberIsRefused(t *testing.T) {
+	const route = `"route_set":true,"destination":242,"source":2`
+	complete := strings.Replace(pcsSelectionJSON, `"epoch":4`, route+`,"epoch":4`, 1)
+	respell := func(later string) string {
+		return strings.Replace(pcsMerged(route, `{}`), `"PCS":`, later+`:`, 1)
+	}
+	for name, options := range map[string]string{
+		"same spelling":            respell(`"pcs"`),
+		"upper case":               respell(`"PCS"`),
+		"mixed case":               respell(`"Pcs"`),
+		"long s":                   respell("\"pc\u017f\""),
+		"equal objects":            pcsMerged(route, complete),
+		"later bank":               pcsMerged(route, `{"bank":"parallel"}`),
+		"later source":             pcsMerged(route, `{"Source":3}`),
+		"earlier duplicate source": pcsMerged(route+`,"Source":3`, `{}`),
+		"earlier null source":      pcsMerged(`"route_set":true,"destination":242,"source":null`, `{}`),
+		"later null":               pcsMerged(route, `null`),
+		"null between objects":     pcsNullThenComplete(route, "3"),
+		"two nulls on another profile": `{"profile":"growatt-bms-can-v104","cache_age":1000000000,` +
+			`"pcs":null,"PCS":null}`,
+	} {
+		_, err := parseOptions(t, options)
+		if err == nil || err.Error() != "options: pcs is duplicated" {
+			t.Errorf("%s: got %v", name, err)
+		}
+	}
+	single := strings.Replace(pcsWithRoute(route), `"pcs":`, "\"pc\u017f\":", 1)
+	cfg, err := parseOptions(t, single)
+	if err != nil || cfg.Options.PCS == nil || cfg.Options.PCS.Source != 2 {
+		t.Fatalf("one member %+v %v", cfg.Options.PCS, err)
 	}
 }

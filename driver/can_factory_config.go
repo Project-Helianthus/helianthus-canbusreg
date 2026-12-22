@@ -182,9 +182,10 @@ func ParseConfig(transport, options json.RawMessage) (InstanceConfig, error) {
 	return finishParse(t.Interface, options, o)
 }
 
-// rejectDuplicateProjectOptions checks context and cache_age before decoding.
-// A second context can overwrite the first, and a trailing null can leave an
-// earlier cache_age in effect. The decoder matches both members case-insensitively.
+// rejectDuplicateProjectOptions checks context, cache_age and pcs before
+// decoding. A second context can overwrite the first, a trailing null can leave
+// an earlier cache_age in effect, and a second pcs object merges into the first.
+// Names are matched with the decoder's case folding.
 func rejectDuplicateProjectOptions(raw json.RawMessage) error {
 	dec := json.NewDecoder(bytes.NewReader(bytes.TrimSpace(raw)))
 	tok, err := dec.Token()
@@ -209,14 +210,15 @@ func rejectDuplicateProjectOptions(raw json.RawMessage) error {
 		if err := dec.Decode(&value); err != nil {
 			return nil
 		}
-		key = strings.ToLower(key)
-		if key != "context" && key != "cache_age" {
-			continue
+		for _, name := range []string{"context", "cache_age", "pcs"} {
+			if !strings.EqualFold(key, name) {
+				continue
+			}
+			if seen[name] {
+				return fmt.Errorf("options: %s is duplicated", name)
+			}
+			seen[name] = true
 		}
-		if seen[key] {
-			return fmt.Errorf("options: %s is duplicated", key)
-		}
-		seen[key] = true
 	}
 	return nil
 }

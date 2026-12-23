@@ -83,3 +83,25 @@ instance per record, so it declares each accepted record separately.
 A flag of a disabled family refuses that family. An interface claimed by more
 than one enabled family or declared entry refuses every claimant. A profile stays
 with its first accepted instance, family flags first.
+
+## Gree VRF units
+
+The `units` option of a `gree-vrf-can` instance lists the configured units. The
+bus does not say which system a unit belongs to or which modules share a
+refrigerant circuit, so a unit entry declares both:
+
+```json
+{"anchor": "module-a", "unit": 8,
+ "system": {"system": "vrf-a", "basis": "commissioning record", "priority": 1},
+ "refrigerant_circuit": {"circuit": "circuit-a", "basis": "piping drawing", "priority": 1}}
+```
+
+`system` publishes the system mode, operation, fault and outdoor air temperature,
+which only the master outdoor unit (coordinate `8`) supplies.
+`refrigerant_circuit` publishes the high-side and low-side pressure and the
+condensing and evaporating temperature. A module is its own source of a circuit,
+and the master also supplies the system temperature values of its circuit. Among
+sources of equal priority the latest receipt wins. A member without `priority`
+publishes nothing for its subject, and a subject that is not declared stays
+absent; the native points are kept either way. The fault and the operation of an
+outdoor module need no declaration.

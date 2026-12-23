@@ -1,0 +1,25 @@
+{
+  "family_id": "growatt-bms-can-common",
+  "name": "Growatt low-voltage BMS CAN common projection",
+  "native_owner": "Project-Helianthus/helianthus-canbusreg",
+  "semantic_pack": "helianthus.pack.storage@1.1.0",
+  "state": "qualified",
+  "composition": "not_composed",
+  "reason": "declared_by_specification",
+  "evidence": [
+    {
+      "owner": "Project-Helianthus/helianthus-docs-canbus@main",
+      "kind": "specification",
+      "locator": "protocols/growatt/growatt-low-voltage-bms-can-common-projection-v1.md",
+      "statement": "This page is the specification the growatt-bms-can-common family is declared from."
+    },
+    {
+      "owner": "Project-Helianthus/helianthus-canbusreg@main",
+      "kind": "native_registry",
+      "locator": "driver/rows/bms/common.go",
+      "statement": "The caller-selected projection carries the fields that V1.04 and V1.08 share and selects no revision."
+    }
+  ],
+  "composition_verified": false,
+  "verification": "not_tested_on_hardware"
+}

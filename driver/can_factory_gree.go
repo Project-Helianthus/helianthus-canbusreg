@@ -38,15 +38,35 @@ type GreeHumidityZone struct {
 	Priority *int32 `json:"priority,omitempty"`
 }
 
+// GreeSystemRelation declares the system a unit belongs to. Priority is the
+// unit's declared priority as a source of that system.
+type GreeSystemRelation struct {
+	System   string `json:"system"`
+	Basis    string `json:"basis"`
+	Priority *int32 `json:"priority,omitempty"`
+}
+
+// GreeCircuitRelation declares the refrigerant circuit of a unit. Priority is
+// the unit's declared priority as a source of that circuit.
+type GreeCircuitRelation struct {
+	Circuit  string `json:"circuit"`
+	Basis    string `json:"basis"`
+	Priority *int32 `json:"priority,omitempty"`
+}
+
 // GreeUnit is one configured unit: the operator's equipment anchor, the
 // documented unit coordinate of its register image and addressed-write target,
-// and its optional air-supply and humidity associations.
+// and its optional air-supply, humidity, system and refrigerant-circuit
+// associations.
 type GreeUnit struct {
 	Anchor                  string             `json:"anchor"`
 	Unit                    uint8              `json:"unit"`
 	Zones                   []GreeZoneRelation `json:"zones,omitempty"`
 	HumiditySensorZone      *GreeHumidityZone  `json:"humidity_sensor_zone,omitempty"`
 	WiredRemoteHumidityZone *GreeHumidityZone  `json:"wired_remote_humidity_zone,omitempty"`
+
+	System             *GreeSystemRelation  `json:"system,omitempty"`
+	RefrigerantCircuit *GreeCircuitRelation `json:"refrigerant_circuit,omitempty"`
 }
 
 // GreeUnits is the instance-local set of configured units.
@@ -54,7 +74,7 @@ type GreeUnits []GreeUnit
 
 // Validate rejects an entry without an anchor, a repeated anchor, a repeated
 // coordinate, a coordinate outside the seven-bit unit field, and a relation
-// without a zone or a basis.
+// without a zone, system or circuit name or without a basis.
 func (u GreeUnits) Validate() error {
 	anchors, coords := map[string]bool{}, map[uint8]string{}
 	for _, unit := range u {
@@ -86,6 +106,12 @@ func (u GreeUnits) Validate() error {
 			if z != nil && (!identityPart.MatchString(z.Zone) || z.Basis == "") {
 				return fmt.Errorf("gree unit %q has a humidity association without a valid zone and basis", unit.Anchor)
 			}
+		}
+		if s := unit.System; s != nil && (!identityPart.MatchString(s.System) || s.Basis == "") {
+			return fmt.Errorf("gree unit %q has a system relation without a valid system and basis", unit.Anchor)
+		}
+		if c := unit.RefrigerantCircuit; c != nil && (!identityPart.MatchString(c.Circuit) || c.Basis == "") {
+			return fmt.Errorf("gree unit %q has a circuit relation without a valid circuit and basis", unit.Anchor)
 		}
 	}
 	return nil
@@ -160,6 +186,52 @@ func relationBasis(unit GreeUnit, z GreeZoneRelation) []semreg.EvidenceRef {
 		Digest:   semreg.Digest(fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(raw)))),
 		Contract: "native.can/v1", Access: semreg.EvidenceAccessPublic, Redaction: semreg.RedactionNone,
 	}}
+}
+
+func circuitBasis(unit GreeUnit, c GreeCircuitRelation) []semreg.EvidenceRef {
+	raw := fmt.Sprintf("%s|%d|%s|%s", unit.Anchor, unit.Unit, c.Circuit, c.Basis)
+	return []semreg.EvidenceRef{{
+		Owner: "driver.canbusreg", Kind: "evidence.configuration.gree_refrigerant_circuit",
+		Digest:   semreg.Digest(fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(raw)))),
+		Contract: "native.can/v1", Access: semreg.EvidenceAccessPublic, Redaction: semreg.RedactionNone,
+	}}
+}
+
+// evaluateGreeSystem publishes a system point of a unit with a declared
+// system. The row binding admits only the master outdoor unit.
+func (i *instance) evaluateGreeSystem(out map[string]roweval.Evaluation, item greeTouch, row gree.ReadBinding, eq gree.Equipment, unit GreeUnit, bridge semdriver.BridgeID) {
+	system := unit.System
+	if system == nil {
+		return
+	}
+	ref, err := SystemKey(bridge, i.key, system.System).Ref()
+	if err != nil {
+		return
+	}
+	// greeNonHaltFault adds its evidence citation to item, so it runs before
+	// item is passed on.
+	nonHalt := i.greeNonHaltFault(&item)
+	i.admitGree(out, item, item.point, gree.ReadInput{
+		Equipment: eq, Subject: ref, Dimension: string(ref.ID), Priority: system.Priority,
+		NonHaltFault: nonHalt,
+	}, semreg.NativeBindingID("binding."+string(i.key)+".system."+system.System), ref.ID, row.Subject, system.System)
+}
+
+// evaluateGreeCircuit publishes a circuit point of a unit with a declared
+// refrigerant circuit. Every module of one circuit is its own source.
+func (i *instance) evaluateGreeCircuit(out map[string]roweval.Evaluation, item greeTouch, row gree.ReadBinding, eq gree.Equipment, unit GreeUnit, bridge semdriver.BridgeID) {
+	circuit := unit.RefrigerantCircuit
+	if circuit == nil {
+		return
+	}
+	ref, err := CircuitKey(bridge, i.key, circuit.Circuit).Ref()
+	if err != nil {
+		return
+	}
+	i.admitGree(out, item, item.point, gree.ReadInput{
+		Equipment: eq, Subject: ref, Dimension: string(ref.ID), Priority: circuit.Priority,
+		CircuitBasis: circuitBasis(unit, *circuit),
+	}, semreg.NativeBindingID("binding."+string(i.key)+".circuit."+circuit.Circuit), ref.ID, row.Subject, circuit.Circuit)
 }
 
 // Relations returns the configured air-supply link of every unit and zone
@@ -242,6 +314,64 @@ func (u GreeUnits) Priority(anchor, zone string) (*int32, bool) {
 		}
 	}
 	return nil, false
+}
+
+// greeOverallFaults are the overall fault bits whose clear state also needs
+// the non-halt flag at the next coordinate: the system and the outdoor module.
+var greeOverallFaults = []uint16{0x51, 0x8a}
+
+// faultTouch is the retained fault bit of one anchor and family.
+func faultTouch(seen map[string]greeTouch, anchor string, family canbusreg.GreeVRFIdentifierFamily, coordinate uint16) (greeTouch, bool) {
+	for _, item := range seen {
+		point := item.point
+		if item.anchor == anchor && point.Key.Family == family && point.Key.Type == 0x1e && point.Row.Kind == canbusreg.GreeVRFDictionaryBit && point.Row.Coordinate == coordinate && point.Present {
+			return item, true
+		}
+	}
+	return greeTouch{}, false
+}
+
+// includeRetainedFaults adds a retained overall fault when this fragment
+// covers its non-halt flag and not the fault bit itself.
+func (h *greeHold) includeRetainedFaults(fresh []greeTouch) []greeTouch {
+	covered := len(fresh)
+	for _, item := range fresh[:covered] {
+		point := item.point
+		if point.Key.Type != 0x1e || point.Row.Kind != canbusreg.GreeVRFDictionaryBit {
+			continue
+		}
+		for _, overall := range greeOverallFaults {
+			if point.Row.Coordinate != overall+1 {
+				continue
+			}
+			retained, ok := faultTouch(h.seen, item.anchor, point.Key.Family, overall)
+			if ok && !slices.ContainsFunc(fresh, func(other greeTouch) bool { return other.key == retained.key }) {
+				fresh = append(fresh, retained)
+			}
+		}
+	}
+	return fresh
+}
+
+// greeNonHaltFault returns the retained non-halt flag of an overall fault bit.
+// A clear overall bit takes its state from that flag, so the candidate also
+// cites the frame that observed it.
+func (i *instance) greeNonHaltFault(item *greeTouch) *canbusreg.GreeVRFTypedPoint {
+	point := item.point
+	if point.Key.Type != 0x1e || !slices.Contains(greeOverallFaults, point.Row.Coordinate) {
+		return nil
+	}
+	h := greeHoldOf(i)
+	h.mu.Lock()
+	other, ok := faultTouch(h.seen, item.anchor, point.Key.Family, point.Row.Coordinate+1)
+	h.mu.Unlock()
+	if !ok {
+		return nil
+	}
+	if !point.Value.Bits[0] && other.evidence.RawRecord != item.evidence.RawRecord {
+		item.hasCause, item.cause = true, other.evidence
+	}
+	return &other.point
 }
 
 // reportSub holds one setting call's readback backlog and a wake-up signal.

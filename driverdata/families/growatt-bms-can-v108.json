@@ -1,0 +1,25 @@
+{
+  "family_id": "growatt-bms-can-v108",
+  "name": "Growatt low-voltage BMS CAN V1.08",
+  "native_owner": "Project-Helianthus/helianthus-canbusreg",
+  "semantic_pack": "helianthus.pack.storage@1.1.0",
+  "state": "qualified",
+  "composition": "not_composed",
+  "reason": "declared_by_specification",
+  "evidence": [
+    {
+      "owner": "Project-Helianthus/helianthus-docs-canbus@main",
+      "kind": "specification",
+      "locator": "protocols/growatt/low-voltage-bms-can-v108.md",
+      "statement": "This page is the specification the growatt-bms-can-v108 family is declared from."
+    },
+    {
+      "owner": "Project-Helianthus/helianthus-canbusreg@main",
+      "kind": "native_registry",
+      "locator": "driver/rows/bms/v108.go",
+      "statement": "The registered V1.08 profile evaluates the rows of the V1.08 revision and does not infer another revision."
+    }
+  ],
+  "composition_verified": false,
+  "verification": "not_tested_on_hardware"
+}

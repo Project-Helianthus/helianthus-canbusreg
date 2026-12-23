@@ -13,7 +13,9 @@ import (
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/catalog"
 )
 
-//go:embed growatt-bms-can-v104.json growatt-bms-can-pcs.json growatt-bms-can-link.json
+//go:embed growatt-bms-can-v104.json growatt-bms-can-v108.json growatt-bms-can-common.json
+//go:embed growatt-bms-can-monitor.json growatt-bms-can-pcs.json growatt-bms-can-link.json
+//go:embed gree-vrf-can.json
 var documents embed.FS
 
 // GrowattLowVoltageBMSID is the family identifier of the Growatt low-voltage BMS
@@ -21,14 +23,22 @@ var documents embed.FS
 const GrowattLowVoltageBMSID = "growatt-bms-can-v104"
 
 const (
-	growattPCSID  = "growatt-bms-can-pcs"
-	growattLINKID = "growatt-bms-can-link"
+	growattV108ID    = "growatt-bms-can-v108"
+	growattCommonID  = "growatt-bms-can-common"
+	growattMonitorID = "growatt-bms-can-monitor"
+	growattPCSID     = "growatt-bms-can-pcs"
+	growattLINKID    = "growatt-bms-can-link"
+	greeVRFID        = "gree-vrf-can"
 )
 
 func init() {
 	_ = GrowattLowVoltageBMS()
+	_ = GrowattV108()
+	_ = GrowattCommon()
+	_ = GrowattMonitor()
 	_ = GrowattPCS()
 	_ = GrowattLINK()
+	_ = GreeVRF()
 }
 
 // GrowattLowVoltageBMS returns the family record of the committed family
@@ -36,6 +46,23 @@ func init() {
 // change the returned record without changing any later one.
 func GrowattLowVoltageBMS() catalog.Family {
 	return mustDecode(GrowattLowVoltageBMSID)
+}
+
+// GrowattV108 returns a fresh record for the configured Growatt V1.08 family.
+func GrowattV108() catalog.Family {
+	return mustDecode(growattV108ID)
+}
+
+// GrowattCommon returns a fresh record for the separately selected Growatt
+// common projection family.
+func GrowattCommon() catalog.Family {
+	return mustDecode(growattCommonID)
+}
+
+// GrowattMonitor returns a fresh record for the configured Growatt addressed
+// monitor family.
+func GrowattMonitor() catalog.Family {
+	return mustDecode(growattMonitorID)
 }
 
 // GrowattPCS returns a fresh record for the configured Growatt PCS family.
@@ -46,6 +73,11 @@ func GrowattPCS() catalog.Family {
 // GrowattLINK returns a fresh record for the configured Growatt LINK family.
 func GrowattLINK() catalog.Family {
 	return mustDecode(growattLINKID)
+}
+
+// GreeVRF returns a fresh record for the configured Gree VRF family.
+func GreeVRF() catalog.Family {
+	return mustDecode(greeVRFID)
 }
 
 func mustDecode(id string) catalog.Family {

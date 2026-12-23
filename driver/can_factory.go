@@ -98,8 +98,12 @@ func (f *Factory) Descriptor() semdriver.Descriptor {
 	return semdriver.Descriptor{
 		Families: []catalog.Family{
 			families.GrowattLowVoltageBMS(),
+			families.GrowattV108(),
+			families.GrowattCommon(),
+			families.GrowattMonitor(),
 			families.GrowattPCS(),
 			families.GrowattLINK(),
+			families.GreeVRF(),
 		},
 		Kinds: []semdriver.DriverKind{Kind},
 	}

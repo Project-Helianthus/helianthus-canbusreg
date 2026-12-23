@@ -12,7 +12,6 @@
   "storage.status.warning",
   "storage.status.protection",
   "storage.cell.voltage_maximum",
-  "storage.cell.voltage_minimum",
   "storage.temperature.cell",
   "storage.capacity.charge",
   "storage.capacity.discharge",
@@ -25,7 +24,7 @@
   "storage.capacity.full_charge",
   "storage.capacity.remaining",
   "storage.state.cycle_count",
-  "storage.temperature.pack"
+  "storage.temperature.pack", "storage.cell.voltage_minimum"
  ],
  "status_cases": [
   {

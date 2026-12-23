@@ -179,6 +179,7 @@ The gate states the resources asked for by section 15 of the
 | Kind | Anchor class | Basis | Anchor source | Scheme | Parent kind |
 | --- | --- | --- | --- | --- | --- |
 | Pack, `resource.battery_pack` | equipment | `operator_slot` | `operator_label` | none listed | none |
+| Module, `resource.battery_module` | component | `operator_slot` | `operator_label` | none listed | `resource.battery_pack` |
 | Cell, `resource.battery_cell` | component | `native_slot` | `native_position` | none listed | `resource.battery_pack` |
 
 The pack is anchored by an operator label. The catalog lists no identification
@@ -197,14 +198,20 @@ Profiles that state no cell index publish no cell: `common`, `pcs_gauge`.
 The LINK frame gives a cell number for the lowest voltage and none for the
 highest, so its highest voltage stays native.
 
+A module is declared below its pack where the profile names one, in the slot
+`module-<n>`, and its cells are below it. A LINK module is the configured
+source address. A PCS module is the slot of a `0x327` slot report, which is
+admitted only when it is the configured slot. The cells of every other frame
+are below the pack. A module or cell is declared only when a frame names a cell.
+
 In every fact key, the value of the subject dimension is the
 gateway-allocated resource identifier of that pack or cell.
 
-The gate publishes no battery, module, string, interface or storage system,
+The gate publishes no battery, string, interface or storage system,
 and it states no relation. Every Storage relation stays unknown, not absent.
-The catalog defines no relation from a pack to its cell, so a graph cut reports
-`anchor_parent_unresolved` for each cell: the cell keeps its identity and is
-not presented under a parent. A second view of the pack joins only by an
+The gate states no containment relation, so a graph cut reports
+`anchor_parent_unresolved` for each module and cell: the resource keeps its
+identity and is not presented under a parent. A second view of the pack joins only by an
 operator declaration. The profile and the interface name are provenance
 selectors. The interface name is never an anchor and never identity evidence.
 The gate states no plane membership.
@@ -230,9 +237,13 @@ The gate states no plane membership.
 ## Cell resources
 
 Each row maps one voltage extremum onto the cell that the index at the stated
-frame position names. A row table gives the fact to a caller that resolves a
-cell resource. The driver of this repository configures no cell resource, so it
-publishes no cell fact.
+frame position names. The driver of this repository declares that cell and
+publishes the fact on it. A later frame that names another cell moves the fact.
+A frame that names no cell takes the earlier value away. A V1.04 index names a
+cell from 1 to 16; the other profiles state no range and the index is taken as
+carried. A PCS `0x319` or `0x1905` index names a cell only for a selection of
+local scope. The LINK voltage needs a selection whose group states its unit
+(L2 or L8). The driver publishes no cell of a `0x64X` or monitor frame.
 
 | Profile | Source | Frame | Index bytes | Element |
 | --- | --- | --- | --- | --- |
@@ -274,21 +285,18 @@ source that stays native gives none.
 
 | Profile | Reason | Sources |
 | --- | --- | --- |
-| `v1_04` | `no_cell_resource_configured` | `maximum_cell_voltage`, `minimum_cell_voltage` |
-| `v1_08` | `no_cell_resource_configured` | `maximum_cell_voltage`, `minimum_cell_voltage` |
-| `pcs_standard` | `no_binding_for_this_source` | `remaining_capacity`, `full_charge_capacity`, `cycle_count`, `maximum_cell_voltage`, `minimum_cell_voltage`, `slot_voltage`, `slot_current`, `slot_maximum_cell_voltage`, `slot_minimum_cell_voltage` |
-| `pcs_extended` | `no_binding_for_this_source` | `full_charge_capacity`, `remaining_capacity`, `cycle_count`, `maximum_cell_voltage`, `minimum_cell_voltage`, `state_of_health` |
+| `pcs_standard` | `no_binding_for_this_source` | `remaining_capacity`, `full_charge_capacity`, `cycle_count`, `slot_voltage`, `slot_current` |
+| `pcs_extended` | `no_binding_for_this_source` | `full_charge_capacity`, `remaining_capacity`, `cycle_count`, `state_of_health` |
 | `pcs_gauge` | `no_binding_for_this_source` | `full_charge_capacity`, `fine_cycle_count` |
 | `pcs_parallel` | `driver_does_not_evaluate_this_frame` | `summary_current`, `state_of_charge` |
-| `pcs_parallel` | `no_binding_for_this_source` | `cycle_count`, `maximum_cell_voltage`, `minimum_cell_voltage`, `slot_voltage`, `slot_current`, `slot_maximum_cell_voltage`, `slot_minimum_cell_voltage` |
-| `link` | `no_binding_for_this_source` | `minimum_cell_voltage` |
+| `pcs_parallel` | `no_binding_for_this_source` | `cycle_count`, `maximum_cell_voltage`, `minimum_cell_voltage`, `slot_voltage`, `slot_current` |
 | `monitor` | `no_cell_resource_configured` | `maximum_cell_voltage`, `minimum_cell_voltage` |
 
 ## Why a mapped value is not published
 
 | Reason | Meaning |
 | --- | --- |
-| `no_cell_resource_configured` | The driver configures no cell resource, so the cell value stays among the native members. |
+| `no_cell_resource_configured` | The driver resolves no cell resource for this profile, so the cell value stays among the native members. |
 | `no_binding_for_this_source` | No row table binds an element to this source; the value stays among the native members. |
 | `driver_does_not_evaluate_this_frame` | A row table binds this value and the driver does not evaluate the frame. |
 
@@ -314,8 +322,8 @@ Selector `growatt.bms.low_voltage.can.v1_04`. The caller selects this profile. I
 | `cell_voltage_spread` | `0x314` | `spread_is_not_a_cell_voltage` | `cell` | none | `millivolt_to_volt` | `not_admitted` | no | Proven |
 | `cycle_count` | `0x314` | `storage.state.cycle_count` | `pack` | none | `count_unchanged` | `mapped` | yes | Proven |
 | `cell_voltage` | `0x315` | `no_per_cell_voltage_element` | `cell` | slot=cell_index | `millivolt_to_volt` | `not_admitted` | no | Proven |
-| `maximum_cell_voltage` | `0x319` | `storage.cell.voltage_maximum` | `cell` | none | `millivolt_to_volt` | `mapped` | no | Proven |
-| `minimum_cell_voltage` | `0x319` | `storage.cell.voltage_minimum` | `cell` | none | `millivolt_to_volt` | `mapped` | no | Proven |
+| `maximum_cell_voltage` | `0x319` | `storage.cell.voltage_maximum` | `cell` | none | `millivolt_to_volt` | `mapped` | yes | Proven |
+| `minimum_cell_voltage` | `0x319` | `storage.cell.voltage_minimum` | `cell` | none | `millivolt_to_volt` | `mapped` | yes | Proven |
 | `chemistry` | `0x319` | `chemistry_codes_not_stated` | `pack` | none | `none` | `not_admitted` | no | Proven |
 | `enable_and_force_charge_bits` | `0x319` | `no_storage_element_for_enable_or_force_charge` | `pack` | none | `none` | `not_admitted` | no | Proven |
 | `build_date_time` | `0x320` | `no_storage_element_for_date_and_time` | `pack` | none | `unassigned` | `not_admitted` | no | Proven |
@@ -398,8 +406,8 @@ Selector `growatt.bms.low_voltage.can.v1_08`. The caller selects this profile. I
 | `cell_voltage_spread` | `0x314` | `spread_is_not_a_cell_voltage` | `cell` | none | `millivolt_to_volt` | `not_admitted` | no | Proven |
 | `cycle_count` | `0x314` | `storage.state.cycle_count` | `pack` | none | `count_unchanged` | `mapped` | yes | Proven |
 | `cell_voltage` | `0x315` | `no_per_cell_voltage_element` | `cell` | slot=cell_index | `millivolt_to_volt` | `not_admitted` | no | Proven |
-| `maximum_cell_voltage` | `0x319` | `storage.cell.voltage_maximum` | `cell` | none | `millivolt_to_volt` | `mapped` | no | Proven |
-| `minimum_cell_voltage` | `0x319` | `storage.cell.voltage_minimum` | `cell` | none | `millivolt_to_volt` | `mapped` | no | Proven |
+| `maximum_cell_voltage` | `0x319` | `storage.cell.voltage_maximum` | `cell` | none | `millivolt_to_volt` | `mapped` | yes | Proven |
+| `minimum_cell_voltage` | `0x319` | `storage.cell.voltage_minimum` | `cell` | none | `millivolt_to_volt` | `mapped` | yes | Proven |
 | `battery_type` | `0x319` | `chemistry_codes_name_no_single_battery_type` | `pack` | none | `none` | `not_admitted` | no | Proven |
 | `enable_and_force_charge_bits` | `0x319` | `no_storage_element_for_enable_or_force_charge` | `pack` | none | `none` | `not_admitted` | no | Proven |
 | `highest_cell_temperature` | `0x322` | `gate_declares_no_cell_temperature` | `cell` | none | `celsius_plus_273_15` | `not_admitted` | no | Proven |
@@ -475,14 +483,14 @@ Selector `growatt.bms.low_voltage.can.pcs.standard`. The caller selects this pro
 | `full_charge_capacity` | `0x314` | `storage.capacity.full_charge` | `pack` | none | `ampere_hour_unchanged` | `mapped` | no | Proven |
 | `cell_voltage_spread` | `0x314` | `spread_is_not_a_cell_voltage` | `cell` | none | `millivolt_to_volt` | `not_admitted` | no | Proven |
 | `cycle_count` | `0x314` | `storage.state.cycle_count` | `pack` | none | `count_unchanged` | `mapped` | no | Proven |
-| `maximum_cell_voltage` | `0x319` | `storage.cell.voltage_maximum` | `cell` | none | `millivolt_to_volt` | `mapped` | no | Proven |
-| `minimum_cell_voltage` | `0x319` | `storage.cell.voltage_minimum` | `cell` | none | `millivolt_to_volt` | `mapped` | no | Proven |
+| `maximum_cell_voltage` | `0x319` | `storage.cell.voltage_maximum` | `cell` | none | `millivolt_to_volt` | `mapped` | yes | Proven |
+| `minimum_cell_voltage` | `0x319` | `storage.cell.voltage_minimum` | `cell` | none | `millivolt_to_volt` | `mapped` | yes | Proven |
 | `temperature_maximum` | `0x322` | `temperature_position_is_not_a_cell_number` | `cell` | none | `celsius_plus_273_15` | `not_admitted` | no | Hypothesis |
 | `temperature_minimum` | `0x322` | `temperature_position_is_not_a_cell_number` | `cell` | none | `celsius_plus_273_15` | `not_admitted` | no | Hypothesis |
 | `slot_voltage` | `0x326` | `storage.pack.voltage` | `pack` | slot=reporting_slot | `identity` | `mapped` | no | Proven |
 | `slot_current` | `0x326` | `storage.pack.current` | `pack` | slot=reporting_slot | `identity` | `mapped` | no | Hypothesis |
-| `slot_maximum_cell_voltage` | `0x327` | `storage.cell.voltage_maximum` | `cell` | slot=reporting_slot | `millivolt_to_volt` | `mapped` | no | Proven |
-| `slot_minimum_cell_voltage` | `0x327` | `storage.cell.voltage_minimum` | `cell` | slot=reporting_slot | `millivolt_to_volt` | `mapped` | no | Proven |
+| `slot_maximum_cell_voltage` | `0x327` | `storage.cell.voltage_maximum` | `cell` | slot=reporting_slot | `millivolt_to_volt` | `mapped` | yes | Proven |
+| `slot_minimum_cell_voltage` | `0x327` | `storage.cell.voltage_minimum` | `cell` | slot=reporting_slot | `millivolt_to_volt` | `mapped` | yes | Proven |
 | `location_maximum_cell_voltage` | `0x330` | `cell_index_is_local_to_a_reported_location` | `cell` | none | `millivolt_to_volt` | `not_admitted` | no | Proven |
 | `location_minimum_cell_voltage` | `0x330` | `cell_index_is_local_to_a_reported_location` | `cell` | none | `millivolt_to_volt` | `not_admitted` | no | Proven |
 
@@ -501,8 +509,8 @@ Selector `growatt.bms.low_voltage.can.pcs.extended`. The caller selects this pro
 | `full_charge_capacity` | `0x1904` | `storage.capacity.full_charge` | `pack` | slot=stack_address | `ampere_hour_unchanged` | `mapped` | no | Proven |
 | `remaining_capacity` | `0x1904` | `storage.capacity.remaining` | `pack` | slot=stack_address | `ampere_hour_unchanged` | `mapped` | no | Proven |
 | `cycle_count` | `0x1904` | `storage.state.cycle_count` | `pack` | slot=stack_address | `count_unchanged` | `mapped` | no | Proven |
-| `maximum_cell_voltage` | `0x1905` | `storage.cell.voltage_maximum` | `cell` | slot=stack_address | `millivolt_to_volt` | `mapped` | no | Proven |
-| `minimum_cell_voltage` | `0x1905` | `storage.cell.voltage_minimum` | `cell` | slot=stack_address | `millivolt_to_volt` | `mapped` | no | Proven |
+| `maximum_cell_voltage` | `0x1905` | `storage.cell.voltage_maximum` | `cell` | slot=stack_address | `millivolt_to_volt` | `mapped` | yes | Proven |
+| `minimum_cell_voltage` | `0x1905` | `storage.cell.voltage_minimum` | `cell` | slot=stack_address | `millivolt_to_volt` | `mapped` | yes | Proven |
 | `temperature_maximum` | `0x1906` | `temperature_position_is_not_a_cell_number` | `cell` | slot=stack_address | `celsius_plus_273_15` | `not_admitted` | no | Hypothesis |
 | `temperature_minimum` | `0x1906` | `temperature_position_is_not_a_cell_number` | `cell` | slot=stack_address | `celsius_plus_273_15` | `not_admitted` | no | Hypothesis |
 | `state_of_health` | `0x1906` | `storage.state.soh` | `pack` | slot=stack_address | `percent_over_100` | `mapped` | no | Hypothesis |
@@ -543,8 +551,8 @@ Selector `growatt.bms.low_voltage.can.pcs.parallel`. The caller selects this pro
 | `cell_sum_voltage` | `0x6DX` | `sum_is_not_one_cell_voltage` | `pack` | bank=caller_resolved_bank | `identity` | `not_admitted` | no | Proven |
 | `slot_voltage` | `0x326` | `storage.pack.voltage` | `pack` | bank=caller_resolved_bank, slot=reporting_slot | `identity` | `mapped` | no | Proven |
 | `slot_current` | `0x326` | `storage.pack.current` | `pack` | bank=caller_resolved_bank, slot=reporting_slot | `identity` | `mapped` | no | Hypothesis |
-| `slot_maximum_cell_voltage` | `0x327` | `storage.cell.voltage_maximum` | `cell` | bank=caller_resolved_bank, slot=reporting_slot | `millivolt_to_volt` | `mapped` | no | Proven |
-| `slot_minimum_cell_voltage` | `0x327` | `storage.cell.voltage_minimum` | `cell` | bank=caller_resolved_bank, slot=reporting_slot | `millivolt_to_volt` | `mapped` | no | Proven |
+| `slot_maximum_cell_voltage` | `0x327` | `storage.cell.voltage_maximum` | `cell` | bank=caller_resolved_bank, slot=reporting_slot | `millivolt_to_volt` | `mapped` | yes | Proven |
+| `slot_minimum_cell_voltage` | `0x327` | `storage.cell.voltage_minimum` | `cell` | bank=caller_resolved_bank, slot=reporting_slot | `millivolt_to_volt` | `mapped` | yes | Proven |
 | `diagnostic_code_words` | `0x52X` | `no_condition_class_stated_for_the_bits` | `pack` | bank=caller_resolved_bank | `unassigned` | `not_admitted` | no | Hypothesis |
 
 ## link
@@ -560,7 +568,7 @@ Selector `growatt.bms.low_voltage.can.link`. The caller selects this profile. It
 | `discharge_limit` | `0x1805` | `limit_scale_not_stated` | `pack` | slot=module_source | `unassigned` | `not_admitted` | no | Unknown |
 | `permission_flags` | `0x1800` | `no_storage_element_for_enable_or_force_charge` | `pack` | slot=module_source | `none` | `not_admitted` | no | Hypothesis |
 | `maximum_cell_voltage` | `0x1806` | `frame_states_no_index_for_the_maximum_cell` | `cell` | slot=module_source | `millivolt_to_volt` | `not_admitted` | no | Proven |
-| `minimum_cell_voltage` | `0x1806` | `storage.cell.voltage_minimum` | `cell` | slot=module_source | `millivolt_to_volt` | `mapped` | no | Proven |
+| `minimum_cell_voltage` | `0x1806` | `storage.cell.voltage_minimum` | `cell` | slot=module_source | `millivolt_to_volt` | `mapped` | yes | Proven |
 | `mean_cell_voltage` | `0x1806` | `mean_is_not_a_cell_or_an_extremum` | `cell` | slot=module_source | `millivolt_to_volt` | `not_admitted` | no | Proven |
 | `cell_voltage` | `0x1810` | `no_per_cell_voltage_element` | `cell` | slot=module_source, slot=cell_index | `millivolt_to_volt` | `not_admitted` | no | Proven |
 | `temperature_maximum` | `0x1808` | `temperature_position_is_not_a_cell_number` | `cell` | slot=module_source | `celsius_plus_273_15` | `not_admitted` | no | Hypothesis |

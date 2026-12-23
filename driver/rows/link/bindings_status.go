@@ -8,17 +8,16 @@ import (
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/roweval"
 )
 
-// This file holds the status, extremum, aggregate and limit bindings of the
-// LINK rows, which are none, and the listing of the native rows that no
-// binding feeds.
+// This file holds the listing of the native rows that no binding feeds, with
+// the reason for the status, extremum, aggregate and limit fields among them.
 //
 // Cell extrema. storage.cell.voltage_maximum and voltage_minimum have the
-// subject storage.dimension.cell. The page gives the 1806 minimum-cell index
-// (B3) with no index base, no maximum-cell index in QAAA0005 and QAAA0006 (B0
-// is the low byte of the spread there), and no rule that ties a position to a
-// cell of the module; 180D and 180E carry the stack's extremum indices with no
-// unit. No cell resolves, so every extremum stays a native row with its index
-// and location evidence.
+// subject storage.dimension.cell. The 1806 minimum voltage is bound to the cell
+// that its index (B3) names (CellBindings). The page gives no maximum-cell
+// index in QAAA0005 and QAAA0006 (B0 is the low byte of the spread there), so
+// the 1806 maximum names no cell; 180D and 180E carry the stack's extremum
+// indices with no unit. Those extrema stay native rows with their index and
+// location evidence.
 //
 // Interlock, alarm, warning and protection. The decoder states condition names
 // for fault bits and diagnostic indices and no condition class, and it states
@@ -49,7 +48,7 @@ type nativeOnlyRule struct {
 
 const (
 	reasonNoCellElement = "the pinned catalog has no element for this value"
-	reasonUnresolved    = "no physical cell resolves: the page gives no index base or cell association"
+	reasonUnresolved    = "no physical cell resolves: the frame gives no cell number for this value"
 	reasonSensor        = "the page documents no physical cell association for a sensor"
 	reasonNoClass       = "the decoder states condition names and no condition class"
 	reasonNoUnit        = "the page defines no unit for this coordinator field"
@@ -64,7 +63,7 @@ func rule(pattern, reason, element string) nativeOnlyRule {
 var nativeOnlyRules = []nativeOnlyRule{
 	rule(`cell_voltage_\d+`, reasonNoCellElement+" (the catalog has the extrema, not one element per cell)", "storage.cell.voltage"),
 	rule(`1806\.mean`, reasonNoCellElement, "storage.cell.voltage_mean"),
-	rule(`1806\.(maximum|minimum|minimum_index)`, reasonUnresolved, "storage.cell.voltage_maximum / storage.cell.voltage_minimum"),
+	rule(`1806\.(maximum|minimum_index)`, reasonUnresolved, "storage.cell.voltage_maximum / storage.cell.voltage_minimum"),
 	rule(`180D\.(maximum|minimum)_index|index_[01]|extremum_[24]`, reasonNoUnit, ""),
 	rule(`enable_\d+`, reasonNoCellElement, "storage.cell.balancing_enabled"),
 	rule(`temperature_[1-4]|temperature_(maximum|minimum)|1862\.(maximum|minimum)|(maximum|minimum)_code|1808\.(maximum|minimum)_index`, reasonSensor, "storage.temperature.sensor"),
@@ -83,7 +82,7 @@ var nativeOnlyRules = []nativeOnlyRule{
 // quantity.
 func NativeOnly() []NativeOnlyRow {
 	bound := map[string]bool{}
-	for _, b := range Bindings() {
+	for _, b := range append(Bindings(), CellBindings()...) {
 		bound[b.NativeID] = true
 	}
 	seen := map[string]bool{}

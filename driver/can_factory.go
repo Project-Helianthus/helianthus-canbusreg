@@ -190,7 +190,10 @@ type instance struct {
 	// Also the receive loop's alone: the revision of each candidate published
 	// and not since withdrawn, and the V1.08 conditions the latest status
 	// frames state.
-	published  map[semreg.CandidateID]semreg.Uint64
+	published map[semreg.CandidateID]semreg.Uint64
+	// declared is each module and cell this session has declared or found
+	// current; receive loop only.
+	declared   map[semreg.ResourceID]bool
 	conditions bms.V108Conditions
 
 	mu       sync.Mutex

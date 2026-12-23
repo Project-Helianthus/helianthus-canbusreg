@@ -238,3 +238,58 @@ func BoundParallelTable() roweval.Table[Selector] {
 	t.Bindings = parallelBindings()
 	return t
 }
+
+// The subject roles of the two voltage extrema of a cell. The frame names the
+// highest and the lowest cell separately, so each resolves on its own.
+const (
+	cellMaximumRole                     = "cell.maximum"
+	cellMinimumRole                     = "cell.minimum"
+	cellDimension   semreg.DefinitionID = "storage.dimension.cell"
+)
+
+// ExtendedCellBindings returns the read bindings of the cell voltage extrema of
+// 0x1905, words in millivolts. The native rows state a value only for the
+// selections whose units the page qualifies.
+func ExtendedCellBindings() []roweval.BindingRow {
+	binding := func(field, role, ref string, fact semreg.DefinitionID) roweval.BindingRow {
+		return roweval.BindingRow{
+			NativeID:    extendedID(0x1905, field),
+			SubjectRole: role,
+			SpecRef:     ref,
+			When:        roweval.When{Equal: map[string]string{qFlavor: "pcs-extended19"}},
+			Service:     storageRef("storage.service.cell"),
+			Capability:  storageRef("storage.capability.read.cell"),
+			Read: &roweval.ReadRow{
+				Fact:       storageRef(fact),
+				Dimensions: map[semreg.DefinitionID]string{cellDimension: role},
+				Unit:       "unit.volt",
+				Policy:     receivePolicy,
+				ToRegistry: scaleConvert(1000),
+			},
+		}
+	}
+	return []roweval.BindingRow{
+		binding("maximum_voltage", cellMaximumRole, "PCS 0x1905 B2-B3", "storage.cell.voltage_maximum"),
+		binding("minimum_voltage", cellMinimumRole, "PCS 0x1905 B6-B7", "storage.cell.voltage_minimum"),
+	}
+}
+
+// BoundExtendedCellTable returns the native rows of the extended fault and
+// extremum frames with the cell bindings of 0x1905.
+func BoundExtendedCellTable() roweval.Table[Selector] {
+	t := ExtendedFaultTable()
+	t.Bindings = ExtendedCellBindings()
+	return t
+}
+
+// ExtremaQualifiers returns the qualifiers under which EvaluateExtrema gates
+// the rows of 0x319, for a caller that evaluates bindings of those rows.
+func ExtremaQualifiers(s canbusreg.Selection, in canbusreg.PCSStandardPCSInput) roweval.Qualifiers {
+	return extremaQualifiers(s, in)
+}
+
+// SlotQualifiers returns the qualifiers under which EvaluateSlots gates the slot
+// rows, for a caller that evaluates bindings of those rows.
+func SlotQualifiers(s canbusreg.Selection, in canbusreg.PCSSlotPCSInput) roweval.Qualifiers {
+	return slotQualifiers(s, in)
+}

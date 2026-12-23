@@ -21,14 +21,15 @@ import (
 //   - 0x327, 0x319 and 0x330 maximum and minimum cell words (millivolt to volt)
 //     as storage.cell.voltage_maximum and voltage_minimum on a
 //     storage.dimension.cell. The page gives no index base, no cell count rule and
-//     no association of a position with a cell, so the driver does not resolve the
-//     cell: the subject is the cell role the caller resolves from the native index
-//     rows (0x327 maximum_index and minimum_index, 0x319 and 0x330 indices and
-//     locations): the role cell.maximum by the maximum index and cell.minimum by
-//     the minimum index, so the two resolve independently. A caller that
-//     cannot resolve a role gets the roweval unresolved-role error and no
-//     candidate, and the native value and its index evidence stay native. A 0x330
-//     location byte of 1 is never a module identifier.
+//     no association of a position with a cell, so the subject is the cell role
+//     the caller resolves from the native index rows (0x327 maximum_index and
+//     minimum_index, 0x319 and 0x330 indices and locations): the role
+//     cell.maximum by the maximum index and cell.minimum by the minimum index, so
+//     the two resolve independently. A caller that cannot resolve a role gets the
+//     roweval unresolved-role error and no candidate, and the native value and
+//     its index evidence stay native. The CAN driver resolves 0x327, and 0x319 of
+//     a single local stack, to the index as carried. It resolves no 0x330 cell.
+//     A 0x330 location byte of 1 is never a module identifier.
 //
 // Not bound, native rows only: 0x326 soc_low (the low byte of the SOC-tenths
 // word, not a percentage); the 0x322 temperature extrema (the page gives
@@ -168,4 +169,40 @@ func PCSBoundTable() roweval.Table[pcs.Selector] {
 		}
 	}
 	return all
+}
+
+// cellRole is the subject role of the LINK cell binding: the cell that the
+// minimum-cell index of 0x1806 names in the sending module.
+const cellRole = "cell"
+
+// CellBindings returns the read bindings of the LINK cell rows: the lowest cell
+// voltage of 0x1806, a word in millivolts in the qualified measurement profile.
+// The frame gives no cell number for its highest voltage, which stays native.
+func CellBindings() []roweval.BindingRow {
+	var out []roweval.BindingRow
+	for _, bank := range fineBanks {
+		out = append(out, roweval.BindingRow{
+			NativeID:    rowPrefix + "1806.minimum",
+			SubjectRole: cellRole,
+			SpecRef:     "LINK 1806 B4-B5",
+			When:        roweval.When{Equal: map[string]string{qBank: bank, qLocalUnits: "true"}},
+			Service:     storageRef("storage.service.cell"),
+			Capability:  storageRef("storage.capability.read.cell"),
+			Read: &roweval.ReadRow{
+				Fact:       storageRef("storage.cell.voltage_minimum"),
+				Dimensions: map[semreg.DefinitionID]string{cellDimension: cellRole},
+				Unit:       "unit.volt",
+				Policy:     receivePolicy,
+				ToRegistry: scaleConvert(1000),
+			},
+		})
+	}
+	return out
+}
+
+// CellBoundTable returns the LINK native rows with the cell bindings.
+func CellBoundTable() roweval.Table[Selector] {
+	t := BoundTable()
+	t.Bindings = CellBindings()
+	return t
 }

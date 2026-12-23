@@ -62,14 +62,18 @@ var (
 func bindingSpecs() []bindingSpec {
 	local := map[string]string{qLocalUnits: "true"}
 	release11 := map[string]string{qGroupEight: "true"}
+	// Only layout W of 180B states units, for the group whose words are qualified.
+	wordLayout := map[string]string{qLayout: "W", qGroupTwo: "true"}
 	return []bindingSpec{
 		{native: rowPrefix + "pack_voltage", ref: "LINK 1805 bits 0-13", fact: "storage.pack.voltage", unit: "unit.volt", convert: scaleConvert(1), when: local, priority: 100},
 		// "1805 packed fields" gives (code - 4000) / 10 A and no direction.
 		{native: rowPrefix + "1805.current", ref: "LINK 1805 bits 14-26", fact: "storage.pack.current", unit: "unit.ampere", convert: scaleConvert(1), when: local, priority: 100, directionUnstated: true},
 		{native: rowPrefix + "1807.b4", ref: "LINK 1807 B4-B5, fine SOC", fact: "storage.state.soc", unit: "unit.ratio", convert: scaleConvert(100), when: release11, priority: 200},
 		{native: rowPrefix + "whole_estimate", ref: "LINK 1807 B6, whole-percent estimate", fact: "storage.state.soc", unit: "unit.ratio", convert: scaleConvert(100), when: release11, priority: 100},
-		{native: rowPrefix + "capacity", ref: "LINK 1803 B4-B5", fact: "storage.capacity.charge", unit: "unit.ampere_hour", convert: scaleConvert(1), when: map[string]string{qGroupTwo: "true"}, priority: 200},
-		{native: rowPrefix + "full_capacity", ref: "LINK 180B layout W B0-B1", fact: "storage.capacity.charge", unit: "unit.ampere_hour", convert: scaleConvert(1), when: map[string]string{qGroupTwo: "true"}, priority: 100, fine: true},
+		{native: rowPrefix + "capacity", ref: "LINK 1803 B4-B5", fact: "storage.capacity.full_charge", unit: "unit.ampere_hour", convert: scaleConvert(1), when: map[string]string{qGroupTwo: "true"}, priority: 200},
+		{native: rowPrefix + "full_capacity", ref: "LINK 180B layout W B0-B1", fact: "storage.capacity.full_charge", unit: "unit.ampere_hour", convert: scaleConvert(1), when: map[string]string{qGroupTwo: "true"}, priority: 100, fine: true},
+		{native: rowPrefix + "remaining_capacity", ref: "LINK 180B layout W B6-B7", fact: "storage.capacity.remaining", unit: "unit.ampere_hour", convert: scaleConvert(1), when: wordLayout, priority: 100, fine: true},
+		{native: rowPrefix + "fine_cycles", ref: "LINK 180B layout W B2-B3", fact: "storage.state.cycle_count", unit: "unit.one", convert: scaleConvert(1), when: wordLayout, priority: 100, fine: true},
 		{native: rowPrefix + "1862.mean", ref: "LINK 1862 B4-B5, fine mean", fact: "storage.temperature.pack", unit: "unit.kelvin", convert: offsetConvert(kelvinFromCelsius), when: map[string]string{qFineGroup: "true", qGateMean: "true"}, priority: 200, fine: true},
 		{native: rowPrefix + "extra_average", ref: "LINK 1808 B4, one-byte average", fact: "storage.temperature.pack", unit: "unit.kelvin", convert: offsetConvert(kelvinFromCode), when: map[string]string{qGroupEight: "true", qCountAware: "true", qCountValid: "true"}, priority: 100},
 	}

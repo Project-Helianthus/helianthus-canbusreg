@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -40,6 +41,7 @@ type bindingCandidate struct {
 	Fact    string `json:"fact"`
 	Unit    string `json:"unit"`
 	Value   string `json:"value"`
+	Symbol  string `json:"symbol"`
 	Subject string `json:"subject"`
 	Quality string `json:"quality"`
 }
@@ -61,6 +63,9 @@ var tableSpecs = []tableSpec{
 	{"monitor", 67174400},
 	{"monitor", 67239936},
 	{"monitor", 67305472},
+	{"monitor", 67371008},
+	{"monitor", 67436544},
+	{"monitor", 68222976},
 	{"common_member", 787},
 	{"common_aggregate", 787},
 }
@@ -257,7 +262,11 @@ func bindingMismatches(v bindingVector, evals map[string]roweval.Evaluation, rea
 		if string(c.Key.FactID) != w.Fact {
 			out = append(out, fmt.Sprintf("%s: %s fact %s, want %s", v.Name, id, c.Key.FactID, w.Fact))
 		}
-		if c.Value == nil || c.Value.Quantity == nil || string(c.Value.Quantity.Unit) != w.Unit || !decimalEquals(c.Value.Quantity.Number, w.Value) {
+		if w.Symbol != "" {
+			if c.Value == nil || c.Value.Symbol == nil || c.Value.Symbol.Token != w.Symbol {
+				out = append(out, fmt.Sprintf("%s: %s value %+v, want symbol %s", v.Name, id, c.Value, w.Symbol))
+			}
+		} else if c.Value == nil || c.Value.Quantity == nil || string(c.Value.Quantity.Unit) != w.Unit || !decimalEquals(c.Value.Quantity.Number, w.Value) {
 			out = append(out, fmt.Sprintf("%s: %s value %+v, want %s %s", v.Name, id, c.Value, w.Value, w.Unit))
 		}
 		if string(c.Quality.Qualification) != w.Quality {
@@ -399,6 +408,19 @@ func withDivisorDoubled(t roweval.Table[Selector], i int) roweval.Table[Selector
 	bindings := append([]roweval.BindingRow(nil), t.Bindings...)
 	b := bindings[i]
 	r := *b.Read
+	if r.ToRegistry.Numeric == nil {
+		// A symbol binding has no divisor: shift every code to the next one.
+		symbols := map[string]string{}
+		for code, token := range r.ToRegistry.Symbols {
+			n, _ := strconv.Atoi(code)
+			symbols[strconv.Itoa(n+1)] = token
+		}
+		r.ToRegistry.Symbols = symbols
+		b.Read = &r
+		bindings[i] = b
+		t.Bindings = bindings
+		return t
+	}
 	n := *r.ToRegistry.Numeric
 	n.Den *= 2
 	r.ToRegistry.Numeric = &n
@@ -438,7 +460,7 @@ func expectationsFor(t *testing.T, s tableSpec) expectationSet {
 		}
 		for row, want := range v.Rows {
 			if want.Candidate != nil {
-				out = append(out, expectation{row, want.Candidate.Fact, want.Candidate.Value})
+				out = append(out, expectation{row, want.Candidate.Fact, want.Candidate.Value + want.Candidate.Symbol})
 			}
 		}
 	}

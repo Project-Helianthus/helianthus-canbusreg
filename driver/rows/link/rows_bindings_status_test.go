@@ -306,8 +306,8 @@ func TestNativeOnlyListingCoversEveryUnboundRowWithItsElement(t *testing.T) {
 	want := map[string]string{
 		"cell_voltage_1": "storage.cell.voltage", "cell_voltage_16": "storage.cell.voltage", "1806.mean": "storage.cell.voltage_mean",
 		"1806.maximum": "storage.cell.voltage_maximum / storage.cell.voltage_minimum", "1806.minimum_index": "storage.cell.voltage_maximum / storage.cell.voltage_minimum",
-		"enable_3": "storage.cell.balancing_enabled", "temperature_2": "storage.temperature.sensor", "remaining_capacity": "storage.capacity.remaining",
-		"cycles": "storage.cycle.count", "port_voltage": "storage.pack.port_voltage", "project_code": "storage.identity", "serial_byte_1": "storage.identity",
+		"enable_3": "storage.cell.balancing_enabled", "temperature_2": "storage.temperature.sensor",
+		"cycles": "storage.state.cycle_count", "port_voltage": "storage.pack.port_voltage", "project_code": "storage.identity", "serial_byte_1": "storage.identity",
 		"current_fault_0": "storage.status.alarm / storage.status.warning / storage.status.protection", "soc_status": "", "limit": "", "180F.current": "",
 		"discharge_limit": "value limit of storage.pack.current",
 	}
@@ -321,7 +321,7 @@ func TestNativeOnlyListingCoversEveryUnboundRowWithItsElement(t *testing.T) {
 			t.Errorf("%s: element %q, want %q", short, row.Element, element)
 		}
 	}
-	for _, short := range []string{"pack_voltage", "1805.current", "1807.b4", "whole_estimate", "capacity", "full_capacity", "1862.mean", "extra_average"} {
+	for _, short := range []string{"pack_voltage", "1805.current", "1807.b4", "whole_estimate", "capacity", "full_capacity", "remaining_capacity", "fine_cycles", "1862.mean", "extra_average"} {
 		if _, ok := listed[rowPrefix+short]; ok {
 			t.Errorf("%s is bound and listed as native only", short)
 		}

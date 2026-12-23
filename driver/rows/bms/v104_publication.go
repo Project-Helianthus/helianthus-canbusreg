@@ -37,6 +37,25 @@ var (
 // the protection word, as storage.status.protection does.
 var v104FaultLists = []string{"faults", "charge_faults"}
 
+// noValue is the reason of a publication row whose admitted frame states no
+// value for its element, so a value the row published earlier no longer holds.
+const noValue roweval.Reason = "no_value"
+
+// Unstated returns the identities of the candidates that the evaluated rows of
+// one frame leave without a value: a charge direction in a state that has none,
+// and a V1.08 condition that no received frame supports. template is the
+// candidate identity of the acquisition that evaluated the rows.
+func Unstated(template semreg.CandidateID, rows map[string]roweval.Evaluation) []semreg.CandidateID {
+	var out []semreg.CandidateID
+	for id, ev := range rows {
+		if ev.Reason == noValue {
+			out = append(out, rowCandidateID(template, id))
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
 // V104PublicationBindings lists the definitions the publication acquisition
 // must resolve, including the separate pack power product. The source states no
 // direction for the pack current, so EvaluateV104Publication marks the current
@@ -46,14 +65,45 @@ func V104PublicationBindings() []roweval.BindingRow {
 	return append(table.Bindings, power)
 }
 
-func v104PublicationRows() (roweval.Table[Selector], roweval.BindingRow) {
-	table := V104Table()
-	operating := packRead("operating_state", "CAN 0x311", "storage.status.operating", "storage.status.operating", 1, "")
+// operatingBinding maps the operating state of 0x311 to the operating status.
+// Soft start has no operating symbol.
+func operatingBinding(profile string) roweval.BindingRow {
+	operating := packReadIn(profile, "operating_state", "CAN 0x311", "storage.status.operating", "storage.status.operating", 1, "")
 	operating.Read.ToRegistry = roweval.Convert{Symbols: map[string]string{
 		"1": "storage.status.operating.standby",
 		"2": "storage.status.operating.active",
 		"3": "storage.status.operating.active",
 	}}
+	return operating
+}
+
+// chargeDirectionBinding maps the operating state of 0x311 to the charge
+// direction: soft start, charging and discharging. Standby states none.
+func chargeDirectionBinding(profile string) roweval.BindingRow {
+	direction := packReadIn(profile, "charge_direction", "CAN 0x311", "storage.status.charge_direction", "storage.status.charge_direction", 1, "")
+	direction.Read.ToRegistry = roweval.Convert{Symbols: map[string]string{
+		"0": "starting",
+		"2": "charging",
+		"3": "discharging",
+	}}
+	return direction
+}
+
+// powerBinding is the pack power of one 0x313 frame, the product of its voltage
+// and current. It is keyed to the pack voltage row until addPackPower gives it a
+// row of its own.
+func powerBinding(profile string) roweval.BindingRow {
+	power := packReadIn(profile, "pack_voltage", "CAN 0x313", "storage.pack.power", "unit.watt", 1, "")
+	power.Read.ToRegistry = roweval.Convert{}
+	power.Read.Product = &[2]roweval.ProductOperand{
+		{Fact: storageRef("storage.pack.voltage"), Unit: "unit.volt"},
+		{Fact: storageRef("storage.pack.current"), Unit: "unit.ampere"},
+	}
+	return power
+}
+
+func v104PublicationRows() (roweval.Table[Selector], roweval.BindingRow) {
+	table := V104Table()
 	protection := packRead("protection_flags", "CAN 0x312", "storage.status.protection", "storage.status.protection", 1, "")
 	warning := packRead("warning_flags", "CAN 0x312", "storage.status.warning", "storage.status.warning", 1, "")
 	protection.Read.ToRegistry = roweval.Convert{Hook: "protection-disposition"}
@@ -67,14 +117,13 @@ func v104PublicationRows() (roweval.Table[Selector], roweval.BindingRow) {
 	table.Hooks["faults"] = faultList(v104Faults, "storage.status.faults")
 	table.Hooks["charge-faults"] = faultList(v104ChargeFaults, "storage.status.charge_faults")
 
-	power := packRead("pack_voltage", "CAN 0x313", "storage.pack.power", "unit.watt", 1, "")
-	power.Read.ToRegistry = roweval.Convert{}
-	power.Read.Product = &[2]roweval.ProductOperand{
-		{Fact: storageRef("storage.pack.voltage"), Unit: "unit.volt"},
-		{Fact: storageRef("storage.pack.current"), Unit: "unit.ampere"},
-	}
-	table.Bindings = append(table.Bindings, operating, protection, warning, faults, chargeFaults)
-	return table, power
+	table.Bindings = append(table.Bindings, operatingBinding(Profile), chargeDirectionBinding(Profile), protection, warning, faults, chargeFaults)
+	return table, powerBinding(Profile)
+}
+
+func conditionSymbol(fact semreg.DefinitionID, token string) roweval.DerivedValue {
+	symbol := semreg.Symbol{Namespace: fact, Token: string(fact) + "." + token, Known: true}
+	return roweval.DerivedValue{Value: semreg.Value{Kind: semreg.ValueSymbol, Symbol: &symbol}}
 }
 
 func conditionDisposition(mask uint16, fact semreg.DefinitionID, present string) roweval.RowHook {
@@ -87,8 +136,7 @@ func conditionDisposition(mask uint16, fact semreg.DefinitionID, present string)
 		if raw.Num().Uint64()&uint64(mask) != 0 {
 			token = present
 		}
-		symbol := semreg.Symbol{Namespace: fact, Token: string(fact) + "." + token, Known: true}
-		return roweval.DerivedValue{Value: semreg.Value{Kind: semreg.ValueSymbol, Symbol: &symbol}}, ""
+		return conditionSymbol(fact, token), ""
 	}
 }
 
@@ -110,49 +158,47 @@ func faultList(members []faultMember, fact semreg.DefinitionID) roweval.RowHook 
 	}
 }
 
-// evaluateFaultLists adds the fault lists of an admitted 0x312 frame. A native
-// row takes one binding, so each list reads its own copy of the protection row;
-// the copy adds a candidate and no native value.
-func evaluateFaultLists(table roweval.Table[Selector], frame canbus.Frame, a roweval.Acquired[Selector], rows map[string]roweval.Evaluation) error {
-	index := slices.IndexFunc(table.Native, func(row roweval.NativeRow[Selector]) bool { return row.ID == Profile+".protection_flags" })
-	source := table.Native[index]
+// evaluateCopy evaluates the binding of the row called name over source. A
+// native row takes one binding, so a further element of a field reads its own
+// copy of the row; the copy adds no native value.
+func evaluateCopy(table roweval.Table[Selector], source roweval.NativeRow[Selector], id string, frame canbus.Frame, a roweval.Acquired[Selector]) (roweval.Evaluation, error) {
+	row := source
+	row.ID = id
+	table.Native = []roweval.NativeRow[Selector]{row}
 	a.Coordinates = withoutEmptySlots(a.Coordinates)
-	for _, name := range v104FaultLists {
-		row := source
-		row.ID = Profile + "." + name
-		list := table
-		list.Native = []roweval.NativeRow[Selector]{row}
-		ev, err := evaluateRow(withPolicy(list, a.Template.FreshnessPolicy.PolicyID), frame, row, a)
-		if err != nil {
-			return err
-		}
-		if ev.Candidate != nil {
-			ev.Native = nil
-			rows[row.ID] = ev
-		}
+	ev, err := evaluateRow(withPolicy(table, a.Template.FreshnessPolicy.PolicyID), frame, row, a)
+	ev.Native = nil
+	return ev, err
+}
+
+// nativeRowNamed is the native row of the table with the identifier. The caller
+// names a row the table declares.
+func nativeRowNamed(table roweval.Table[Selector], id string) roweval.NativeRow[Selector] {
+	return table.Native[slices.IndexFunc(table.Native, func(row roweval.NativeRow[Selector]) bool { return row.ID == id })]
+}
+
+// addChargeDirection adds the charge direction of an admitted 0x311 frame. A
+// state with no direction is recorded as such, with no candidate.
+func addChargeDirection(table roweval.Table[Selector], profile string, frame canbus.Frame, a roweval.Acquired[Selector], rows map[string]roweval.Evaluation) error {
+	id := profile + ".charge_direction"
+	ev, err := evaluateCopy(table, nativeRowNamed(table, profile+".operating_state"), id, frame, a)
+	if err != nil {
+		return err
 	}
+	if ev.Reason == roweval.ReasonConversion {
+		ev.Reason = noValue
+	}
+	rows[id] = ev
 	return nil
 }
 
-// EvaluateV104Publication evaluates the native and directly bound rows first.
-// The product can only use the two candidates from this acquisition.
-func EvaluateV104Publication(frame canbus.Frame, a roweval.Acquired[Selector]) (map[string]roweval.Evaluation, error) {
-	table, product := v104PublicationRows()
-	rows, reason, err := EvaluateFrame(table, frame, a)
-	if err != nil || reason != "" {
-		return rows, err
-	}
-	switch frame.ID().Value() {
-	case 0x312:
-		return rows, evaluateFaultLists(table, frame, a, rows)
-	case 0x313:
-	default:
-		return rows, nil
-	}
+// addPackPower adds the pack power of an admitted 0x313 frame. The product can
+// only use the two candidates from this acquisition.
+func addPackPower(table roweval.Table[Selector], profile string, product roweval.BindingRow, frame canbus.Frame, a roweval.Acquired[Selector], rows map[string]roweval.Evaluation) error {
 	voltage := rows[product.NativeID].Candidate
-	current := rows[Profile+".pack_current"].Candidate
+	current := rows[profile+".pack_current"].Candidate
 	if voltage == nil || current == nil {
-		return rows, nil
+		return nil
 	}
 
 	a.ProductInputs = [2]*semreg.FactCandidate{voltage, current}
@@ -165,16 +211,41 @@ func EvaluateV104Publication(frame canbus.Frame, a roweval.Acquired[Selector]) (
 	a.Template.Derivation = &semreg.Derivation{
 		Algorithm: "algorithm.can.growatt.pack_power", Version: "1.0.0", Evidence: []semreg.EvidenceRef{},
 	}
-	index := slices.IndexFunc(table.Native, func(row roweval.NativeRow[Selector]) bool { return row.ID == product.NativeID })
-	row := table.Native[index]
-	row.ID = Profile + ".pack_power"
-	product.NativeID = row.ID
-	table.Native = []roweval.NativeRow[Selector]{row}
+	source := nativeRowNamed(table, product.NativeID)
+	id := profile + ".pack_power"
+	product.NativeID = id
 	table.Bindings = []roweval.BindingRow{product}
-	ev, err := evaluateRow(withPolicy(table, a.Template.FreshnessPolicy.PolicyID), frame, row, a)
+	ev, err := evaluateCopy(table, source, id, frame, a)
 	if ev.Candidate != nil {
-		ev.Native = nil
-		rows[row.ID] = ev
+		rows[id] = ev
 	}
-	return rows, err
+	return err
+}
+
+// EvaluateV104Publication evaluates the native and directly bound rows first,
+// then the rows that read a field a second time and the pack power.
+func EvaluateV104Publication(frame canbus.Frame, a roweval.Acquired[Selector]) (map[string]roweval.Evaluation, error) {
+	table, product := v104PublicationRows()
+	rows, reason, err := EvaluateFrame(table, frame, a)
+	if err != nil || reason != "" {
+		return rows, err
+	}
+	switch frame.ID().Value() {
+	case 0x311:
+		return rows, addChargeDirection(table, Profile, frame, a, rows)
+	case 0x312:
+		source := nativeRowNamed(table, Profile+".protection_flags")
+		for _, name := range v104FaultLists {
+			ev, err := evaluateCopy(table, source, Profile+"."+name, frame, a)
+			if err != nil {
+				return nil, err
+			}
+			if ev.Candidate != nil {
+				rows[Profile+"."+name] = ev
+			}
+		}
+	case 0x313:
+		return rows, addPackPower(table, Profile, product, frame, a, rows)
+	}
+	return rows, nil
 }

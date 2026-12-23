@@ -307,7 +307,7 @@
     "dlc": 8,
     "data_hex": "0000000000000003",
     "frame": "admitted",
-    "native": {
+    "facts": {"storage.limit.charge_current": {"value": "0", "unit": "unit.ampere", "subject": "pack"}, "storage.limit.discharge_current": {"value": "0", "unit": "unit.ampere", "subject": "pack"}}, "native": {
       "battery_terminal_open": 0,
       "cell_balance": 0,
       "charge_current_limit": 0,
@@ -388,7 +388,7 @@
       "master_operation_mode": 1,
       "storage_system_state": 3
     },
-    "facts": {}
+    "facts": {"storage.limit.charge_current": {"value": "10", "unit": "unit.ampere", "subject": "pack"}, "storage.limit.discharge_current": {"value": "5", "unit": "unit.ampere", "subject": "pack"}}
   },
   {
     "name": "capacity-spread-and-cycle-count-of-0x314",
@@ -403,7 +403,7 @@
       "cell_voltage_spread": 5,
       "cycle_count": 291
     },
-    "facts": {}
+    "facts": {"storage.capacity.remaining": {"value": "1", "unit": "unit.ampere_hour", "subject": "pack"}, "storage.capacity.full_charge": {"value": "2.56", "unit": "unit.ampere_hour", "subject": "pack"}, "storage.state.cycle_count": {"value": "291", "unit": "unit.one", "subject": "pack"}}
   },
   {
     "name": "cells-one-to-four-of-0x315",

@@ -609,6 +609,16 @@ func factFor(name string) string {
 		return "storage.state.soc"
 	case "soh":
 		return "storage.state.soh"
+	case "charge_current_limit":
+		return "storage.limit.charge_current"
+	case "discharge_current_limit":
+		return "storage.limit.discharge_current"
+	case "remaining_capacity":
+		return "storage.capacity.remaining"
+	case "full_charge_capacity":
+		return "storage.capacity.full_charge"
+	case "cycle_count":
+		return "storage.state.cycle_count"
 	}
 	return ""
 }
@@ -900,18 +910,20 @@ func TestCommonProjectionKeepsNativeSOCOutsideV104Range(t *testing.T) {
 	}
 }
 
-// TestCommonProjectionLimitsAndStatusStayNative pins that the 0x311 limits and
-// the 0x312 raw bytes and count are native rows only: the pinned read row
-// carries no value limit, so no candidate is produced for them.
-func TestCommonProjectionLimitsAndStatusStayNative(t *testing.T) {
+// TestCommonProjectionCurrentLimitsBindAndStatusStaysNative pins that the two
+// current limits of 0x311 give their storage limits in ampere, and that the
+// charge voltage limit and the 0x312 raw bytes and count are native rows only.
+func TestCommonProjectionCurrentLimitsBindAndStatusStaysNative(t *testing.T) {
 	roles := storageRoles(t)
 	cases := []struct {
 		id     uint32
 		data   string
 		native map[string]string
+		facts  map[string]string
 	}{
-		{0x311, "0FA000C800C80000", map[string]string{"charge_voltage_limit": "4000", "charge_current_limit": "200", "discharge_current_limit": "200"}},
-		{0x312, "8144028001000000", map[string]string{"protection_flags": "33092", "warning_flags": "640", "pack_count": "1"}},
+		{0x311, "0FA000C800C90000", map[string]string{"charge_voltage_limit": "4000", "charge_current_limit": "200", "discharge_current_limit": "201"},
+			map[string]string{"charge_current_limit": "20", "discharge_current_limit": "20.1"}},
+		{0x312, "8144028001000000", map[string]string{"protection_flags": "33092", "warning_flags": "640", "pack_count": "1"}, nil},
 	}
 	for _, c := range cases {
 		frame, raw := commonFrame(t, c.id, c.data)
@@ -924,8 +936,16 @@ func TestCommonProjectionLimitsAndStatusStayNative(t *testing.T) {
 			if ev.Native == nil || ev.Native.Value == nil || !decimalEquals(ev.Native.Value.Quantity.Number, want) {
 				t.Fatalf("%s: native %+v, want %s", name, ev.Native, want)
 			}
-			if ev.Candidate != nil {
-				t.Fatalf("%s: unexpected candidate %+v", name, ev.Candidate)
+			value, bound := c.facts[name]
+			if !bound {
+				if ev.Candidate != nil {
+					t.Fatalf("%s: unexpected candidate %+v", name, ev.Candidate)
+				}
+				continue
+			}
+			candidate := ev.Candidate
+			if candidate == nil || string(candidate.Key.FactID) != factFor(name) || candidate.Value.Quantity.Unit != "unit.ampere" || !decimalEquals(candidate.Value.Quantity.Number, value) {
+				t.Fatalf("%s: candidate %+v, want %s A", name, candidate, value)
 			}
 		}
 	}

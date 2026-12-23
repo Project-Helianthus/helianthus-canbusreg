@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"sync"
@@ -41,8 +42,9 @@ const (
 )
 
 // publishReceived evaluates the configured profile's rows for one admitted
-// frame and stages the bound candidates. A nil session, a withdrawn instance,
-// a frame with no candidate and a publisher that refuses all stage nothing.
+// frame and stages the bound candidates, with the withdrawal of each published
+// candidate the frame leaves without a value. A nil session, a withdrawn
+// instance, a frame with neither and a publisher that refuses all stage nothing.
 // Malformed records never reach this path. No frame carries an accuracy; a certification
 // reference is staged only when the held identity matches an entry.
 func (i *instance) publishReceived(ctx context.Context, session semdriver.Session, evidence canbusreg.Evidence) {
@@ -55,7 +57,8 @@ func (i *instance) publishReceived(ctx context.Context, session semdriver.Sessio
 		return
 	}
 	facts := orderedFacts(evals)
-	if len(facts) == 0 && !i.greeStructureReady() {
+	unstated := i.publishedOf(bms.Unstated(i.template(evidence).CandidateID, evals))
+	if len(facts) == 0 && len(unstated) == 0 && !i.greeStructureReady() {
 		return
 	}
 	project := i.config.Options.Profile == ProfileLINK || i.config.Options.Profile == ProfilePCS
@@ -64,7 +67,7 @@ func (i *instance) publishReceived(ctx context.Context, session semdriver.Sessio
 	} else {
 		samples = greeSamplesFor(facts, samples)
 	}
-	committed := i.stage(ctx, session, evidence, facts, samples)
+	committed := i.stage(ctx, session, evidence, facts, unstated, samples)
 	if project {
 		facts = committed
 	}
@@ -117,9 +120,9 @@ func (i *instance) boundEvaluations(evidence canbusreg.Evidence) (map[string]row
 		acquired.Observation = acquired.Template.Evidence[0]
 		return bms.EvaluateV104Publication(frame, acquired)
 	case ProfileV108:
-		table := bms.V108Table()
-		evals, _, err := bms.EvaluateV108Frame(frame, i.acquired(evidence, table.Bindings))
-		return evals, err
+		acquired := i.acquired(evidence, bms.V108PublicationBindings())
+		acquired.Observation = acquired.Template.Evidence[0]
+		return bms.EvaluateV108Publication(frame, acquired, &i.conditions)
 	case ProfileCommon:
 		table := bms.CommonTable(i.commonScope())
 		evals, _, err := bms.EvaluateCommonFrame(i.commonScope(), frame, i.acquired(evidence, table.Bindings))
@@ -321,7 +324,61 @@ func greeSamplesFor(facts []semreg.FactCandidate, samples []semdriver.Sample) []
 	return out
 }
 
-func (i *instance) stage(ctx context.Context, session semdriver.Session, evidence canbusreg.Evidence, facts []semreg.FactCandidate, samples []semdriver.Sample) []semreg.FactCandidate {
+// publishedOf keeps the candidates an earlier batch of this instance published:
+// only those can be withdrawn.
+func (i *instance) publishedOf(ids []semreg.CandidateID) []semreg.CandidateID {
+	var out []semreg.CandidateID
+	for _, id := range ids {
+		if _, ok := i.published[id]; ok {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+// revised returns the candidates of one publication with the revision the host
+// accepts: 1 for a candidate it does not hold and one more than the last
+// committed one for a replacement. The frame sequence is not a candidate
+// revision. A derived candidate names its operands at those revisions.
+func (i *instance) revised(facts []semreg.FactCandidate, samples []semdriver.Sample) ([]semreg.FactCandidate, []semdriver.Sample) {
+	revisions := make(map[semreg.CandidateID]semreg.Uint64, len(facts))
+	for _, fact := range facts {
+		revisions[fact.CandidateID] = nextGreeRevision(i.published[fact.CandidateID])
+	}
+	revise := func(fact semreg.FactCandidate) semreg.FactCandidate {
+		if revision, ok := revisions[fact.CandidateID]; ok {
+			fact.Revision = revision
+		}
+		if fact.Derivation == nil {
+			return fact
+		}
+		derivation := *fact.Derivation
+		derivation.Inputs = slices.Clone(derivation.Inputs)
+		for n, input := range derivation.Inputs {
+			if revision, ok := revisions[input.CandidateID]; ok {
+				derivation.Inputs[n].CandidateRevision = revision
+			}
+		}
+		fact.Derivation = &derivation
+		return fact
+	}
+	outFacts := make([]semreg.FactCandidate, len(facts))
+	for n, fact := range facts {
+		outFacts[n] = revise(fact)
+	}
+	outSamples := make([]semdriver.Sample, len(samples))
+	for n, sample := range samples {
+		sample.Candidate = revise(sample.Candidate)
+		outSamples[n] = sample
+	}
+	return outFacts, outSamples
+}
+
+// stage publishes the facts and samples of one frame and withdraws the unstated
+// candidates. A batch the publisher refuses with a withdrawal is tried once
+// without it, so the facts of the frame are not lost with it; the withdrawal
+// stays due for the next such frame.
+func (i *instance) stage(ctx context.Context, session semdriver.Session, evidence canbusreg.Evidence, facts []semreg.FactCandidate, unstated []semreg.CandidateID, samples []semdriver.Sample) []semreg.FactCandidate {
 	if i.config.Options.Profile == ProfileLINK || i.config.Options.Profile == ProfilePCS {
 		samples = authoritativeProjectSamples(samples)
 		for _, sample := range samples {
@@ -335,34 +392,61 @@ func (i *instance) stage(ctx context.Context, session semdriver.Session, evidenc
 			samples = nil
 		}
 	}
+	// Gree assigns its revisions where it issues its observations.
+	if i.config.Options.Profile != ProfileGree {
+		facts, samples = i.revised(facts, samples)
+	}
 	batch, err := i.publicationBatchFor(evidence, facts)
 	if err != nil {
 		return nil
 	}
+	if len(unstated) != 0 {
+		batch.FactWithdrawals = unstated
+		if batch.BatchDigest, err = batch.ComputedDigest(); err != nil {
+			return nil
+		}
+	}
+	if !commitPublication(ctx, session, batch, samples) {
+		if len(unstated) != 0 && len(facts) != 0 {
+			return i.stage(ctx, session, evidence, facts, nil, samples)
+		}
+		return nil
+	}
+	i.sourcePublished = true
+	for _, id := range unstated {
+		delete(i.published, id)
+	}
+	for _, fact := range facts {
+		if i.published == nil {
+			i.published = map[semreg.CandidateID]semreg.Uint64{}
+		}
+		i.published[fact.CandidateID] = fact.Revision
+	}
+	i.acceptGreeRevisions(facts)
+	return facts
+}
+
+// commitPublication stages one batch with its samples and commits it.
+func commitPublication(ctx context.Context, session semdriver.Session, batch semreg.PublicationBatch, samples []semdriver.Sample) bool {
 	tx, err := session.Publisher().Begin(ctx)
 	if err != nil {
-		return nil
+		return false
 	}
 	if err := tx.Stage(batch); err != nil {
 		_ = tx.Abort(ctx)
-		return nil
+		return false
 	}
 	for _, sample := range samples {
 		if err := tx.DeclareSource(sample.From); err != nil {
 			_ = tx.Abort(ctx)
-			return nil
+			return false
 		}
 		if err := tx.StageSample(sample); err != nil {
 			_ = tx.Abort(ctx)
-			return nil
+			return false
 		}
 	}
-	if err := tx.Commit(ctx); err != nil {
-		return nil
-	}
-	i.sourcePublished = true
-	i.acceptGreeRevisions(facts)
-	return facts
+	return tx.Commit(ctx) == nil
 }
 
 func (i *instance) projectPublication(session semdriver.Session, facts []semreg.FactCandidate, evals map[string]roweval.Evaluation) ([]semreg.FactCandidate, []semdriver.Sample) {

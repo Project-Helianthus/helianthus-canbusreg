@@ -585,7 +585,7 @@ func TestStopKeepsWriterCloseErrorMatchingTheDeadline(t *testing.T) {
 	}
 }
 
-func TestLinkFineCapacityPublishesCharge(t *testing.T) {
+func TestLinkFineCapacityPublishesFullCharge(t *testing.T) {
 	entry := moduleEntry(2, "02", "QAAA", "0006", "")
 	payload := mustHex(t, "e803190007095802")
 	raw, err := marshalProject(Options{Profile: ProfileLINK, CacheAge: time.Second, Sources: []LINKSourceSelection{entry}})
@@ -598,8 +598,11 @@ func TestLinkFineCapacityPublishesCharge(t *testing.T) {
 	pub := &recordingPublisher{}
 	_, reg := runRecorded(t, "link-capacity", "can0", string(raw), script, pub)
 	batches := waitBatches(t, pub, 1)
-	if factByID(batches[0].FactUpserts, "storage.capacity.charge") == nil {
-		t.Fatal("storage.capacity.charge was not published")
+	if factByID(batches[0].FactUpserts, "storage.capacity.full_charge") == nil {
+		t.Fatal("storage.capacity.full_charge was not published")
+	}
+	if factByID(batches[0].FactUpserts, "storage.capacity.charge") != nil {
+		t.Fatal("the full capacity was published as the cumulative charge")
 	}
 	assertNative(t, reg, "growatt.bms.link.full_capacity.02", linkFineNative(t, entry, 0x180BF402, payload, "growatt.bms.link.full_capacity"))
 }

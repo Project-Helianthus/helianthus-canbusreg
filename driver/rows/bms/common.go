@@ -52,10 +52,10 @@ func commonRows(scope string) []roweval.NativeRow[Selector] {
 // projection publishes nothing under an unknown scope and no second scope is
 // inferred.
 //
-// The bindings are the shared SOC, SOH, pack voltage and pack current. The
-// charge and discharge limits and the pack power product have no binding here:
-// the pinned read row carries no value limit and no derived product, so those
-// rows stay native and are listed in the package report.
+// The bindings are the shared SOC, SOH, pack voltage and pack current and the
+// charge and discharge current limits. The projection declares no pack power
+// product, and the charge voltage limit has no storage element. The status word
+// of 0x312 has no meaning that all revisions share and stays native.
 //
 // The common projection states no direction for the pack current of 0x313
 // ("Common Field Projection"): the value keeps the source sign, and
@@ -66,12 +66,12 @@ func CommonTable(scope string) roweval.Table[Selector] {
 	}
 	return roweval.Table[Selector]{
 		Native: commonRows(scope),
-		Bindings: []roweval.BindingRow{
+		Bindings: append([]roweval.BindingRow{
 			packReadIn(CommonProfile, "pack_current", "CAN 0x313", "storage.pack.current", "unit.ampere", 10, ""),
 			packReadIn(CommonProfile, "pack_voltage", "CAN 0x313", "storage.pack.voltage", "unit.volt", 100, ""),
 			packReadIn(CommonProfile, "soc", "CAN 0x313", "storage.state.soc", "unit.ratio", 100, ""),
 			packReadIn(CommonProfile, "soh", "CAN 0x313", "storage.state.soh", "unit.ratio", 100, ""),
-		},
+		}, limitBindings(CommonProfile)...),
 	}
 }
 

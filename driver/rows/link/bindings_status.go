@@ -54,6 +54,7 @@ const (
 	reasonNoClass       = "the decoder states condition names and no condition class"
 	reasonNoUnit        = "the page defines no unit for this coordinator field"
 	reasonLimitRaw      = "the page leaves the limit code raw until its unit is qualified"
+	reasonCycleUnit     = "the page states no unit for the cycle word of this layout"
 )
 
 func rule(pattern, reason, element string) nativeOnlyRule {
@@ -67,8 +68,7 @@ var nativeOnlyRules = []nativeOnlyRule{
 	rule(`180D\.(maximum|minimum)_index|index_[01]|extremum_[24]`, reasonNoUnit, ""),
 	rule(`enable_\d+`, reasonNoCellElement, "storage.cell.balancing_enabled"),
 	rule(`temperature_[1-4]|temperature_(maximum|minimum)|1862\.(maximum|minimum)|(maximum|minimum)_code|1808\.(maximum|minimum)_index`, reasonSensor, "storage.temperature.sensor"),
-	rule(`remaining_capacity`, reasonNoCellElement+" (not a discharge capacity)", "storage.capacity.remaining"),
-	rule(`cycles|fine_cycles`, reasonNoCellElement, "storage.cycle.count"),
+	rule(`cycles`, reasonCycleUnit, "storage.state.cycle_count"),
 	rule(`port_voltage`, "a different quantity from pack voltage", "storage.pack.port_voltage"),
 	rule(`discharge_limit|charge_limit`, reasonLimitRaw, "value limit of storage.pack.current"),
 	rule(`current_fault_\d+|selected_[ab]|selected_[ab]_index|1861\..*|1869\..*|coordinator_.*`, reasonNoClass, "storage.status.alarm / storage.status.warning / storage.status.protection"),

@@ -129,16 +129,18 @@ func monitorNativeRow(id uint32, f monitorField) roweval.NativeRow[Selector] {
 }
 
 // MonitorTable returns the native rows of the addressed monitor frame at one
-// identifier, and the bindings of the pack voltage and current that the pack
-// resource of the caller receives. The rows are those of the identifier's base
+// identifier, and the bindings of the values that the pack resource of the
+// caller receives. The rows are those of the identifier's base
 // family, so a row of one controller or module address never applies to a frame
 // of another. A monitor identifier whose base has no layout gives an empty table.
 //
 // The bindings are the internal pack voltage and the internal pack current of
-// the first family. The cell extrema of the second family and the maximum cell
+// the first family, the cycle count of 0x04040000, the permitted currents and the
+// capacity estimates of 0x04050000 and the charge direction of the work mode of
+// 0x04110000. The cell extrema of the second family and the maximum cell
 // temperature of the third family are bound by cellBindings, to a resolved cell
-// only. The usable state of charge and health, the protection words, the device
-// limits and the cumulative counters are not bound here; see the package report.
+// only. The usable state of charge and health, the protection words and the
+// cumulative counters are not bound here; see the package report.
 //
 // The current of 0x04010000 B2-B3 is (raw - 30000) x 0.1 A, and the profile
 // states no direction for it ("04010000: Voltage and current"): the value keeps
@@ -163,6 +165,22 @@ func MonitorTable(identifier uint32) roweval.Table[Selector] {
 			packReadIn(MonitorProfile, "internal_pack_voltage", "addressed monitor 0x04010000", "storage.pack.voltage", "unit.volt", 1, ""),
 			packReadIn(MonitorProfile, "current", "addressed monitor 0x04010000", "storage.pack.current", "unit.ampere", 1, ""),
 		}
+	case 0x04040000:
+		t.Bindings = []roweval.BindingRow{
+			packReadIn(MonitorProfile, "cycle_count", "addressed monitor 0x04040000", "storage.state.cycle_count", "unit.one", 1, ""),
+		}
+	case 0x04050000:
+		t.Bindings = []roweval.BindingRow{
+			packReadIn(MonitorProfile, "permitted_charge_current", "addressed monitor 0x04050000", "storage.limit.charge_current", "unit.ampere", 1, ""),
+			packReadIn(MonitorProfile, "permitted_discharge_current", "addressed monitor 0x04050000", "storage.limit.discharge_current", "unit.ampere", 1, ""),
+			packReadIn(MonitorProfile, "full_charge_capacity_estimate", "addressed monitor 0x04050000", "storage.capacity.full_charge", "unit.ampere_hour", 1, ""),
+			packReadIn(MonitorProfile, "remaining_capacity_estimate", "addressed monitor 0x04050000", "storage.capacity.remaining", "unit.ampere_hour", 1, ""),
+		}
+	case 0x04110000:
+		// Work mode 0 is static and states no direction.
+		direction := packReadIn(MonitorProfile, "work_mode", "addressed monitor 0x04110000", "storage.status.charge_direction", "storage.status.charge_direction", 1, "")
+		direction.Read.ToRegistry = roweval.Convert{Symbols: map[string]string{"1": "discharging", "2": "charging"}}
+		t.Bindings = []roweval.BindingRow{direction}
 	}
 	return t
 }
@@ -173,7 +191,12 @@ func EvaluateMonitorFrame(frame canbus.Frame, a roweval.Acquired[Selector]) (map
 	if reason := MonitorFrameDisposition(frame); reason != "" {
 		return nil, reason, nil
 	}
-	return evaluateAdmitted(withCellBindings(MonitorTable(frame.ID().Value())), frame, a)
+	rows, reason, err := evaluateAdmitted(withCellBindings(MonitorTable(frame.ID().Value())), frame, a)
+	if ev, ok := rows[MonitorProfile+".work_mode"]; ok && ev.Reason == roweval.ReasonConversion {
+		ev.Reason = noValue
+		rows[MonitorProfile+".work_mode"] = ev
+	}
+	return rows, reason, err
 }
 
 // monitorLayouts are the live fields of the addressed monitor families, keyed by the

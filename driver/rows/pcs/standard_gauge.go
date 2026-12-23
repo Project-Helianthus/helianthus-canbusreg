@@ -437,6 +437,9 @@ type GaugeResult struct {
 	Evidence    canbusreg.Evidence
 	Attribution Attribution
 	Rows        map[string]roweval.Evaluation
+	// Names is the decoder's condition name of each retained fault bit value
+	// that has one, keyed by row identifier.
+	Names map[string]string
 }
 
 // EvaluateGauge evaluates the native gauge rows of one observation under the
@@ -455,8 +458,15 @@ func EvaluateGauge(s canbusreg.Selection, in canbusreg.PCSIdentityPCSInput) (Gau
 	if reason := gaugeFrameDisposition(frame); reason != "" {
 		return res, reason, nil
 	}
-	rows, err := evaluateGaugeRows(gaugeTable(), frame, gaugeQualifiers(s, in), gaugeRawIDs(), gaugeBitFields(), gaugeNumeratorIDs(), decoded.Fields)
+	bits := gaugeBitFields()
+	rows, err := evaluateGaugeRows(gaugeTable(), frame, gaugeQualifiers(s, in), gaugeRawIDs(), bits, gaugeNumeratorIDs(), decoded.Fields)
 	res.Rows = rows
+	res.Names = make(map[string]string)
+	for id, ev := range rows {
+		if name := decoded.Fields[bits[id]].Meaning; name != "" && ev.Native.Value != nil {
+			res.Names[id] = name
+		}
+	}
 	return res, "", err
 }
 

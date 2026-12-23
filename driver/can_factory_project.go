@@ -268,11 +268,28 @@ func (i *instance) projectEvaluations(e canbusreg.Evidence) (map[string]roweval.
 }
 
 func (i *instance) projectProfileEvaluation(e canbusreg.Evidence) (map[string]roweval.Evaluation, roweval.Reason, error) {
+	return i.projectNamedEvaluation(e, nil)
+}
+
+// conditionNames collects the condition names of the rows of one evaluation,
+// keyed by row identifier. A nil collection takes none.
+type conditionNames map[string]string
+
+func (c conditionNames) add(names map[string]string, suffix string) {
+	if c == nil {
+		return
+	}
+	for id, name := range names {
+		c[id+suffix] = name
+	}
+}
+
+func (i *instance) projectNamedEvaluation(e canbusreg.Evidence, names conditionNames) (map[string]roweval.Evaluation, roweval.Reason, error) {
 	switch i.config.Options.Profile {
 	case ProfilePCS:
-		return i.evaluatePCS(e)
+		return i.evaluatePCSNamed(e, names)
 	case ProfileLINK:
-		return i.evaluateLINK(e)
+		return i.evaluateLINKNamed(e, names)
 	default:
 		return nil, "", nil
 	}
@@ -303,6 +320,10 @@ func linkContext(c canbusreg.SelectionSpec, e canbusreg.Evidence) canbusreg.LINK
 }
 
 func (i *instance) evaluatePCS(e canbusreg.Evidence) (map[string]roweval.Evaluation, roweval.Reason, error) {
+	return i.evaluatePCSNamed(e, nil)
+}
+
+func (i *instance) evaluatePCSNamed(e canbusreg.Evidence, names conditionNames) (map[string]roweval.Evaluation, roweval.Reason, error) {
 	if i.config.Options.PCS == nil {
 		return nil, "", errors.New("options: pcs is required")
 	}
@@ -321,13 +342,13 @@ func (i *instance) evaluatePCS(e canbusreg.Evidence) (map[string]roweval.Evaluat
 	in := pcsInput(sel, e, ctx)
 	frame := e.Frame.ID()
 	if frame.Extended() {
-		return i.evaluatePCSExtended(sel, in, e)
+		return i.evaluatePCSExtended(sel, in, e, names)
 	}
 	switch frame.Value() {
 	case 0x311, 0x313, 0x314:
 		return i.evaluatePCSBasic(sel, in, e)
 	case 0x312:
-		return i.evaluatePCSSummary(sel, in, e)
+		return i.evaluatePCSSummary(sel, in, e, names)
 	case 0x315, 0x316, 0x317, 0x318:
 		// Positions 5 to 8 read Count as the cell count. The standard input's
 		// Count is the sensor count, so the gauge input takes the cell assertion.
@@ -335,12 +356,13 @@ func (i *instance) evaluatePCS(e canbusreg.Evidence) (map[string]roweval.Evaluat
 		gauge.Count = uint16(ctx.Cells.Count)
 		gauge.CountValid = ctx.Cells.CountValid
 		res, reason, err := pcs.EvaluateGauge(sel, gauge)
+		names.add(res.Names, "")
 		return res.Rows, reason, err
 	case 0x319, 0x322, 0x330:
 		res, reason, err := pcs.EvaluateExtrema(sel, in)
 		return res.Rows, reason, err
 	case 0x320, 0x321, 0x323, 0x324, 0x325:
-		return i.evaluatePCSIdentity(sel, identityInput(in, ctx), e)
+		return i.evaluatePCSIdentity(sel, identityInput(in, ctx), e, names)
 	case 0x326, 0x327, 0x333, 0x334:
 		res, reason, err := pcs.EvaluateSlots(sel, slotInput(in, ctx))
 		return res.Rows, reason, err
@@ -367,7 +389,7 @@ func (i *instance) evaluatePCSBasic(sel canbusreg.Selection, in canbusreg.PCSSta
 // evaluatePCSSummary keeps the summary word and evaluates the summary bits.
 // The word rows come from the standard table. The bit members, including
 // growatt.bms.pcs.standard.312.A/0, come only from EvaluateSummaryBits.
-func (i *instance) evaluatePCSSummary(sel canbusreg.Selection, in canbusreg.PCSStandardPCSInput, e canbusreg.Evidence) (map[string]roweval.Evaluation, roweval.Reason, error) {
+func (i *instance) evaluatePCSSummary(sel canbusreg.Selection, in canbusreg.PCSStandardPCSInput, e canbusreg.Evidence, names conditionNames) (map[string]roweval.Evaluation, roweval.Reason, error) {
 	rows, reason, err := i.evaluatePCSBasic(sel, in, e)
 	if err != nil || reason != "" {
 		return rows, reason, err
@@ -376,12 +398,13 @@ func (i *instance) evaluatePCSSummary(sel canbusreg.Selection, in canbusreg.PCSS
 	if err != nil || bitReason != "" {
 		return rows, bitReason, err
 	}
+	names.add(bits.Names, "")
 	return mergeCandidates(rows, bits.Rows), "", nil
 }
 
 // evaluatePCSIdentity keeps the identity rows. Frame 0x323 also carries the
 // summary bits. A bit rejection leaves those identity rows and an empty reason.
-func (i *instance) evaluatePCSIdentity(sel canbusreg.Selection, in canbusreg.PCSIdentityPCSInput, e canbusreg.Evidence) (map[string]roweval.Evaluation, roweval.Reason, error) {
+func (i *instance) evaluatePCSIdentity(sel canbusreg.Selection, in canbusreg.PCSIdentityPCSInput, e canbusreg.Evidence, names conditionNames) (map[string]roweval.Evaluation, roweval.Reason, error) {
 	res, reason, err := pcs.EvaluateIdentity(sel, in)
 	if err != nil || reason != "" || e.Frame.ID().Value() != 0x323 {
 		return res.Rows, reason, err
@@ -393,10 +416,15 @@ func (i *instance) evaluatePCSIdentity(sel canbusreg.Selection, in canbusreg.PCS
 	if bitReason != "" {
 		return res.Rows, "", nil
 	}
+	names.add(bits.Names, "")
 	return mergeCandidates(res.Rows, bits.Rows), "", nil
 }
 
 func (i *instance) evaluateLINK(e canbusreg.Evidence) (map[string]roweval.Evaluation, roweval.Reason, error) {
+	return i.evaluateLINKNamed(e, nil)
+}
+
+func (i *instance) evaluateLINKNamed(e canbusreg.Evidence, names conditionNames) (map[string]roweval.Evaluation, roweval.Reason, error) {
 	if !i.ownsRecord(e) {
 		return nil, "", nil
 	}
@@ -424,6 +452,7 @@ func (i *instance) evaluateLINK(e canbusreg.Evidence) (map[string]roweval.Evalua
 	in := linkContext(entry.Selection.SelectionSpecValue(), e)
 	in.FieldAge = ctx.FieldAge
 	res, reason, err := linkObservation(entry, in, ctx)
+	names.add(res.Names, fmt.Sprintf(".%02X", entry.Source))
 	if err != nil || reason != "" {
 		return qualifySource(res.Rows, entry.Source), reason, err
 	}

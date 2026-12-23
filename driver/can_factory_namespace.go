@@ -55,9 +55,12 @@ type nsRow struct {
 	value                    *string
 	unit, validity, received string
 	seen                     bool
+	// name is the decoder's condition name of value, empty where there is none.
+	name string
 }
 type readingBody struct {
 	Value      *string `json:"value,omitempty"`
+	Name       string  `json:"name,omitempty"`
 	Unit       string  `json:"unit,omitempty"`
 	Validity   string  `json:"validity"`
 	ReceivedAt string  `json:"received_at,omitempty"`
@@ -201,7 +204,18 @@ func (i *instance) observeNamespace(e canbusreg.Evidence) {
 	if !registered {
 		return
 	}
-	ev, reason, err := i.profileEvaluation(e)
+	names := conditionNames{}
+	var (
+		ev     map[string]roweval.Evaluation
+		reason roweval.Reason
+		err    error
+	)
+	switch i.config.Options.Profile {
+	case ProfilePCS, ProfileLINK:
+		ev, reason, err = i.projectNamedEvaluation(e, names)
+	default:
+		ev, reason, err = i.profileEvaluation(e)
+	}
 	admitted := i.greeReceiveAdmitted(e)
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -218,7 +232,9 @@ func (i *instance) observeNamespace(e canbusreg.Evidence) {
 			if one.Native == nil {
 				continue
 			}
-			b.rows[id] = keepKnown(b.rows[id], rowFrom(one.Native, e.Monotonic), one.Native.Reason != "")
+			row := rowFrom(one.Native, e.Monotonic)
+			row.name = names[id]
+			b.rows[id] = keepKnown(b.rows[id], row, one.Native.Reason != "")
 		}
 	}
 	b.status = status
@@ -793,7 +809,7 @@ func (b *nsBook) rowPayload(local string, stale bool) ([]byte, error) {
 	if stale && row.seen {
 		validity = "stale"
 	}
-	return json.Marshal(readingBody{Value: row.value, Unit: row.unit, Validity: validity, ReceivedAt: row.received})
+	return json.Marshal(readingBody{Value: row.value, Name: row.name, Unit: row.unit, Validity: validity, ReceivedAt: row.received})
 }
 func (b *nsBook) rawPayload(local string) ([]byte, error) {
 	field := strings.TrimPrefix(local, "raw.")

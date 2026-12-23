@@ -271,10 +271,22 @@ func diagnosticHook(index bool) roweval.RowHook {
 		}
 		out := v
 		q := *v.Quantity
-		q.Number = semreg.Decimal{Coefficient: strconv.FormatUint(n, 10)}
+		q.Number = indexDecimal(n)
 		out.Quantity = &q
 		return roweval.DerivedValue{Value: out}, ""
 	}
+}
+
+// indexDecimal is the canonical decimal of an index: a coefficient ends in no
+// zero digit, so trailing zeros move into the exponent, as in 20 = 2e1.
+func indexDecimal(n uint64) semreg.Decimal {
+	d := semreg.Decimal{}
+	for n != 0 && n%10 == 0 {
+		n /= 10
+		d.Exponent10++
+	}
+	d.Coefficient = strconv.FormatUint(n, 10)
+	return d
 }
 
 // DiagnosticsTable returns the native rows of the fault bitmaps, the selected
@@ -373,6 +385,8 @@ func EvaluateDiagnostics(s canbusreg.Selection, in canbusreg.LINKInput) (Result,
 	specs := diagnosticSpecs()
 	res.Rows = make(map[string]roweval.Evaluation)
 	res.Grades = make(map[string]string)
+	res.Names = make(map[string]string)
+	names := fieldNames(s, in, family)
 	hooks := table.Hooks
 	for i, row := range table.Native {
 		spec := specs[i]
@@ -408,7 +422,35 @@ func EvaluateDiagnostics(s canbusreg.Selection, in canbusreg.LINKInput) (Result,
 		}
 		res.Rows[spec.id] = ev
 		res.Grades[spec.id] = spec.grade
+		if name := names[spec.row.field]; name != "" && ev.Native.Value != nil {
+			res.Names[spec.id] = name
+		}
 		res.Status = "accepted"
 	}
 	return res, "", nil
+}
+
+// fieldNames returns the decoder's condition name of each fault bit and each
+// selected code of one observation, keyed by field. A field the decoder gives no
+// name has no entry.
+func fieldNames(s canbusreg.Selection, in canbusreg.LINKInput, family uint16) map[string]string {
+	names := make(map[string]string)
+	if family != frameSelected {
+		for field, f := range canbusreg.DecodeLINKDiagnostics(s, in).Fields {
+			if strings.HasPrefix(field, "current_fault_") && f.Meaning != "" {
+				names[field] = f.Meaning
+			}
+		}
+		return names
+	}
+	for j, field := range []string{"selected_a", "selected_b"} {
+		index, ok := canbusreg.DecodeDTC(s, in, 2*j).Fields["numeric_index"]
+		if !ok {
+			continue
+		}
+		if name := canbusreg.LabelCondition(s, index).Meaning; name != "" {
+			names[field], names[field+"_index"] = name, name
+		}
+	}
+	return names
 }

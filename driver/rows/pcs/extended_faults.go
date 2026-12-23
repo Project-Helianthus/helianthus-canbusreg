@@ -2,6 +2,7 @@ package pcs
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/Project-Helianthus/helianthus-canbus"
 	"github.com/Project-Helianthus/helianthus-canbusreg"
@@ -20,10 +21,11 @@ import (
 // folds it, so it has no row of its own. The kinds 0x1910 to 0x1914 folded onto
 // 0x1900 to 0x1904 belong to the rows of those frames.
 //
-// A fault bit carries no condition label here: the label is the decoder's
-// dictionary. Under the selections the extended flavor admits the decoder names
-// no bit, so every bit row is raw evidence; the row follows the dictionary the
-// selection carries, through EncodeDTC, as the decoder does.
+// A fault bit row holds no condition label: the label is the decoder's
+// dictionary, and a result carries the name the decoder gives the bit. Under the
+// selections the extended flavor admits the decoder names no bit, so every bit
+// row is raw evidence; the row follows the dictionary the selection carries,
+// through EncodeDTC, as the decoder does.
 
 const (
 	extendedFaultRowPrefix = "growatt.bms.pcs.extended19."
@@ -235,6 +237,9 @@ type ExtendedFaultResult struct {
 	Attribution Attribution
 	Rows        map[string]roweval.Evaluation
 	Grades      map[string]string
+	// Names is the decoder's condition name of each fault bit value that has
+	// one, keyed by row identifier.
+	Names map[string]string
 }
 
 // EvaluateExtendedFaults evaluates the native rows of one extended observation
@@ -264,6 +269,7 @@ func EvaluateExtendedFaults(s canbusreg.Selection, in canbusreg.LINKInput) (Exte
 	}
 	res.Rows = make(map[string]roweval.Evaluation)
 	res.Grades = make(map[string]string)
+	res.Names = make(map[string]string)
 	for _, row := range table.Native {
 		if row.At.Identifier != kind<<16 {
 			continue
@@ -283,6 +289,9 @@ func EvaluateExtendedFaults(s canbusreg.Selection, in canbusreg.LINKInput) (Exte
 			if ev.Native.Reason != "" {
 				ev.Native.Value = nil
 				ev.Native.Unit = ""
+			}
+			if name := decoded.Fields[sp.field].Meaning; name != "" && ev.Native.Value != nil && strings.HasPrefix(sp.field, "current_fault_bit_") {
+				res.Names[row.ID] = name
 			}
 			rawRow := sp.raw
 			if sp.acceptedWhen != "" {

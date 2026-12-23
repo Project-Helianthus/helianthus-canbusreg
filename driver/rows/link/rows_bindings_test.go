@@ -263,9 +263,9 @@ func TestEveryBindingNamesOneBankAndBothBanksAreBound(t *testing.T) {
 	}
 }
 
-func TestPortVoltageSocStatusLimitCodesAndRemainingCapacityStayNative(t *testing.T) {
+func TestPortVoltageSocStatusLimitAndLayoutBCycleWordsStayNative(t *testing.T) {
 	for _, id := range []string{rowPrefix + "port_voltage", rowPrefix + "soc_status", rowPrefix + "discharge_limit", rowPrefix + "charge_limit",
-		rowPrefix + "1806.mean", rowPrefix + "remaining_capacity", rowPrefix + "temperature_maximum", rowPrefix + "temperature_minimum"} {
+		rowPrefix + "1806.mean", rowPrefix + "cycles", rowPrefix + "temperature_maximum", rowPrefix + "temperature_minimum"} {
 		for _, b := range Bindings() {
 			if b.NativeID == id {
 				t.Errorf("%s is bound to %s", id, b.Read.Fact.ID)
@@ -274,7 +274,7 @@ func TestPortVoltageSocStatusLimitCodesAndRemainingCapacityStayNative(t *testing
 	}
 	for _, b := range Bindings() {
 		switch b.Read.Fact.ID {
-		case "storage.capacity.discharge", "storage.state.soh", "storage.temperature.cell", "storage.limit.charge_current", "storage.limit.discharge_current":
+		case "storage.capacity.charge", "storage.capacity.discharge", "storage.state.soh", "storage.temperature.cell", "storage.limit.charge_current", "storage.limit.discharge_current":
 			t.Errorf("%s gives %s", b.NativeID, b.Read.Fact.ID)
 		}
 	}

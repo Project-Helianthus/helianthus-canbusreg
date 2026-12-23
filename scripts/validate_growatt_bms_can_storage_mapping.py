@@ -44,31 +44,175 @@ CONVERSION_RULE = {
 CANONICAL = {native: canonical for (native, canonical) in UNIT_CONVERSION}
 SELECTORS = {
     "v1_04": "growatt.bms.low_voltage.can.v1_04",
+    "v1_08": "growatt.bms.low_voltage.can.v1_08",
+    "common": "growatt.bms.low_voltage.can.common_projection.v1",
     "pcs_standard": "growatt.bms.low_voltage.can.pcs.standard",
     "pcs_extended": "growatt.bms.low_voltage.can.pcs.extended",
     "pcs_gauge": "growatt.bms.low_voltage.can.pcs.gauge",
     "pcs_parallel": "growatt.bms.low_voltage.can.pcs.parallel",
     "link": "growatt.bms.low_voltage.can.link",
+    "monitor": "growatt.bms.low_voltage.can.addressed_monitor.v1",
 }
 MEASUREMENT_POINTS = {
     "storage.pack.voltage": "pack_terminals",
     "storage.pack.current": "pack_terminals",
+    "storage.limit.charge_current": "pack_terminals",
+    "storage.limit.discharge_current": "pack_terminals",
+    "storage.capacity.remaining": "pack_as_a_whole",
+    "storage.capacity.full_charge": "pack_as_a_whole",
     "storage.state.soc": "pack_as_a_whole",
     "storage.state.soh": "pack_as_a_whole",
-    "storage.state.cycle_count": "pack_as_a_whole",
     "storage.temperature.pack": "pack_as_a_whole",
-    "storage.temperature.cell": "cell_as_reported",
+    "storage.state.cycle_count": "pack_as_a_whole",
+    "storage.status.charge_direction": "pack_as_a_whole",
     "storage.cell.voltage_maximum": "cell_extremum",
     "storage.cell.voltage_minimum": "cell_extremum",
 }
-PACKAGE_E = (
-    {"concern": "voltage_limit", "element": "storage.limit.charge_voltage", "dimension": "interface"},
-    {"concern": "current_limit", "element": "storage.limit.charge_current", "dimension": "interface"},
-    {"concern": "current_limit", "element": "storage.limit.discharge_current", "dimension": "interface"},
-    {"concern": "per_cell_voltage", "element": "storage.measurement.cell_voltage", "dimension": "cell"},
-    {"concern": "chemistry", "element": "storage.attribute.chemistry", "dimension": "pack"},
-    {"concern": "insulation_resistance", "element": "storage.measurement.insulation_resistance", "dimension": "pack"},
+CHARGE_DIRECTION = "storage.status.charge_direction"
+CELL_EXTREMA = ("storage.cell.voltage_maximum", "storage.cell.voltage_minimum")
+CUMULATIVE_CHARGE = "storage.capacity.charge"
+# The native code of each source of the charge direction. A code without a
+# symbol states no direction.
+CROSSWALKS = {
+    "operating_state": (
+        "operating_state_code_to_charge_direction",
+        {"0": "starting", "1": None, "2": "charging", "3": "discharging"},
+    ),
+    "work_mode": (
+        "work_mode_code_to_charge_direction",
+        {"0": None, "1": "discharging", "2": "charging"},
+    ),
+}
+# Each pack fact of these elements and the profiles that state it.
+STATED_PACK_FACTS = {
+    "storage.limit.charge_current": ("v1_04", "v1_08", "common", "monitor"),
+    "storage.limit.discharge_current": ("v1_04", "v1_08", "common", "monitor"),
+    "storage.capacity.remaining": ("v1_04", "v1_08", "pcs_standard", "pcs_extended", "link", "monitor"),
+    "storage.capacity.full_charge": (
+        "v1_04", "v1_08", "pcs_standard", "pcs_extended", "pcs_gauge", "link", "monitor",
+    ),
+    "storage.state.cycle_count": (
+        "v1_04", "v1_08", "pcs_standard", "pcs_extended", "pcs_gauge", "pcs_parallel", "link", "monitor",
+    ),
+    "storage.status.charge_direction": ("v1_04", "v1_08", "monitor"),
+}
+LINK_FULL_CAPACITY_SOURCES = ("capacity", "full_charge_capacity")
+# The cell extrema whose frame states a cell index, with the index position.
+CELL_INDEX = {
+    ("v1_04", "maximum_cell_voltage"): "B5",
+    ("v1_04", "minimum_cell_voltage"): "B6",
+    ("v1_08", "maximum_cell_voltage"): "B5",
+    ("v1_08", "minimum_cell_voltage"): "B6",
+    ("pcs_standard", "maximum_cell_voltage"): "B5",
+    ("pcs_standard", "minimum_cell_voltage"): "B6",
+    ("pcs_standard", "slot_maximum_cell_voltage"): "B5",
+    ("pcs_standard", "slot_minimum_cell_voltage"): "B6",
+    ("pcs_extended", "maximum_cell_voltage"): "B0-B1",
+    ("pcs_extended", "minimum_cell_voltage"): "B4-B5",
+    ("pcs_parallel", "maximum_cell_voltage"): "B0",
+    ("pcs_parallel", "minimum_cell_voltage"): "B4",
+    ("pcs_parallel", "slot_maximum_cell_voltage"): "B5",
+    ("pcs_parallel", "slot_minimum_cell_voltage"): "B6",
+    ("link", "minimum_cell_voltage"): "B3",
+    ("monitor", "maximum_cell_voltage"): "B4-B5",
+    ("monitor", "minimum_cell_voltage"): "B6-B7",
+}
+# profile, element, the source that supplies the fact, the sources ranked below
+# it, the sources of the same value that stay native
+PRECEDENCE = (
+    ("pcs_gauge", "storage.capacity.full_charge", "full_charge_capacity", (), ("full_charge_capacity_estimate",)),
+    ("link", "storage.capacity.full_charge", "capacity", ("full_charge_capacity",), ()),
+    ("link", "storage.state.soc", "fine_state_of_charge", ("whole_state_of_charge",), ()),
+    ("link", "storage.temperature.pack", "fine_average_temperature", ("average_temperature",), ()),
 )
+# The unit of each mapped quantity and the symbols of each mapped symbol fact.
+ELEMENT_UNITS = {
+    "storage.pack.voltage": "unit.volt",
+    "storage.pack.current": "unit.ampere",
+    "storage.limit.charge_current": "unit.ampere",
+    "storage.limit.discharge_current": "unit.ampere",
+    "storage.capacity.remaining": "unit.ampere_hour",
+    "storage.capacity.full_charge": "unit.ampere_hour",
+    "storage.state.soc": "unit.ratio",
+    "storage.state.soh": "unit.ratio",
+    "storage.temperature.pack": "unit.kelvin",
+    "storage.temperature.cell": "unit.kelvin",
+    "storage.state.cycle_count": "unit.one",
+    "storage.cell.voltage_maximum": "unit.volt",
+    "storage.cell.voltage_minimum": "unit.volt",
+}
+ELEMENT_SYMBOLS = {CHARGE_DIRECTION: {"charging", "discharging", "idle", "starting"}}
+# Why the CAN driver of this repository publishes no fact from a mapped row.
+UNPUBLISHED_REASONS = {
+    "no_cell_resource_configured": "The driver configures no cell resource, so the cell value stays among the native members.",
+    "no_binding_for_this_source": "No row table binds an element to this source; the value stays among the native members.",
+    "driver_does_not_evaluate_this_frame": "A row table binds this value and the driver does not evaluate the frame.",
+}
+CELL_SOURCES = ("maximum_cell_voltage", "minimum_cell_voltage")
+SLOT_SOURCES = ("slot_voltage", "slot_current", "slot_maximum_cell_voltage", "slot_minimum_cell_voltage")
+# profile, reason, the mapped sources the driver publishes no fact from
+UNPUBLISHED = (
+    ("v1_04", "no_cell_resource_configured", CELL_SOURCES),
+    ("v1_08", "no_cell_resource_configured", CELL_SOURCES),
+    ("pcs_standard", "no_binding_for_this_source",
+     ("remaining_capacity", "full_charge_capacity", "cycle_count", *CELL_SOURCES, *SLOT_SOURCES)),
+    ("pcs_extended", "no_binding_for_this_source",
+     ("full_charge_capacity", "remaining_capacity", "cycle_count", *CELL_SOURCES, "state_of_health")),
+    ("pcs_gauge", "no_binding_for_this_source", ("full_charge_capacity", "fine_cycle_count")),
+    ("pcs_parallel", "driver_does_not_evaluate_this_frame", ("summary_current", "state_of_charge")),
+    ("pcs_parallel", "no_binding_for_this_source", ("cycle_count", *CELL_SOURCES, *SLOT_SOURCES)),
+    ("link", "no_binding_for_this_source", ("minimum_cell_voltage",)),
+    ("monitor", "no_cell_resource_configured", CELL_SOURCES),
+)
+# Why a value stays native.
+REASONS = {
+    "no_charge_voltage_limit_element": "The storage pack has no charge voltage limit element.",
+    "no_per_cell_voltage_element": "The storage pack has no element for the voltage of each cell; it has the highest and the lowest.",
+    "no_insulation_resistance_element": "The storage pack has no insulation resistance element.",
+    "no_storage_element_for_enable_or_force_charge": "No storage element states a charge enable, a discharge enable or a force-charge request.",
+    "no_storage_element_for_date_and_time": "No storage element states the date and time of the device.",
+    "no_storage_element_for_derating": "No storage element states why the device limits its power.",
+    "limit_scale_not_stated": "The profile states no scale for the limit word or code.",
+    "limit_quantity_unassigned": "The profile does not assign a quantity to the word.",
+    "unit_not_stated": "The profile states a scale and no unit.",
+    "capacity_unit_unassigned": "The profile states no unit for the word.",
+    "capacity_field_is_not_stated_as_full_capacity": "The profile does not call this capacity the full capacity.",
+    "full_capacity_is_supplied_by_0x316": "A second statement of the full capacity; the 0x316 word supplies the fact.",
+    "integer_byte_order_not_stated": "The document does not state the byte order of the counter.",
+    "accumulator_is_not_ampere_hour": "The accumulator has no conversion to a charge.",
+    "multiplexer_selects_the_quantity": "A multiplexer selects which voltage the word holds.",
+    "spread_is_not_a_cell_voltage": "A spread is not the voltage of a cell.",
+    "mean_is_not_a_cell_or_an_extremum": "A mean is neither one cell nor the highest or lowest cell.",
+    "sum_is_not_one_cell_voltage": "A sum of cells is not the voltage of one cell.",
+    "output_port_is_not_pack_voltage": "The output-port voltage is not the pack voltage.",
+    "port_voltage_is_not_pack_voltage": "The port voltage is not the pack voltage.",
+    "frame_states_no_index_for_the_maximum_cell": "The frame gives no cell number for the highest voltage.",
+    "cell_index_is_local_to_a_reported_location": "The cell number is local to a reported stack location, not to the pack.",
+    "no_cell_number_for_this_temperature": "The frame gives no cell number for this temperature.",
+    "temperature_position_is_not_a_cell_number": "The position is a sensor, a channel or is not stated to be a cell.",
+    "gate_declares_no_cell_temperature": "The frame numbers the cell; this gate publishes the voltage extrema on cells and no cell temperature.",
+    "extreme_cell_state_of_charge_is_not_the_pack": "The highest or lowest state of charge is not that of the pack.",
+    "chemistry_codes_not_stated": "The profile does not state which chemistry each code means.",
+    "chemistry_codes_name_no_single_battery_type": "The ternary code does not say which battery type symbol applies, so this gate declares no crosswalk.",
+    "no_revision_selected_to_define_the_bits": "The common projection selects no revision, so the bits have no names.",
+    "revisions_define_the_status_bits_differently": "V1.04 and V1.08 define bits 10 and 11 of the status word differently.",
+    "revisions_define_the_temperature_differently": "V1.04 gives a highest cell temperature and V1.08 an average temperature here.",
+    "status_hints_state_no_charge_direction": "The status bits name no charge or discharge state.",
+    "no_condition_class_stated_for_the_bits": "The profile states no alarm, protection or warning class that the gate can use.",
+}
+# A reason that says the pack lacks an element names that element.
+ABSENT_ELEMENTS = {
+    "no_charge_voltage_limit_element": "storage.limit.charge_voltage",
+    "no_per_cell_voltage_element": "storage.measurement.cell_voltage",
+    "no_insulation_resistance_element": "storage.measurement.insulation_resistance",
+}
+CELL_RESOURCE = {
+    "kind": "resource.battery_cell",
+    "parent_kind": "resource.battery_pack",
+    "slot": "cell-<index>",
+    "index": "as_carried_by_the_frame",
+    "scope": "index_local_to_the_pack_that_states_the_frame",
+}
 FORBIDDEN = ["interface", "profile", "vendor", "version"]
 IDENTITY = {
     "asset_id": {
@@ -93,7 +237,13 @@ IDENTITY = {
         "stable_inputs": ["asset_id", "source_id", "profile"],
     },
     "resources": {
-        "pack": {"dimension": "storage.dimension.pack", "source": "gateway_allocated_resource_id", "required": True}
+        "pack": {"dimension": "storage.dimension.pack", "source": "gateway_allocated_resource_id", "required": True},
+        "cell": {
+            "dimension": "storage.dimension.cell",
+            "source": "gateway_allocated_resource_id",
+            "required": False,
+            "required_for": "cell_extrema",
+        },
     },
 }
 NATIVE = {
@@ -117,12 +267,12 @@ LIFECYCLE = {
 UNSUPPORTED = [
     "repeated_pack_identity",
     "pack_module_cell_string_topology",
-    "charge_discharge_limits",
 ]
 UNSTATED_BY = {
     "storage.relation.battery_pack": "unsupported:repeated_pack_identity",
+    "storage.relation.interface_supply": "configuration:electrical_supply_sign_reference_not_stated_by_this_gate",
     "storage.relation.module_cell": "unsupported:pack_module_cell_string_topology",
-    "storage.relation.pack_interface": "unsupported:charge_discharge_limits",
+    "storage.relation.pack_interface": "configuration:no_storage_interface_published_by_this_gate",
     "storage.relation.pack_module": "unsupported:pack_module_cell_string_topology",
     "storage.relation.pack_string": "unsupported:pack_module_cell_string_topology",
     "storage.relation.system_battery": "configuration:no_storage_system_declared_by_this_gate",
@@ -140,6 +290,18 @@ GRAPH = {
             "future_native_token:none_until_the_native_owner_documents_a_stable_pack_token",
             "native_owner_token_stability:unknown_until_the_native_owner_states_it",
             "identification_scheme:none_listed_for_family",
+        ],
+    }, {
+        "kind": "resource.battery_cell",
+        "anchor_class": "component",
+        "anchor_basis": "native_slot",
+        "anchor_source": "native_position",
+        "identification_scheme": "none_listed",
+        "parent_kind": "resource.battery_pack",
+        "evidence": [
+            "catalog_subject:storage.dimension.cell",
+            "slot:cell-<index>",
+            "index:as_carried_by_the_frame",
         ],
     }],
     "relations": [],
@@ -170,100 +332,330 @@ GRAPH = {
         },
     ],
 }
-# profile, source, frame, native unit, element, dimension, qualifiers, disposition, grade, package E concern, reason
+# profile, source, frame, native unit, element, dimension, qualifiers, disposition, grade, reason
 ROWS = (
-    ("v1_04", "charge_voltage_limit", "0x311", "V", "storage.limit.charge_voltage", "interface", "", "waiting", "Proven", "voltage_limit", None),
-    ("v1_04", "charge_current_limit", "0x311", "A", "storage.limit.charge_current", "interface", "", "waiting", "Proven", "current_limit", None),
-    ("v1_04", "discharge_current_limit", "0x311", "A", "storage.limit.discharge_current", "interface", "", "waiting", "Proven", "current_limit", None),
-    ("v1_04", "pack_voltage", "0x313", "V", "storage.pack.voltage", "pack", "", "mapped", "Proven", None, None),
-    ("v1_04", "pack_current", "0x313", "A", "storage.pack.current", "pack", "", "mapped", "Proven", None, None),
-    ("v1_04", "maximum_cell_temperature", "0x313", "degC", "storage.temperature.cell", "cell", "", "mapped", "Hypothesis", None, None),
-    ("v1_04", "state_of_charge", "0x313", "%", "storage.state.soc", "pack", "", "mapped", "Proven", None, None),
-    ("v1_04", "state_of_health", "0x313", "%", "storage.state.soh", "pack", "", "mapped", "Proven", None, None),
-    ("v1_04", "remaining_capacity", "0x314", "Ah", None, "pack", "", "not_admitted", "Proven", None, "ampere_hour_estimate_is_not_a_pack_element"),
-    ("v1_04", "full_charge_capacity", "0x314", "Ah", None, "pack", "", "not_admitted", "Proven", None, "ampere_hour_estimate_is_not_a_pack_element"),
-    ("v1_04", "cell_voltage_spread", "0x314", "mV", None, "cell", "", "not_admitted", "Proven", None, "spread_is_not_a_cell_voltage"),
-    ("v1_04", "cycle_count", "0x314", "cycles", "storage.state.cycle_count", "pack", "", "mapped", "Proven", None, None),
-    ("v1_04", "cell_voltage", "0x315", "mV", "storage.measurement.cell_voltage", "cell", "slot:cell_index", "waiting", "Proven", "per_cell_voltage", None),
-    ("v1_04", "maximum_cell_voltage", "0x319", "mV", "storage.cell.voltage_maximum", "cell", "", "mapped", "Proven", None, None),
-    ("v1_04", "minimum_cell_voltage", "0x319", "mV", "storage.cell.voltage_minimum", "cell", "", "mapped", "Proven", None, None),
-    ("v1_04", "chemistry", "0x319", "code", "storage.attribute.chemistry", "pack", "", "waiting", "Proven", "chemistry", None),
-    ("pcs_standard", "charge_voltage_limit", "0x311", "V", "storage.limit.charge_voltage", "interface", "", "waiting", "Proven", "voltage_limit", None),
-    ("pcs_standard", "charge_current_limit", "0x311", "A", "storage.limit.charge_current", "interface", "", "waiting", "Hypothesis", "current_limit", None),
-    ("pcs_standard", "discharge_current_limit", "0x311", "A", "storage.limit.discharge_current", "interface", "", "waiting", "Hypothesis", "current_limit", None),
-    ("pcs_standard", "pack_voltage", "0x313", "V", "storage.pack.voltage", "pack", "", "mapped", "Proven", None, None),
-    ("pcs_standard", "output_port_voltage", "0x313", "V", None, "pack", "", "not_admitted", "Proven", None, "output_port_is_not_pack_voltage"),
-    ("pcs_standard", "pack_current", "0x313", "A", "storage.pack.current", "pack", "", "mapped", "Proven", None, None),
-    ("pcs_standard", "reported_temperature", "0x313", "degC", "storage.temperature.cell", "cell", "", "mapped", "Hypothesis", None, None),
-    ("pcs_standard", "state_of_charge", "0x313", "%", "storage.state.soc", "pack", "", "mapped", "Proven", None, None),
-    ("pcs_standard", "state_of_health", "0x313", "%", "storage.state.soh", "pack", "", "mapped", "Proven", None, None),
-    ("pcs_standard", "remaining_capacity", "0x314", "Ah", None, "pack", "", "not_admitted", "Proven", None, "ampere_hour_estimate_is_not_a_pack_element"),
-    ("pcs_standard", "full_charge_capacity", "0x314", "Ah", None, "pack", "", "not_admitted", "Proven", None, "ampere_hour_estimate_is_not_a_pack_element"),
-    ("pcs_standard", "cell_voltage_spread", "0x314", "mV", None, "cell", "", "not_admitted", "Proven", None, "spread_is_not_a_cell_voltage"),
-    ("pcs_standard", "cycle_count", "0x314", "cycles", "storage.state.cycle_count", "pack", "", "mapped", "Proven", None, None),
-    ("pcs_standard", "maximum_cell_voltage", "0x319", "mV", "storage.cell.voltage_maximum", "cell", "", "mapped", "Proven", None, None),
-    ("pcs_standard", "minimum_cell_voltage", "0x319", "mV", "storage.cell.voltage_minimum", "cell", "", "mapped", "Proven", None, None),
-    ("pcs_standard", "temperature_maximum", "0x322", "degC", "storage.temperature.cell", "cell", "", "mapped", "Hypothesis", None, None),
-    ("pcs_standard", "temperature_minimum", "0x322", "degC", "storage.temperature.cell", "cell", "", "mapped", "Hypothesis", None, None),
-    ("pcs_extended", "pack_voltage", "0x1902", "V", "storage.pack.voltage", "pack", "slot:stack_address", "mapped", "Proven", None, None),
-    ("pcs_extended", "port_voltage", "0x1902", "V", None, "pack", "slot:stack_address", "not_admitted", "Proven", None, "port_voltage_is_not_pack_voltage"),
-    ("pcs_extended", "pack_current", "0x1902", "A", "storage.pack.current", "pack", "slot:stack_address", "mapped", "Proven", None, None),
-    ("pcs_extended", "state_of_charge", "0x1902", "%", "storage.state.soc", "pack", "slot:stack_address", "mapped", "Proven", None, None),
-    ("pcs_extended", "limit_word_0", "0x1903", "unassigned", None, "interface", "slot:stack_address", "not_admitted", "Unknown", None, "limit_quantity_unassigned"),
-    ("pcs_extended", "limit_word_1", "0x1903", "unassigned", None, "interface", "slot:stack_address", "not_admitted", "Unknown", None, "limit_quantity_unassigned"),
-    ("pcs_extended", "full_charge_capacity", "0x1904", "Ah", None, "pack", "slot:stack_address", "not_admitted", "Proven", None, "ampere_hour_estimate_is_not_a_pack_element"),
-    ("pcs_extended", "remaining_capacity", "0x1904", "Ah", None, "pack", "slot:stack_address", "not_admitted", "Proven", None, "ampere_hour_estimate_is_not_a_pack_element"),
-    ("pcs_extended", "cycle_count", "0x1904", "cycles", "storage.state.cycle_count", "pack", "slot:stack_address", "mapped", "Proven", None, None),
-    ("pcs_extended", "maximum_cell_voltage", "0x1905", "mV", "storage.cell.voltage_maximum", "cell", "slot:stack_address", "mapped", "Proven", None, None),
-    ("pcs_extended", "minimum_cell_voltage", "0x1905", "mV", "storage.cell.voltage_minimum", "cell", "slot:stack_address", "mapped", "Proven", None, None),
-    ("pcs_extended", "temperature_maximum", "0x1906", "degC", "storage.temperature.cell", "cell", "slot:stack_address", "mapped", "Hypothesis", None, None),
-    ("pcs_extended", "temperature_minimum", "0x1906", "degC", "storage.temperature.cell", "cell", "slot:stack_address", "mapped", "Hypothesis", None, None),
-    ("pcs_extended", "state_of_health", "0x1906", "%", "storage.state.soh", "pack", "slot:stack_address", "mapped", "Hypothesis", None, None),
-    ("pcs_gauge", "full_charge_capacity", "0x316", "Ah", None, "pack", "", "not_admitted", "Proven", None, "ampere_hour_estimate_is_not_a_pack_element"),
-    ("pcs_gauge", "fine_cycle_count", "0x316", "cycles", "storage.state.cycle_count", "pack", "", "mapped", "Proven", None, None),
-    ("pcs_gauge", "cell_source_word", "0x315", "mV", "storage.measurement.cell_voltage", "cell", "slot:cell_index", "waiting", "Hypothesis", "per_cell_voltage", None),
-    ("pcs_gauge", "biased_accumulator", "0x316", "unassigned", None, "pack", "", "not_admitted", "Proven", None, "accumulator_is_not_ampere_hour"),
-    ("pcs_parallel", "summary_voltage", "0x61X", "unassigned", None, "pack", "bank:caller_resolved_bank", "not_admitted", "Unknown", None, "multiplexer_selects_the_quantity"),
-    ("pcs_parallel", "summary_current", "0x61X", "A", "storage.pack.current", "pack", "bank:caller_resolved_bank", "mapped", "Hypothesis", None, None),
-    ("pcs_parallel", "port_voltage", "0x61X", "V", None, "pack", "bank:caller_resolved_bank", "not_admitted", "Proven", None, "port_voltage_is_not_pack_voltage"),
-    ("pcs_parallel", "state_of_charge", "0x61X", "%", "storage.state.soc", "pack", "bank:caller_resolved_bank", "mapped", "Hypothesis", None, None),
-    ("pcs_parallel", "limit_word_0", "0x62X", "unassigned", None, "interface", "bank:caller_resolved_bank", "not_admitted", "Unknown", None, "limit_quantity_unassigned"),
-    ("pcs_parallel", "limit_word_1", "0x62X", "unassigned", None, "interface", "bank:caller_resolved_bank", "not_admitted", "Unknown", None, "limit_quantity_unassigned"),
-    ("pcs_parallel", "full_charge_capacity", "0x63X", "unassigned", None, "pack", "bank:caller_resolved_bank", "not_admitted", "Unknown", None, "capacity_unit_unassigned"),
-    ("pcs_parallel", "remaining_capacity", "0x63X", "unassigned", None, "pack", "bank:caller_resolved_bank", "not_admitted", "Unknown", None, "capacity_unit_unassigned"),
-    ("pcs_parallel", "cycle_count", "0x63X", "cycles", "storage.state.cycle_count", "pack", "bank:caller_resolved_bank", "mapped", "Unknown", None, None),
-    ("pcs_parallel", "maximum_cell_voltage", "0x64X", "mV", "storage.cell.voltage_maximum", "cell", "bank:caller_resolved_bank", "mapped", "Proven", None, None),
-    ("pcs_parallel", "minimum_cell_voltage", "0x64X", "mV", "storage.cell.voltage_minimum", "cell", "bank:caller_resolved_bank", "mapped", "Proven", None, None),
-    ("pcs_parallel", "temperature_maximum", "0x65X", "degC", "storage.temperature.cell", "cell", "bank:caller_resolved_bank", "mapped", "Hypothesis", None, None),
-    ("pcs_parallel", "temperature_minimum", "0x65X", "degC", "storage.temperature.cell", "cell", "bank:caller_resolved_bank", "mapped", "Hypothesis", None, None),
-    ("pcs_parallel", "cell_sum_voltage", "0x6DX", "V", None, "pack", "bank:caller_resolved_bank", "not_admitted", "Proven", None, "sum_is_not_one_cell_voltage"),
-    ("link", "module_voltage", "0x1805", "V", None, "module", "slot:module_source", "not_admitted", "Proven", None, "module_report_is_not_the_pack"),
-    ("link", "module_current", "0x1805", "A", None, "module", "slot:module_source", "not_admitted", "Proven", None, "module_report_is_not_the_pack"),
-    ("link", "port_voltage", "0x1805", "V", None, "module", "slot:module_source", "not_admitted", "Proven", None, "port_voltage_is_not_pack_voltage"),
-    ("link", "charge_limit", "0x1805", "unassigned", "storage.limit.charge_current", "interface", "slot:module_source", "waiting", "Unknown", "current_limit", None),
-    ("link", "discharge_limit", "0x1805", "unassigned", "storage.limit.discharge_current", "interface", "slot:module_source", "waiting", "Unknown", "current_limit", None),
-    ("link", "maximum_cell_voltage", "0x1806", "mV", "storage.cell.voltage_maximum", "cell", "slot:module_source", "mapped", "Proven", None, None),
-    ("link", "minimum_cell_voltage", "0x1806", "mV", "storage.cell.voltage_minimum", "cell", "slot:module_source", "mapped", "Proven", None, None),
-    ("link", "mean_cell_voltage", "0x1806", "mV", None, "cell", "slot:module_source", "not_admitted", "Proven", None, "mean_is_not_a_cell_or_an_extremum"),
-    ("link", "cell_voltage", "0x1810", "mV", "storage.measurement.cell_voltage", "cell", "slot:module_source+slot:cell_index", "waiting", "Proven", "per_cell_voltage", None),
-    ("link", "temperature_maximum", "0x1808", "degC", "storage.temperature.cell", "cell", "slot:module_source", "mapped", "Hypothesis", None, None),
-    ("link", "temperature_minimum", "0x1808", "degC", "storage.temperature.cell", "cell", "slot:module_source", "mapped", "Hypothesis", None, None),
-    ("link", "temperature_slot", "0x1830", "degC", "storage.temperature.cell", "cell", "slot:module_source+slot:sensor_index", "mapped", "Hypothesis", None, None),
-    ("link", "fine_state_of_charge", "0x1807", "%", None, "module", "slot:module_source", "not_admitted", "Hypothesis", None, "module_report_is_not_the_pack"),
-    ("link", "full_charge_capacity", "0x180B", "Ah", None, "pack", "slot:module_source", "not_admitted", "Proven", None, "ampere_hour_estimate_is_not_a_pack_element"),
-    ("link", "remaining_capacity", "0x180B", "Ah", None, "pack", "slot:module_source", "not_admitted", "Proven", None, "ampere_hour_estimate_is_not_a_pack_element"),
-    ("link", "fine_cycle_count", "0x180B", "cycles", None, "module", "slot:module_source", "not_admitted", "Proven", None, "module_report_is_not_the_pack"),
-    ("link", "fine_temperature_maximum", "0x1862", "degC", "storage.temperature.cell", "cell", "slot:module_source", "mapped", "Hypothesis", None, None),
-    ("link", "fine_temperature_minimum", "0x1862", "degC", "storage.temperature.cell", "cell", "slot:module_source", "mapped", "Hypothesis", None, None),
+    ("v1_04", "charge_voltage_limit", "0x311", "V", None, "interface", "", "not_admitted", "Proven", "no_charge_voltage_limit_element"),
+    ("v1_04", "charge_current_limit", "0x311", "A", "storage.limit.charge_current", "pack", "", "mapped", "Proven", None),
+    ("v1_04", "discharge_current_limit", "0x311", "A", "storage.limit.discharge_current", "pack", "", "mapped", "Proven", None),
+    ("v1_04", "operating_state", "0x311", "code", "storage.status.charge_direction", "pack", "", "mapped", "Proven", None),
+    ("v1_04", "pack_voltage", "0x313", "V", "storage.pack.voltage", "pack", "", "mapped", "Proven", None),
+    ("v1_04", "pack_current", "0x313", "A", "storage.pack.current", "pack", "", "mapped", "Proven", None),
+    ("v1_04", "maximum_cell_temperature", "0x313", "degC", None, "cell", "", "not_admitted", "Hypothesis", "no_cell_number_for_this_temperature"),
+    ("v1_04", "state_of_charge", "0x313", "%", "storage.state.soc", "pack", "", "mapped", "Proven", None),
+    ("v1_04", "state_of_health", "0x313", "%", "storage.state.soh", "pack", "", "mapped", "Proven", None),
+    ("v1_04", "remaining_capacity", "0x314", "Ah", "storage.capacity.remaining", "pack", "", "mapped", "Proven", None),
+    ("v1_04", "full_charge_capacity", "0x314", "Ah", "storage.capacity.full_charge", "pack", "", "mapped", "Proven", None),
+    ("v1_04", "cell_voltage_spread", "0x314", "mV", None, "cell", "", "not_admitted", "Proven", "spread_is_not_a_cell_voltage"),
+    ("v1_04", "cycle_count", "0x314", "cycles", "storage.state.cycle_count", "pack", "", "mapped", "Proven", None),
+    ("v1_04", "cell_voltage", "0x315", "mV", None, "cell", "slot:cell_index", "not_admitted", "Proven", "no_per_cell_voltage_element"),
+    ("v1_04", "maximum_cell_voltage", "0x319", "mV", "storage.cell.voltage_maximum", "cell", "", "mapped", "Proven", None),
+    ("v1_04", "minimum_cell_voltage", "0x319", "mV", "storage.cell.voltage_minimum", "cell", "", "mapped", "Proven", None),
+    ("v1_04", "chemistry", "0x319", "code", None, "pack", "", "not_admitted", "Proven", "chemistry_codes_not_stated"),
+    ("v1_04", "enable_and_force_charge_bits", "0x319", "flag", None, "pack", "", "not_admitted", "Proven", "no_storage_element_for_enable_or_force_charge"),
+    ("v1_04", "build_date_time", "0x320", "unassigned", None, "pack", "", "not_admitted", "Proven", "no_storage_element_for_date_and_time"),
+    ("v1_08", "charge_voltage_limit", "0x311", "V", None, "interface", "", "not_admitted", "Proven", "no_charge_voltage_limit_element"),
+    ("v1_08", "charge_current_limit", "0x311", "A", "storage.limit.charge_current", "pack", "", "mapped", "Proven", None),
+    ("v1_08", "discharge_current_limit", "0x311", "A", "storage.limit.discharge_current", "pack", "", "mapped", "Proven", None),
+    ("v1_08", "operating_state", "0x311", "code", "storage.status.charge_direction", "pack", "", "mapped", "Proven", None),
+    ("v1_08", "derating_reason", "0x312", "flag", None, "pack", "", "not_admitted", "Proven", "no_storage_element_for_derating"),
+    ("v1_08", "pack_voltage", "0x313", "V", "storage.pack.voltage", "pack", "", "mapped", "Proven", None),
+    ("v1_08", "pack_current", "0x313", "A", "storage.pack.current", "pack", "", "mapped", "Proven", None),
+    ("v1_08", "average_temperature", "0x313", "degC", "storage.temperature.pack", "pack", "", "mapped", "Proven", None),
+    ("v1_08", "state_of_charge", "0x313", "%", "storage.state.soc", "pack", "", "mapped", "Proven", None),
+    ("v1_08", "state_of_health", "0x313", "%", "storage.state.soh", "pack", "", "mapped", "Proven", None),
+    ("v1_08", "remaining_capacity", "0x314", "Ah", "storage.capacity.remaining", "pack", "", "mapped", "Proven", None),
+    ("v1_08", "full_charge_capacity", "0x314", "Ah", "storage.capacity.full_charge", "pack", "", "mapped", "Proven", None),
+    ("v1_08", "cell_voltage_spread", "0x314", "mV", None, "cell", "", "not_admitted", "Proven", "spread_is_not_a_cell_voltage"),
+    ("v1_08", "cycle_count", "0x314", "cycles", "storage.state.cycle_count", "pack", "", "mapped", "Proven", None),
+    ("v1_08", "cell_voltage", "0x315", "mV", None, "cell", "slot:cell_index", "not_admitted", "Proven", "no_per_cell_voltage_element"),
+    ("v1_08", "maximum_cell_voltage", "0x319", "mV", "storage.cell.voltage_maximum", "cell", "", "mapped", "Proven", None),
+    ("v1_08", "minimum_cell_voltage", "0x319", "mV", "storage.cell.voltage_minimum", "cell", "", "mapped", "Proven", None),
+    ("v1_08", "battery_type", "0x319", "code", None, "pack", "", "not_admitted", "Proven", "chemistry_codes_name_no_single_battery_type"),
+    ("v1_08", "enable_and_force_charge_bits", "0x319", "flag", None, "pack", "", "not_admitted", "Proven", "no_storage_element_for_enable_or_force_charge"),
+    ("v1_08", "highest_cell_temperature", "0x322", "degC", None, "cell", "", "not_admitted", "Proven", "gate_declares_no_cell_temperature"),
+    ("v1_08", "lowest_cell_temperature", "0x322", "degC", None, "cell", "", "not_admitted", "Proven", "gate_declares_no_cell_temperature"),
+    ("v1_08", "extreme_cell_states_of_charge", "0x322", "%", None, "cell", "", "not_admitted", "Proven", "extreme_cell_state_of_charge_is_not_the_pack"),
+    ("common", "charge_voltage_limit", "0x311", "V", None, "interface", "", "not_admitted", "Proven", "no_charge_voltage_limit_element"),
+    ("common", "charge_current_limit", "0x311", "A", "storage.limit.charge_current", "pack", "", "mapped", "Proven", None),
+    ("common", "discharge_current_limit", "0x311", "A", "storage.limit.discharge_current", "pack", "", "mapped", "Proven", None),
+    ("common", "status_word", "0x311", "code", None, "pack", "", "not_admitted", "Proven", "revisions_define_the_status_bits_differently"),
+    ("common", "protection_and_warning_status_word", "0x312", "flag", None, "pack", "", "not_admitted", "Proven", "no_revision_selected_to_define_the_bits"),
+    ("common", "pack_voltage", "0x313", "V", "storage.pack.voltage", "pack", "", "mapped", "Proven", None),
+    ("common", "pack_current", "0x313", "A", "storage.pack.current", "pack", "", "mapped", "Proven", None),
+    ("common", "temperature", "0x313", "degC", None, "pack", "", "not_admitted", "Proven", "revisions_define_the_temperature_differently"),
+    ("common", "state_of_charge", "0x313", "%", "storage.state.soc", "pack", "", "mapped", "Proven", None),
+    ("common", "state_of_health", "0x313", "%", "storage.state.soh", "pack", "", "mapped", "Proven", None),
+    ("pcs_standard", "charge_voltage_limit", "0x311", "unassigned", None, "interface", "", "not_admitted", "Proven", "no_charge_voltage_limit_element"),
+    ("pcs_standard", "charge_current_limit", "0x311", "unassigned", None, "pack", "", "not_admitted", "Hypothesis", "limit_scale_not_stated"),
+    ("pcs_standard", "discharge_current_limit", "0x311", "unassigned", None, "pack", "", "not_admitted", "Hypothesis", "limit_scale_not_stated"),
+    ("pcs_standard", "status_word", "0x311", "code", None, "pack", "", "not_admitted", "Hypothesis", "status_hints_state_no_charge_direction"),
+    ("pcs_standard", "fault_summary_bits", "0x312", "flag", None, "pack", "", "not_admitted", "Hypothesis", "no_condition_class_stated_for_the_bits"),
+    ("pcs_standard", "pack_voltage", "0x313", "V", "storage.pack.voltage", "pack", "", "mapped", "Proven", None),
+    ("pcs_standard", "output_port_voltage", "0x313", "V", None, "pack", "", "not_admitted", "Proven", "output_port_is_not_pack_voltage"),
+    ("pcs_standard", "pack_current", "0x313", "A", "storage.pack.current", "pack", "", "mapped", "Proven", None),
+    ("pcs_standard", "reported_temperature", "0x313", "degC", "storage.temperature.pack", "pack", "", "mapped", "Hypothesis", None),
+    ("pcs_standard", "state_of_charge", "0x313", "%", "storage.state.soc", "pack", "", "mapped", "Proven", None),
+    ("pcs_standard", "state_of_health", "0x313", "%", "storage.state.soh", "pack", "", "mapped", "Proven", None),
+    ("pcs_standard", "remaining_capacity", "0x314", "Ah", "storage.capacity.remaining", "pack", "", "mapped", "Proven", None),
+    ("pcs_standard", "full_charge_capacity", "0x314", "Ah", "storage.capacity.full_charge", "pack", "", "mapped", "Proven", None),
+    ("pcs_standard", "cell_voltage_spread", "0x314", "mV", None, "cell", "", "not_admitted", "Proven", "spread_is_not_a_cell_voltage"),
+    ("pcs_standard", "cycle_count", "0x314", "cycles", "storage.state.cycle_count", "pack", "", "mapped", "Proven", None),
+    ("pcs_standard", "maximum_cell_voltage", "0x319", "mV", "storage.cell.voltage_maximum", "cell", "", "mapped", "Proven", None),
+    ("pcs_standard", "minimum_cell_voltage", "0x319", "mV", "storage.cell.voltage_minimum", "cell", "", "mapped", "Proven", None),
+    ("pcs_standard", "temperature_maximum", "0x322", "degC", None, "cell", "", "not_admitted", "Hypothesis", "temperature_position_is_not_a_cell_number"),
+    ("pcs_standard", "temperature_minimum", "0x322", "degC", None, "cell", "", "not_admitted", "Hypothesis", "temperature_position_is_not_a_cell_number"),
+    ("pcs_standard", "slot_voltage", "0x326", "V", "storage.pack.voltage", "pack", "slot:reporting_slot", "mapped", "Proven", None),
+    ("pcs_standard", "slot_current", "0x326", "A", "storage.pack.current", "pack", "slot:reporting_slot", "mapped", "Hypothesis", None),
+    ("pcs_standard", "slot_maximum_cell_voltage", "0x327", "mV", "storage.cell.voltage_maximum", "cell", "slot:reporting_slot", "mapped", "Proven", None),
+    ("pcs_standard", "slot_minimum_cell_voltage", "0x327", "mV", "storage.cell.voltage_minimum", "cell", "slot:reporting_slot", "mapped", "Proven", None),
+    ("pcs_standard", "location_maximum_cell_voltage", "0x330", "mV", None, "cell", "", "not_admitted", "Proven", "cell_index_is_local_to_a_reported_location"),
+    ("pcs_standard", "location_minimum_cell_voltage", "0x330", "mV", None, "cell", "", "not_admitted", "Proven", "cell_index_is_local_to_a_reported_location"),
+    ("pcs_extended", "pack_voltage", "0x1902", "V", "storage.pack.voltage", "pack", "slot:stack_address", "mapped", "Proven", None),
+    ("pcs_extended", "port_voltage", "0x1902", "V", None, "pack", "slot:stack_address", "not_admitted", "Proven", "port_voltage_is_not_pack_voltage"),
+    ("pcs_extended", "pack_current", "0x1902", "A", "storage.pack.current", "pack", "slot:stack_address", "mapped", "Proven", None),
+    ("pcs_extended", "state_of_charge", "0x1902", "%", "storage.state.soc", "pack", "slot:stack_address", "mapped", "Proven", None),
+    ("pcs_extended", "limit_word_0", "0x1903", "unassigned", None, "interface", "slot:stack_address", "not_admitted", "Unknown", "limit_quantity_unassigned"),
+    ("pcs_extended", "limit_word_1", "0x1903", "unassigned", None, "interface", "slot:stack_address", "not_admitted", "Unknown", "limit_quantity_unassigned"),
+    ("pcs_extended", "full_charge_capacity", "0x1904", "Ah", "storage.capacity.full_charge", "pack", "slot:stack_address", "mapped", "Proven", None),
+    ("pcs_extended", "remaining_capacity", "0x1904", "Ah", "storage.capacity.remaining", "pack", "slot:stack_address", "mapped", "Proven", None),
+    ("pcs_extended", "cycle_count", "0x1904", "cycles", "storage.state.cycle_count", "pack", "slot:stack_address", "mapped", "Proven", None),
+    ("pcs_extended", "maximum_cell_voltage", "0x1905", "mV", "storage.cell.voltage_maximum", "cell", "slot:stack_address", "mapped", "Proven", None),
+    ("pcs_extended", "minimum_cell_voltage", "0x1905", "mV", "storage.cell.voltage_minimum", "cell", "slot:stack_address", "mapped", "Proven", None),
+    ("pcs_extended", "temperature_maximum", "0x1906", "degC", None, "cell", "slot:stack_address", "not_admitted", "Hypothesis", "temperature_position_is_not_a_cell_number"),
+    ("pcs_extended", "temperature_minimum", "0x1906", "degC", None, "cell", "slot:stack_address", "not_admitted", "Hypothesis", "temperature_position_is_not_a_cell_number"),
+    ("pcs_extended", "state_of_health", "0x1906", "%", "storage.state.soh", "pack", "slot:stack_address", "mapped", "Hypothesis", None),
+    ("pcs_extended", "fault_block_0", "0x1907", "flag", None, "pack", "slot:stack_address", "not_admitted", "Hypothesis", "no_condition_class_stated_for_the_bits"),
+    ("pcs_extended", "fault_block_1", "0x1908", "flag", None, "pack", "slot:stack_address", "not_admitted", "Hypothesis", "no_condition_class_stated_for_the_bits"),
+    ("pcs_gauge", "full_charge_capacity", "0x316", "Ah", "storage.capacity.full_charge", "pack", "", "mapped", "Proven", None),
+    ("pcs_gauge", "full_charge_capacity_estimate", "0x315", "Ah", None, "pack", "", "not_admitted", "Proven", "full_capacity_is_supplied_by_0x316"),
+    ("pcs_gauge", "fine_cycle_count", "0x316", "cycles", "storage.state.cycle_count", "pack", "", "mapped", "Proven", None),
+    ("pcs_gauge", "cell_source_word", "0x315", "mV", None, "cell", "slot:cell_index", "not_admitted", "Hypothesis", "no_per_cell_voltage_element"),
+    ("pcs_gauge", "biased_accumulator", "0x316", "unassigned", None, "pack", "", "not_admitted", "Proven", "accumulator_is_not_ampere_hour"),
+    ("pcs_parallel", "summary_voltage", "0x61X", "unassigned", None, "pack", "bank:caller_resolved_bank", "not_admitted", "Unknown", "multiplexer_selects_the_quantity"),
+    ("pcs_parallel", "summary_current", "0x61X", "A", "storage.pack.current", "pack", "bank:caller_resolved_bank", "mapped", "Hypothesis", None),
+    ("pcs_parallel", "port_voltage", "0x61X", "V", None, "pack", "bank:caller_resolved_bank", "not_admitted", "Proven", "port_voltage_is_not_pack_voltage"),
+    ("pcs_parallel", "state_of_charge", "0x61X", "%", "storage.state.soc", "pack", "bank:caller_resolved_bank", "mapped", "Hypothesis", None),
+    ("pcs_parallel", "limit_word_0", "0x62X", "unassigned", None, "interface", "bank:caller_resolved_bank", "not_admitted", "Unknown", "limit_quantity_unassigned"),
+    ("pcs_parallel", "limit_word_1", "0x62X", "unassigned", None, "interface", "bank:caller_resolved_bank", "not_admitted", "Unknown", "limit_quantity_unassigned"),
+    ("pcs_parallel", "full_charge_capacity", "0x63X", "unassigned", None, "pack", "bank:caller_resolved_bank", "not_admitted", "Unknown", "capacity_unit_unassigned"),
+    ("pcs_parallel", "remaining_capacity", "0x63X", "unassigned", None, "pack", "bank:caller_resolved_bank", "not_admitted", "Unknown", "capacity_unit_unassigned"),
+    ("pcs_parallel", "cycle_count", "0x63X", "cycles", "storage.state.cycle_count", "pack", "bank:caller_resolved_bank", "mapped", "Unknown", None),
+    ("pcs_parallel", "maximum_cell_voltage", "0x64X", "mV", "storage.cell.voltage_maximum", "cell", "bank:caller_resolved_bank", "mapped", "Proven", None),
+    ("pcs_parallel", "minimum_cell_voltage", "0x64X", "mV", "storage.cell.voltage_minimum", "cell", "bank:caller_resolved_bank", "mapped", "Proven", None),
+    ("pcs_parallel", "temperature_maximum", "0x65X", "degC", None, "cell", "bank:caller_resolved_bank", "not_admitted", "Hypothesis", "temperature_position_is_not_a_cell_number"),
+    ("pcs_parallel", "temperature_minimum", "0x65X", "degC", None, "cell", "bank:caller_resolved_bank", "not_admitted", "Hypothesis", "temperature_position_is_not_a_cell_number"),
+    ("pcs_parallel", "cell_sum_voltage", "0x6DX", "V", None, "pack", "bank:caller_resolved_bank", "not_admitted", "Proven", "sum_is_not_one_cell_voltage"),
+    ("pcs_parallel", "slot_voltage", "0x326", "V", "storage.pack.voltage", "pack", "bank:caller_resolved_bank+slot:reporting_slot", "mapped", "Proven", None),
+    ("pcs_parallel", "slot_current", "0x326", "A", "storage.pack.current", "pack", "bank:caller_resolved_bank+slot:reporting_slot", "mapped", "Hypothesis", None),
+    ("pcs_parallel", "slot_maximum_cell_voltage", "0x327", "mV", "storage.cell.voltage_maximum", "cell", "bank:caller_resolved_bank+slot:reporting_slot", "mapped", "Proven", None),
+    ("pcs_parallel", "slot_minimum_cell_voltage", "0x327", "mV", "storage.cell.voltage_minimum", "cell", "bank:caller_resolved_bank+slot:reporting_slot", "mapped", "Proven", None),
+    ("pcs_parallel", "diagnostic_code_words", "0x52X", "unassigned", None, "pack", "bank:caller_resolved_bank", "not_admitted", "Hypothesis", "no_condition_class_stated_for_the_bits"),
+    ("link", "module_voltage", "0x1805", "V", "storage.pack.voltage", "pack", "slot:module_source", "mapped", "Proven", None),
+    ("link", "module_current", "0x1805", "A", "storage.pack.current", "pack", "slot:module_source", "mapped", "Proven", None),
+    ("link", "port_voltage", "0x1805", "V", None, "module", "slot:module_source", "not_admitted", "Proven", "port_voltage_is_not_pack_voltage"),
+    ("link", "charge_limit", "0x1805", "unassigned", None, "pack", "slot:module_source", "not_admitted", "Unknown", "limit_scale_not_stated"),
+    ("link", "discharge_limit", "0x1805", "unassigned", None, "pack", "slot:module_source", "not_admitted", "Unknown", "limit_scale_not_stated"),
+    ("link", "permission_flags", "0x1800", "flag", None, "pack", "slot:module_source", "not_admitted", "Hypothesis", "no_storage_element_for_enable_or_force_charge"),
+    ("link", "maximum_cell_voltage", "0x1806", "mV", None, "cell", "slot:module_source", "not_admitted", "Proven", "frame_states_no_index_for_the_maximum_cell"),
+    ("link", "minimum_cell_voltage", "0x1806", "mV", "storage.cell.voltage_minimum", "cell", "slot:module_source", "mapped", "Proven", None),
+    ("link", "mean_cell_voltage", "0x1806", "mV", None, "cell", "slot:module_source", "not_admitted", "Proven", "mean_is_not_a_cell_or_an_extremum"),
+    ("link", "cell_voltage", "0x1810", "mV", None, "cell", "slot:module_source+slot:cell_index", "not_admitted", "Proven", "no_per_cell_voltage_element"),
+    ("link", "temperature_maximum", "0x1808", "degC", None, "cell", "slot:module_source", "not_admitted", "Hypothesis", "temperature_position_is_not_a_cell_number"),
+    ("link", "temperature_minimum", "0x1808", "degC", None, "cell", "slot:module_source", "not_admitted", "Hypothesis", "temperature_position_is_not_a_cell_number"),
+    ("link", "average_temperature", "0x1808", "degC", "storage.temperature.pack", "pack", "slot:module_source", "mapped", "Hypothesis", None),
+    ("link", "temperature_slot", "0x1830", "degC", None, "cell", "slot:module_source+slot:sensor_index", "not_admitted", "Hypothesis", "temperature_position_is_not_a_cell_number"),
+    ("link", "fine_state_of_charge", "0x1807", "%", "storage.state.soc", "pack", "slot:module_source", "mapped", "Hypothesis", None),
+    ("link", "whole_state_of_charge", "0x1807", "%", "storage.state.soc", "pack", "slot:module_source", "mapped", "Hypothesis", None),
+    ("link", "capacity", "0x1803", "Ah", "storage.capacity.full_charge", "pack", "slot:module_source", "mapped", "Proven", None),
+    ("link", "full_charge_capacity", "0x180B", "Ah", "storage.capacity.full_charge", "pack", "slot:module_source", "mapped", "Proven", None),
+    ("link", "remaining_capacity", "0x180B", "Ah", "storage.capacity.remaining", "pack", "slot:module_source", "mapped", "Proven", None),
+    ("link", "fine_cycle_count", "0x180B", "cycles", "storage.state.cycle_count", "pack", "slot:module_source", "mapped", "Proven", None),
+    ("link", "fine_temperature_maximum", "0x1862", "degC", None, "cell", "slot:module_source", "not_admitted", "Hypothesis", "temperature_position_is_not_a_cell_number"),
+    ("link", "fine_temperature_minimum", "0x1862", "degC", None, "cell", "slot:module_source", "not_admitted", "Hypothesis", "temperature_position_is_not_a_cell_number"),
+    ("link", "fine_average_temperature", "0x1862", "degC", "storage.temperature.pack", "pack", "slot:module_source", "mapped", "Hypothesis", None),
+    ("link", "clock", "0x1809", "unassigned", None, "pack", "slot:module_source", "not_admitted", "Proven", "no_storage_element_for_date_and_time"),
+    ("link", "fault_bytes", "0x1850", "flag", None, "pack", "slot:module_source", "not_admitted", "Hypothesis", "no_condition_class_stated_for_the_bits"),
+    ("monitor", "pack_voltage", "0x04010000", "V", "storage.pack.voltage", "pack", "", "mapped", "Hypothesis", None),
+    ("monitor", "pack_current", "0x04010000", "A", "storage.pack.current", "pack", "", "mapped", "Hypothesis", None),
+    ("monitor", "output_port_voltage", "0x04010000", "V", None, "pack", "", "not_admitted", "Hypothesis", "output_port_is_not_pack_voltage"),
+    ("monitor", "maximum_cell_voltage", "0x04020000", "mV", "storage.cell.voltage_maximum", "cell", "", "mapped", "Hypothesis", None),
+    ("monitor", "minimum_cell_voltage", "0x04020000", "mV", "storage.cell.voltage_minimum", "cell", "", "mapped", "Hypothesis", None),
+    ("monitor", "maximum_cell_temperature", "0x04030000", "degC", None, "cell", "", "not_admitted", "Hypothesis", "temperature_position_is_not_a_cell_number"),
+    ("monitor", "state_of_charge_and_health", "0x04040000", "unassigned", None, "pack", "", "not_admitted", "Hypothesis", "unit_not_stated"),
+    ("monitor", "cycle_count", "0x04040000", "cycles", "storage.state.cycle_count", "pack", "", "mapped", "Hypothesis", None),
+    ("monitor", "permitted_charge_current", "0x04050000", "A", "storage.limit.charge_current", "pack", "", "mapped", "Hypothesis", None),
+    ("monitor", "permitted_discharge_current", "0x04050000", "A", "storage.limit.discharge_current", "pack", "", "mapped", "Hypothesis", None),
+    ("monitor", "full_charge_capacity_estimate", "0x04050000", "Ah", "storage.capacity.full_charge", "pack", "", "mapped", "Hypothesis", None),
+    ("monitor", "remaining_capacity_estimate", "0x04050000", "Ah", "storage.capacity.remaining", "pack", "", "mapped", "Hypothesis", None),
+    ("monitor", "cumulative_charge", "0x04060000", "unassigned", None, "pack", "", "not_admitted", "Unknown", "integer_byte_order_not_stated"),
+    ("monitor", "cumulative_energy", "0x04070000", "unassigned", None, "pack", "", "not_admitted", "Unknown", "integer_byte_order_not_stated"),
+    ("monitor", "alarm_and_fault_bits", "0x040A0000", "flag", None, "pack", "", "not_admitted", "Hypothesis", "no_condition_class_stated_for_the_bits"),
+    ("monitor", "qmax_capacity", "0x04100000", "Ah", None, "pack", "", "not_admitted", "Hypothesis", "capacity_field_is_not_stated_as_full_capacity"),
+    ("monitor", "work_mode", "0x04110000", "code", "storage.status.charge_direction", "pack", "", "mapped", "Hypothesis", None),
+    ("monitor", "insulation_resistance", "0x04170000", "unassigned", None, "pack", "", "not_admitted", "Hypothesis", "no_insulation_resistance_element"),
+    ("monitor", "cell_voltage", "0x08000000", "mV", None, "cell", "slot:cell_index", "not_admitted", "Hypothesis", "no_per_cell_voltage_element"),
+    ("monitor", "temperature_slot", "0x10000000", "degC", None, "cell", "slot:sensor_index", "not_admitted", "Hypothesis", "temperature_position_is_not_a_cell_number"),
 )
 TOP = {
     "contract", "mapping_id", "pack", "status", "native_contract", "identity", "graph",
-    "unstated_relations", "lifecycle", "unsupported", "package_e_elements", "profiles", "field_rules",
+    "unstated_relations", "lifecycle", "unsupported", "cell_resource", "source_precedence", "profiles",
+    "field_rules", "qualified_observations", "unpublished",
 }
 FIELD_ORDER = (
     "source", "frame", "native_unit", "element", "dimension", "qualifiers", "conversion",
-    "disposition", "grade", "subject_kind", "measurement_point", "loss", "emitted", "package_e", "reason",
+    "disposition", "grade", "subject_kind", "measurement_point", "loss", "emitted", "cell_index", "reason",
 )
+DOCS_CANBUS = "https://github.com/Project-Helianthus/helianthus-docs-canbus/blob/main/protocols/growatt/"
+PACK_POWER = {
+    "target": "storage.pack.power",
+    "frame": "0x313",
+    "inputs": ["pack_voltage", "pack_current"],
+    "input_scope": "same_frame",
+    "missing_input": "withhold_new_result",
+    "operation": "multiply",
+    "unit": "unit.watt",
+    "sign": "source_sign",
+    "quality": "quality.reason.direction_unstated",
+    "origin": "derived",
+    "evidence": "both_inputs_and_frame",
+}
+OPERATING = {
+    "target": "storage.status.operating",
+    "frame": "0x311",
+    "source": "status_word",
+    "mask": "0x0003",
+    "mapping_basis": "declared",
+    "symbols": {
+        "0": None,
+        "1": "storage.status.operating.standby",
+        "2": "storage.status.operating.active",
+        "3": "storage.status.operating.active",
+    },
+    "loss": [{
+        "kind": "symbol",
+        "reversible": False,
+        "description": "Active collapses charging and discharging. "
+                       "Recover the exact state from the status word of the original admitted frame.",
+    }],
+}
+ALARM_BITS = [
+    "discharge over-current", "charge over-current", "short-circuit discharge", "cell over-voltage",
+    "cell under-voltage", "module over-voltage", "module under-voltage", "soft-start failure",
+]
+TEMPERATURE_BITS = [
+    "discharge over-temperature", "charge over-temperature", "discharge under-temperature",
+    "charge under-temperature",
+]
+WARNING_BITS = [
+    "discharge over-current", "charge over-current", None, "cell over-voltage",
+    "cell under-voltage", "module over-voltage", "module under-voltage", None,
+]
+WARNING_TEMPERATURE_BITS = [
+    *TEMPERATURE_BITS, None, "delta-voltage failure", "warning before shutdown",
+    "internal communication failure",
+]
+
+
+def condition(name, value, bits_member, bits, description):
+    """One pack condition: its symbols, its named bits and its loss."""
+    return {
+        "target": "storage.status." + name,
+        "set": f"storage.status.{name}.{value}",
+        "clear": f"storage.status.{name}.clear",
+        bits_member: bits,
+        "loss": [{"kind": "symbol", "reversible": False, "description": description}],
+    }
+
+
+QUALIFIED_OBSERVATIONS = [{
+    "profile": "v1_04",
+    "dimension": "storage.dimension.pack",
+    "retain_native": True,
+    "native_evidence": {"contract": DOCS_CANBUS + "low-voltage-bms-can-v104.md", "revision": "V1.04 Rev_04"},
+    "pack_power": PACK_POWER,
+    "operating": OPERATING,
+    "conditions": {
+        "frame": "0x312",
+        "named_bits_order": "7_to_0",
+        "set_when": "any_named_bit_set",
+        "clear_when": "all_named_bits_clear_in_admitted_frame",
+        "clear_scope": "frame_observation_time_only",
+        "protection": condition(
+            "protection", "active", "named_bits_by_byte",
+            {"0": ALARM_BITS, "1": [*TEMPERATURE_BITS, "system error", "delta-voltage failure", None, None]},
+            "Active collapses all nonzero patterns of named protection bits. "
+            "Recover the exact pattern from bytes 0 and 1 of the original admitted frame."),
+        "warning": condition(
+            "warning", "present", "named_bits_by_byte",
+            {"2": WARNING_BITS, "3": WARNING_TEMPERATURE_BITS},
+            "Present collapses all nonzero patterns of named warning bits. "
+            "Recover the exact pattern from bytes 2 and 3 of the original admitted frame."),
+    },
+    "fault_lists": {
+        "frame": "0x312",
+        "word": "bytes_0_and_1_byte_0_high",
+        "no_member_bit_set": "empty_list",
+        "faults": {
+            "target": "storage.status.faults",
+            "member_masks": {"over_temperature": "0x00c0", "under_temperature": "0x0030", "unspecified": "0xff0c"},
+        },
+        "charge_faults": {
+            "target": "storage.status.charge_faults",
+            "member_masks": {
+                "battery_over_voltage": "0x1400", "battery_too_cold": "0x0010", "battery_too_hot": "0x0040",
+                "battery_under_voltage": "0x0a00", "unspecified": "0x4000",
+            },
+        },
+    },
+}, {
+    "profile": "v1_08",
+    "dimension": "storage.dimension.pack",
+    "retain_native": True,
+    "native_evidence": {"contract": DOCS_CANBUS + "low-voltage-bms-can-v108.md", "revision": "V1.08"},
+    "pack_power": PACK_POWER,
+    "operating": OPERATING,
+    "conditions": {
+        "frames": ["0x312", "0x323"],
+        "named_bits_order": "7_to_0",
+        "set_when": "any_named_bit_set_in_the_admitted_frame",
+        "clear_when": "all_named_bits_clear_in_the_latest_admitted_frame_of_both",
+        "held_when": "no_named_bit_in_the_admitted_frame_and_one_in_the_latest_other_frame",
+        "no_value_when": "no_named_bit_in_the_admitted_frame_and_the_other_frame_not_received",
+        "age_bound": "none_stated",
+        "protection": condition(
+            "protection", "active", "named_bits_by_frame_byte",
+            {
+                "0x312": {
+                    "0": ALARM_BITS,
+                    "1": [*TEMPERATURE_BITS, "system error", "delta-voltage failure", "parallel failure",
+                          "parallel-version disagreement"],
+                },
+                "0x323": {
+                    "4": ["total-current sample fault", "cell lost", "analog-front-end communication fault",
+                          "hardware fault", "precharge failure", "external communication fault",
+                          "discharge over-power", "charge over-power"],
+                    "5": ["primary-to-secondary voltage difference", "parallel fault", "hardware over-current",
+                          "hardware over-voltage", "bus reverse connection", "calibration-parameter load fault",
+                          "load-side voltage sample fault", "total-voltage sample fault"],
+                    "6": [None, None, None, None, "main-path open", "discharge-limit failure",
+                          "charge-limit failure", "hardware discharge over-current"],
+                },
+            },
+            "Active collapses all nonzero patterns of named protection bits. Recover the exact pattern from "
+            "bytes 0 and 1 of 0x312 and bytes 4 to 6 of 0x323 of the original admitted frames."),
+        "warning": condition(
+            "warning", "present", "named_bits_by_frame_byte",
+            {
+                "0x312": {"2": WARNING_BITS, "3": WARNING_TEMPERATURE_BITS},
+                "0x323": {
+                    "7": [None, None, None, None, "internal discharge circulation",
+                          "internal charge circulation", "discharge over-power", "charge over-power"],
+                },
+            },
+            "Present collapses all nonzero patterns of named warning bits. Recover the exact pattern from "
+            "bytes 2 and 3 of 0x312 and byte 7 of 0x323 of the original admitted frames."),
+    },
+}]
 
 
 def fail(code):
@@ -295,12 +687,12 @@ def qualifiers(text):
 
 
 def conversion(native):
-    """Engineering native unit to the canonical unit. Counts and codes stay unnamed."""
-    if native in {"unassigned", "code"}:
+    """Engineering native unit to the canonical unit. Counts, codes and flags have their own shape."""
+    if native in {"unassigned", "code", "flag"}:
         return None
     if native == "cycles":
         return {
-            "native_unit": "cycles", "canonical_unit": None, "factor": dict(ONE),
+            "native_unit": "cycles", "canonical_unit": "unit.one", "factor": dict(ONE),
             "offset": dict(ZERO), "rule": "count_unchanged",
         }
     canonical = CANONICAL[native]
@@ -314,42 +706,49 @@ def conversion(native):
     }
 
 
-def loss_for(native, element, index):
-    """A non-identity conversion is a unit loss. Native sign is a provenance loss."""
-    produced = conversion(native)
+def crosswalk(source):
+    """The declared symbol crosswalk of one source of the charge direction."""
+    rule, symbols = CROSSWALKS[source]
+    return {"native_unit": "code", "canonical_unit": None, "rule": rule, "symbols": dict(symbols)}
+
+
+def loss_for(produced, element, index):
+    """A non-identity quantity conversion is a unit loss. Native sign is a provenance loss."""
     losses = []
     identity_rules = {"identity", "ampere_hour_unchanged", "count_unchanged"}
-    if produced is not None and produced["rule"] not in identity_rules:
+    if produced is not None and "factor" in produced and produced["rule"] not in identity_rules:
         losses.append({"kind": "unit", "reversible": True})
     fact = index.facts.get(element) if element else None
-    if fact is not None and fact.get("sign_reference") == "native_convention":
+    if fact is not None and fact.get("direction") == "signed":
         losses.append({"kind": "provenance", "reversible": True})
     return losses
 
 
-def package_dimension(element, concern):
-    """The package E element and its concern name the same row."""
-    for item in PACKAGE_E:
-        if item["element"] == element and item["concern"] == concern:
-            return item["dimension"]
-    return None
-
-
-def row_shape(disposition, element, concern, reason, dimension, index):
-    """Mapped rows name a pack fact. Waiting rows name a package E element. The rest name a reason."""
+def row_shape(disposition, element, reason, index):
+    """A mapped row names a pack fact. A native row names a reason and no element."""
     if disposition == "mapped":
-        return element in index.facts and concern is None and reason is None
-    if disposition == "waiting":
-        return element not in index.facts and package_dimension(element, concern) == dimension and reason is None
-    return disposition == "not_admitted" and element is None and concern is None and bool(reason)
+        return element in index.facts and reason is None
+    return disposition == "not_admitted" and element is None and bool(reason)
+
+
+def unpublished_sources():
+    """The mapped profile sources the driver publishes no fact from."""
+    return {(profile, source) for profile, _code, sources in UNPUBLISHED for source in sources}
+
+
+def unpublished_blocks():
+    return [
+        {"profile": profile, "reason": code, "sources": list(sources)}
+        for profile, code, sources in UNPUBLISHED
+    ]
 
 
 def one_field(row, index):
     """Expand one inventory row into the published field object."""
-    _profile, source, frame, native, element, dimension, quals, disposition, grade, concern, reason = row
+    profile, source, frame, native, element, dimension, quals, disposition, grade, reason = row
     if grade not in {"Proven", "Hypothesis", "Unknown"} or dimension not in {"pack", "module", "cell", "interface"}:
         raise RuntimeError("row")
-    if not row_shape(disposition, element, concern, reason, dimension, index):
+    if not row_shape(disposition, element, reason, index):
         raise RuntimeError(source)
     subject = None
     point = None
@@ -359,7 +758,8 @@ def one_field(row, index):
         catalog_dimension = fact["subject"]["dimension"]["id"].rsplit(".", 1)[-1]
         if catalog_dimension != dimension:
             raise RuntimeError(source)
-        point = MEASUREMENT_POINTS[element]
+        point = MEASUREMENT_POINTS.get(element)
+    produced = crosswalk(source) if element == CHARGE_DIRECTION else conversion(native)
     return {
         "source": source,
         "frame": frame,
@@ -367,14 +767,14 @@ def one_field(row, index):
         "element": element,
         "dimension": dimension,
         "qualifiers": qualifiers(quals),
-        "conversion": conversion(native),
+        "conversion": produced,
         "disposition": disposition,
         "grade": grade,
         "subject_kind": subject,
         "measurement_point": point,
-        "loss": loss_for(native, element if disposition == "mapped" else None, index),
-        "emitted": disposition == "mapped" and dimension == "pack",
-        "package_e": concern,
+        "loss": loss_for(produced, element, index),
+        "emitted": disposition == "mapped" and (profile, source) not in unpublished_sources(),
+        "cell_index": CELL_INDEX.get((profile, source)),
         "reason": reason,
     }
 
@@ -393,12 +793,19 @@ def build_profiles(index):
 
 
 def field_rule(field):
-    """The emitted pack rule for one mapped pack field."""
+    """The conversion rule of one mapped field."""
+    produced = field["conversion"]
+    if "symbols" in produced:
+        unit = None
+        applied = {"rule": produced["rule"], "symbols": produced["symbols"]}
+    else:
+        unit = produced["canonical_unit"]
+        applied = {"factor": produced["factor"], "offset": produced["offset"]}
     return {
         "target": field["element"],
         "native_unit": field["native_unit"],
-        "unit": field["conversion"]["canonical_unit"],
-        "conversion": {"factor": field["conversion"]["factor"], "offset": field["conversion"]["offset"]},
+        "unit": unit,
+        "conversion": applied,
         "subject_kind": field["subject_kind"],
         "measurement_point": field["measurement_point"],
         "dimension": "storage.dimension." + field["dimension"],
@@ -407,21 +814,42 @@ def field_rule(field):
 
 
 def build_field_rules(index):
-    """One emitted rule per pack element. Later profiles must state the same conversion."""
+    """One rule per mapped element and crosswalk. Later profiles must state the same conversion."""
     rules = []
     seen = {}
     for row in ROWS:
         field = one_field(row, index)
-        if not field["emitted"]:
+        if field["disposition"] != "mapped":
             continue
         rule = field_rule(field)
-        previous = seen.get(rule["target"])
+        key = (rule["target"], field["conversion"]["rule"])
+        previous = seen.get(key)
         if previous is not None and previous != rule:
             raise RuntimeError(rule["target"])
         if previous is None:
-            seen[rule["target"]] = rule
+            seen[key] = rule
             rules.append(rule)
     return rules
+
+
+def profiles_without_index():
+    """Profiles whose frames give no cell number for a voltage extremum."""
+    indexed = {profile for profile, _source in CELL_INDEX}
+    return [profile for profile in SELECTORS if profile not in indexed]
+
+
+def cell_resource():
+    return {**CELL_RESOURCE, "profiles_without_index": profiles_without_index()}
+
+
+def source_precedence():
+    return [
+        {
+            "profile": profile, "target": element, "supplier": supplier,
+            "ranks_below": list(ranked), "stays_native": list(native),
+        }
+        for profile, element, supplier, ranked, native in PRECEDENCE
+    ]
 
 
 def storage_relations(catalog):
@@ -469,7 +897,10 @@ def document():
         "unstated_relations": unstated_rows(catalog),
         "lifecycle": LIFECYCLE,
         "unsupported": UNSUPPORTED,
-        "package_e_elements": [dict(item) for item in PACKAGE_E],
+        "cell_resource": cell_resource(),
+        "source_precedence": source_precedence(),
+        "qualified_observations": QUALIFIED_OBSERVATIONS,
+        "unpublished": unpublished_blocks(),
         "profiles": build_profiles(index),
         "field_rules": build_field_rules(index),
     }
@@ -558,7 +989,7 @@ def check_profiles(got, index):
 
 
 def check_blocks(got, catalog, index):
-    """Graph, relations, lifecycle, package E elements and emitted rules."""
+    """Graph, relations, lifecycle, cell resource, precedence, publication and conversion rules."""
     if got.get("graph") != GRAPH:
         fail(differ_key(got.get("graph"), GRAPH) or "graph")
     if got.get("unstated_relations") != unstated_rows(catalog):
@@ -567,24 +998,179 @@ def check_blocks(got, catalog, index):
         fail("lifecycle")
     if got.get("unsupported") != UNSUPPORTED:
         fail("unsupported")
-    if got.get("package_e_elements") != [dict(item) for item in PACKAGE_E]:
-        fail("package_e_elements")
+    if got.get("cell_resource") != cell_resource():
+        fail("cell_resource")
+    if got.get("source_precedence") != source_precedence():
+        fail("source_precedence")
     if got.get("field_rules") != build_field_rules(index):
         fail("field_rules")
+    if got.get("unpublished") != unpublished_blocks():
+        fail("unpublished")
+
+
+def published_fields(got):
+    """Every field of the record with its profile."""
+    return [(profile["id"], field) for profile in got["profiles"] for field in profile["fields"]]
+
+
+def check_native_rows(got, index):
+    """A row is mapped or native. A native row has a stated reason, and no element the pack has is called absent."""
+    for _profile, field in published_fields(got):
+        if field["disposition"] == "mapped":
+            continue
+        if field["reason"] not in REASONS:
+            fail("native_reason")
+        if ABSENT_ELEMENTS.get(field["reason"]) in index.facts:
+            fail("element_exists")
+
+
+def check_cumulative_charge(got):
+    """No profile writes the cumulative charge. A LINK full capacity is the full charge."""
+    for profile, field in published_fields(got):
+        if field["element"] == CUMULATIVE_CHARGE:
+            fail("cumulative_charge_written")
+        if (profile == "link" and field["source"] in LINK_FULL_CAPACITY_SOURCES
+                and field["element"] != "storage.capacity.full_charge"):
+            fail("link_full_capacity")
+
+
+def check_stated_pack_facts(got):
+    """Each limit, capacity, count and direction is mapped to the pack for each profile that states it."""
+    mapped = set()
+    for profile, field in published_fields(got):
+        if field["element"] in STATED_PACK_FACTS:
+            published = (profile, field["source"]) not in unpublished_sources()
+            if field["dimension"] != "pack" or field["emitted"] is not published:
+                fail("stated_pack_fact")
+            mapped.add((profile, field["element"]))
+    if mapped != {(profile, element) for element, profiles in STATED_PACK_FACTS.items() for profile in profiles}:
+        fail("stated_pack_fact")
+
+
+def check_standby(got):
+    """The standby and static codes state no charge direction."""
+    for _profile, field in published_fields(got):
+        if field["element"] == CHARGE_DIRECTION:
+            symbols = field["conversion"]["symbols"]
+            code = "1" if field["source"] == "operating_state" else "0"
+            if symbols[code] is not None:
+                fail("standby_states_a_direction")
+
+
+def check_cells(got):
+    """A cell fact is a voltage extremum of an indexed frame, on a cell whose parent is the pack."""
+    indexed = set()
+    for profile, field in published_fields(got):
+        if field["dimension"] != "cell" or field["disposition"] != "mapped":
+            continue
+        key = (profile, field["source"])
+        if field["element"] not in CELL_EXTREMA or key not in CELL_INDEX or field["cell_index"] != CELL_INDEX[key]:
+            fail("cell_without_index")
+        indexed.add(key)
+    if indexed != set(CELL_INDEX):
+        fail("cell_extremum_withheld")
+    cells = [item for item in got["graph"]["resources"] if item["kind"] == "resource.battery_cell"]
+    if len(cells) != 1 or cells[0]["parent_kind"] != "resource.battery_pack":
+        fail("cell_parent")
 
 
 def check_module_source(got):
-    """A module-sourced report is never emitted as a pack fact."""
-    profiles = got.get("profiles")
-    for profile in profiles if isinstance(profiles, list) else []:
-        fields = profile.get("fields") if isinstance(profile, dict) else None
-        for field in fields if isinstance(fields, list) else []:
-            if not isinstance(field, dict) or not isinstance(field.get("qualifiers"), list):
-                continue
-            module_source = {"name": "slot", "role": "module_source"} in field["qualifiers"]
-            as_pack = field.get("emitted") or (field.get("disposition") == "mapped" and field.get("dimension") == "pack")
-            if module_source and as_pack:
-                fail("module_source_emitted_as_pack")
+    """A LINK pack fact keeps the source address of the module whose pack it is."""
+    for profile, field in published_fields(got):
+        if profile == "link" and field["disposition"] == "mapped":
+            if {"name": "slot", "role": "module_source"} not in field["qualifiers"]:
+                fail("module_source_dropped")
+
+
+def stated_twice(got):
+    """Pack facts that one profile states from more than one source, with the sources."""
+    stated = {}
+    for profile, field in published_fields(got):
+        if field["disposition"] == "mapped" and field["dimension"] == "pack" and field["element"] != CHARGE_DIRECTION:
+            quals = tuple((item["name"], item["role"]) for item in field["qualifiers"])
+            stated.setdefault((profile, field["element"], quals), set()).add(field["source"])
+    return {key: sources for key, sources in stated.items() if len(sources) > 1}
+
+
+def check_native_second_sources(got, fields):
+    """A full capacity that another word supplies stays native and is declared."""
+    native = {(item["profile"], source) for item in got["source_precedence"] for source in item["stays_native"]}
+    for key, field in fields.items():
+        if field["reason"] == "full_capacity_is_supplied_by_0x316" and key not in native:
+            fail("second_source_unstated")
+    for key in native:
+        if fields.get(key, {}).get("disposition") != "not_admitted":
+            fail("second_source_unstated")
+
+
+def check_precedence(got):
+    """Where one profile states one pack value twice, the gate says which source supplies it."""
+    fields = {(profile, field["source"]): field for profile, field in published_fields(got)}
+    declared = {(item["profile"], item["target"]): item for item in got["source_precedence"]}
+    for (profile, element, _quals), sources in stated_twice(got).items():
+        item = declared.get((profile, element))
+        if item is None or sources != {item["supplier"], *item["ranks_below"]}:
+            fail("second_source_unstated")
+    for (profile, element), item in declared.items():
+        for source in (item["supplier"], *item["ranks_below"]):
+            if fields.get((profile, source), {}).get("element") != element:
+                fail("second_source_unstated")
+    check_native_second_sources(got, fields)
+
+
+def check_units(got, index):
+    """Each mapped row has the dimension and value kind of its element, and its unit or symbols."""
+    for _profile, field in published_fields(got):
+        if field["disposition"] != "mapped":
+            continue
+        fact = index.facts.get(field["element"], {})
+        if fact.get("subject", {}).get("dimension", {}).get("id") != "storage.dimension." + field["dimension"]:
+            fail("element_dimension")
+        produced = field["conversion"]
+        if fact.get("value_kind") == "quantity":
+            if produced is None or produced["canonical_unit"] != ELEMENT_UNITS.get(field["element"]):
+                fail("element_unit")
+        elif not {token for token in produced["symbols"].values() if token is not None} <= ELEMENT_SYMBOLS.get(
+                field["element"], set()):
+            fail("element_symbol")
+
+
+def check_qualified_observations(got, index):
+    qualified = got["qualified_observations"]
+    if qualified != QUALIFIED_OBSERVATIONS:
+        fail("qualified_observations")
+    for entry in qualified:
+        if entry["retain_native"] is not True:
+            fail("qualified_observations")
+        targets = (
+            (entry["pack_power"], "quantity"),
+            (entry["operating"], "symbol"),
+            (entry["conditions"]["protection"], "symbol"),
+            (entry["conditions"]["warning"], "symbol"),
+        )
+        for rule, value_kind in targets:
+            if value_kind == "symbol" and rule["loss"][0]["reversible"] is not False:
+                fail("qualified_observations")
+            fact = index.facts.get(rule["target"], {})
+            subject = fact.get("subject", {})
+            if (fact.get("value_kind") != value_kind or subject.get("kind") != "resource.battery_pack"
+                    or subject.get("dimension", {}).get("id") != entry["dimension"]):
+                fail("qualified_observation_target")
+
+
+def named_bit_rows(conditions):
+    rows = []
+    for name in ("protection", "warning"):
+        if "named_bits_by_byte" in conditions[name]:
+            tables = [("", conditions[name]["named_bits_by_byte"])]
+        else:
+            tables = [(frame + " byte ", bytes_) for frame, bytes_ in sorted(
+                conditions[name]["named_bits_by_frame_byte"].items())]
+        for prefix, table in tables:
+            for offset, bits in sorted(table.items()):
+                names = ", ".join(bit or "reserved" for bit in bits)
+                rows.append(f"| {name.capitalize()} | {prefix}{offset} | {names} |")
+    return rows
 
 
 def page_row(field):
@@ -597,29 +1183,90 @@ def page_row(field):
         rule = "unassigned" if field["native_unit"] == "unassigned" else "none"
     return (
         f"| `{field['source']}` | `{field['frame']}` | `{named}` | `{field['dimension']}` | {quals} "
-        f"| `{rule}` | `{field['disposition']}` | {field['grade']} |"
+        f"| `{rule}` | `{field['disposition']}` | {'yes' if field['emitted'] else 'no'} | {field['grade']} |"
     )
 
 
+def ticked(names):
+    return ", ".join(f"`{name}`" for name in names)
+
+
+def summary_tables(got):
+    """The page tables that summarise the published record, by section heading."""
+    facts = [
+        f"| `{element}` | {ticked(profiles)} |" for element, profiles in STATED_PACK_FACTS.items()
+    ]
+    subjects = {}
+    cells = []
+    reasons = set()
+    for profile, field in published_fields(got):
+        if field["disposition"] != "mapped":
+            reasons.add(field["reason"])
+            continue
+        subjects[field["element"]] = (
+            f"| `{field['element']}` | `{field['subject_kind']}` | `{field['measurement_point']}` |"
+        )
+        if field["dimension"] == "cell":
+            cells.append(
+                f"| `{profile}` | `{field['source']}` | `{field['frame']}` | {field['cell_index']} "
+                f"| `{field['element']}` |"
+            )
+    twice = []
+    for item in got["source_precedence"]:
+        below = ticked(item["ranks_below"]) or "none"
+        native = ticked(item["stays_native"]) or "none"
+        twice.append(f"| `{item['profile']}` | `{item['target']}` | `{item['supplier']}` | {below} | {native} |")
+    return {
+        "Pack facts by profile": facts,
+        "Subjects and measurement points": [subjects[element] for element in MEASUREMENT_POINTS if element in subjects],
+        "Cell resources": cells,
+        "Values stated twice": twice,
+        "Mapped values the driver does not publish": [
+            f"| `{item['profile']}` | `{item['reason']}` | {ticked(item['sources'])} |"
+            for item in got["unpublished"]
+        ],
+        "Why a mapped value is not published": [
+            f"| `{code}` | {text} |" for code, text in UNPUBLISHED_REASONS.items()
+        ],
+        "Reasons a value stays native": [
+            f"| `{code}` | {text} |" for code, text in REASONS.items() if code in reasons
+        ],
+    }
+
+
 def check_page(got):
-    """The page names the four conversions, and each profile table repeats the record row for row."""
+    """The page repeats the evidence citations, field, summary and named bit tables."""
     text = DOC.read_text(encoding="utf-8")
     required = ["3 600 000", "273.15", "ampere-hour", "Proven", "Hypothesis", "Unknown", *SELECTORS, *SELECTORS.values()]
-    required.extend(item["element"] for item in PACKAGE_E)
+    required.extend((CELL_RESOURCE["slot"], CUMULATIVE_CHARGE))
+    for entry in got["qualified_observations"]:
+        evidence = entry["native_evidence"]
+        required.extend((evidence["revision"], f"({evidence['contract']})"))
     for item in required:
         if re.search(r"(?<![A-Za-z0-9_])" + re.escape(item) + r"(?![A-Za-z0-9_])", text) is None:
             fail("page")
+    if re.search(r"\bwait(s|ing)?\b", text, flags=re.IGNORECASE):
+        fail("page_waiting")
+    without = "Profiles that state no cell index publish no cell: " + ticked(profiles_without_index()) + "."
+    if without not in " ".join(text.split()):
+        fail("page_cell_index")
     sections = {}
     for chunk in re.split(r"^## ", text, flags=re.MULTILINE)[1:]:
         heading, _, body = chunk.partition("\n")
         sections[heading.strip()] = body
-    for profile in got["profiles"]:
-        body = sections.get(profile["id"])
+    expected = summary_tables(got)
+    expected.update({profile["id"]: [page_row(field) for field in profile["fields"]] for profile in got["profiles"]})
+    for heading, rows in expected.items():
+        body = sections.get(heading)
         if body is None:
             fail("page")
-        table = [line for line in body.splitlines() if line.startswith("| `")]
-        if table != [page_row(field) for field in profile["fields"]]:
+        if [line for line in body.splitlines() if line.startswith("| `")] != rows:
             fail("page")
+    for entry in got["qualified_observations"]:
+        bit_table = [line for line in sections[entry["profile"]].splitlines()
+                     if line.startswith(("| Protection |", "| Warning |"))]
+        if bit_table != named_bit_rows(entry["conditions"]):
+            fail("page_named_bits")
 
 
 def validate_contract(got, catalog=None):
@@ -634,10 +1281,18 @@ def validate_contract(got, catalog=None):
     check_header(got)
     check_native(got)
     check_identity(got)
-    check_module_source(got)
     index = graph_rules.Index(catalog)
     check_profiles(got, index)
     check_blocks(got, catalog, index)
+    check_native_rows(got, index)
+    check_cumulative_charge(got)
+    check_stated_pack_facts(got)
+    check_units(got, index)
+    check_standby(got)
+    check_cells(got)
+    check_module_source(got)
+    check_precedence(got)
+    check_qualified_observations(got, index)
 
 
 def validate_file(path):

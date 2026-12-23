@@ -13,10 +13,12 @@ import (
 	"github.com/Project-Helianthus/helianthus-canbus"
 	"github.com/Project-Helianthus/helianthus-canbus/periodic"
 	"github.com/Project-Helianthus/helianthus-canbus/receiver"
+	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/catalog"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 
 	canbusreg "github.com/Project-Helianthus/helianthus-canbusreg"
+	"github.com/Project-Helianthus/helianthus-canbusreg/driver/rows/bms"
 	"github.com/Project-Helianthus/helianthus-canbusreg/driver/rows/link"
 	"github.com/Project-Helianthus/helianthus-canbusreg/driver/rows/pcs"
 	"github.com/Project-Helianthus/helianthus-canbusreg/driverdata/families"
@@ -185,6 +187,11 @@ type instance struct {
 	// Only the receive loop declares the source. A failed publication
 	// leaves the declaration for the next batch.
 	sourcePublished bool
+	// Also the receive loop's alone: the revision of each candidate published
+	// and not since withdrawn, and the V1.08 conditions the latest status
+	// frames state.
+	published  map[semreg.CandidateID]semreg.Uint64
+	conditions bms.V108Conditions
 
 	mu       sync.Mutex
 	started  bool

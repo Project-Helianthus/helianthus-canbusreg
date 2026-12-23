@@ -204,6 +204,8 @@ func v108Rows() []roweval.NativeRow[Selector] {
 }
 
 // V108Table returns the native rows and the bindings of the V1.08 profile. The
+// current limits, the capacities and the cycle count bind as they do in the V1.04
+// table. The
 // shared SOC, SOH, pack voltage and pack current bind as they do in the V1.04
 // table, with two differences: the SOH is published for either state of the
 // lifetime alarm, because bit 7 is not a validity flag in V1.08, and the
@@ -216,21 +218,22 @@ func v108Rows() []roweval.NativeRow[Selector] {
 // keeps the source sign, and EvaluateV108Frame marks it as direction unstated.
 //
 // The cell voltage extrema of 0x319 are bound to the cell subject by cellBindings
-// when the host resolves a cell; the 0x322 cell temperatures stay native. The protection and
-// warning symbols and the device limits have no binding here, as in the V1.04
-// table: they are listed in the package report.
+// when the host resolves a cell; the 0x322 cell temperatures stay native. The
+// operating status, the charge direction, the protection and warning symbols and
+// the pack power have no binding here, as in the V1.04 table:
+// EvaluateV108Publication adds them.
 func V108Table() roweval.Table[Selector] {
 	average := packReadIn(V108Profile, "average_temperature", "CAN 0x313", "storage.temperature.pack", "unit.kelvin", 10, "")
 	average.Read.ToRegistry.Numeric = &roweval.Affine{Num: 1, Den: 10, Add: kelvinOffset}
 	return roweval.Table[Selector]{
 		Native: v108Rows(),
-		Bindings: []roweval.BindingRow{
+		Bindings: append([]roweval.BindingRow{
 			packReadIn(V108Profile, "pack_current", "CAN 0x313", "storage.pack.current", "unit.ampere", 10, ""),
 			packReadIn(V108Profile, "pack_voltage", "CAN 0x313", "storage.pack.voltage", "unit.volt", 100, ""),
 			packReadIn(V108Profile, "soc", "CAN 0x313", "storage.state.soc", "unit.ratio", 100, ""),
 			packReadIn(V108Profile, "soh", "CAN 0x313", "storage.state.soh", "unit.ratio", 100, ""),
 			average,
-		},
+		}, append(limitBindings(V108Profile), capacityBindings(V108Profile)...)...),
 	}
 }
 
@@ -281,10 +284,15 @@ func V108FrameDisposition(frame canbus.Frame) roweval.Reason {
 // EvaluateV108Frame evaluates one frame under the V1.08 profile. A frame the
 // gate rejects gives its reason and no evaluation.
 func EvaluateV108Frame(frame canbus.Frame, a roweval.Acquired[Selector]) (map[string]roweval.Evaluation, roweval.Reason, error) {
+	return evaluateV108(V108Table(), frame, a)
+}
+
+// evaluateV108 gates one frame and evaluates it under a V1.08 table.
+func evaluateV108(table roweval.Table[Selector], frame canbus.Frame, a roweval.Acquired[Selector]) (map[string]roweval.Evaluation, roweval.Reason, error) {
 	if reason := V108FrameDisposition(frame); reason != "" {
 		return nil, reason, nil
 	}
-	table := withCellBindings(V108Table())
+	table = withCellBindings(table)
 	if frame.ID().Value() == 0x324 && !frame.ID().Extended() {
 		values := make(map[string]string, len(a.Qualifiers.Values)+1)
 		for k, v := range a.Qualifiers.Values {

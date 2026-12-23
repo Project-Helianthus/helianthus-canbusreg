@@ -301,7 +301,7 @@
    "expect": {
     "growatt.bms.link.capacity": {
      "outcome": "fact",
-     "fact": "storage.capacity.charge",
+     "fact": "storage.capacity.full_charge",
      "unit": "unit.ampere_hour",
      "value": "100"
     }
@@ -327,7 +327,7 @@
    "expect": {
     "growatt.bms.link.capacity": {
      "outcome": "fact",
-     "fact": "storage.capacity.charge",
+     "fact": "storage.capacity.full_charge",
      "unit": "unit.ampere_hour",
      "value": "100"
     }
@@ -374,9 +374,21 @@
     "destination": "F4"
    },
    "expect": {
+    "growatt.bms.link.remaining_capacity": {
+     "outcome": "fact",
+     "fact": "storage.capacity.remaining",
+     "unit": "unit.ampere_hour",
+     "value": "60"
+    },
+    "growatt.bms.link.fine_cycles": {
+     "outcome": "fact",
+     "fact": "storage.state.cycle_count",
+     "unit": "unit.one",
+     "value": "2.5"
+    },
     "growatt.bms.link.full_capacity": {
      "outcome": "fact",
-     "fact": "storage.capacity.charge",
+     "fact": "storage.capacity.full_charge",
      "unit": "unit.ampere_hour",
      "value": "100"
     }
@@ -400,9 +412,21 @@
     "destination": "F4"
    },
    "expect": {
+    "growatt.bms.link.remaining_capacity": {
+     "outcome": "fact",
+     "fact": "storage.capacity.remaining",
+     "unit": "unit.ampere_hour",
+     "value": "60"
+    },
+    "growatt.bms.link.fine_cycles": {
+     "outcome": "fact",
+     "fact": "storage.state.cycle_count",
+     "unit": "unit.one",
+     "value": "2.5"
+    },
     "growatt.bms.link.full_capacity": {
      "outcome": "fact",
-     "fact": "storage.capacity.charge",
+     "fact": "storage.capacity.full_charge",
      "unit": "unit.ampere_hour",
      "value": "100"
     }
@@ -434,7 +458,7 @@
    "count_valid": false
   },
   {
-   "name": "180B remaining capacity is never a charge capacity",
+   "name": "180B remaining capacity is never a full capacity",
    "table": "fine",
    "family": "180B",
    "payload": "e803190007095802",
@@ -449,12 +473,21 @@
     "destination": "F4"
    },
    "expect": {
+    "growatt.bms.link.fine_cycles": {
+     "outcome": "fact",
+     "fact": "storage.state.cycle_count",
+     "unit": "unit.one",
+     "value": "2.5"
+    },
     "growatt.bms.link.remaining_capacity": {
-     "outcome": "none"
+     "outcome": "fact",
+     "fact": "storage.capacity.remaining",
+     "unit": "unit.ampere_hour",
+     "value": "60"
     },
     "growatt.bms.link.full_capacity": {
      "outcome": "fact",
-     "fact": "storage.capacity.charge",
+     "fact": "storage.capacity.full_charge",
      "unit": "unit.ampere_hour",
      "value": "100"
     }

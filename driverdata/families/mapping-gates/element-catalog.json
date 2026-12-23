@@ -9257,6 +9257,96 @@
             "version": "1.1.0"
           }
         },
+        "id": "storage.capacity.full_charge",
+        "version": "1.1.0"
+      },
+      "element_kind": "fact",
+      "disposition": "member",
+      "planes": [
+        "energy"
+      ],
+      "admission": {
+        "arm": "matter_baseline",
+        "evidence": [
+          "https://github.com/Project-Helianthus/helianthus-docs-semantic/blob/main/api/v1/packs/storage-bms-v1.md",
+          "https://github.com/Project-Helianthus/helianthus-docs-semantic/issues/175"
+        ]
+      },
+      "attributes": {
+        "value_kind": "quantity",
+        "subject": {
+          "status": "resolved",
+          "dimension": {
+            "owner": {
+              "kind": "pack",
+              "pack": {
+                "id": "helianthus.pack.storage",
+                "version": "1.1.0"
+              }
+            },
+            "id": "storage.dimension.pack",
+            "version": "1.1.0"
+          },
+          "kind": "resource.battery_pack"
+        },
+        "aggregation": "member",
+        "direction": "non_negative"
+      }
+    },
+    {
+      "ref": {
+        "owner": {
+          "kind": "pack",
+          "pack": {
+            "id": "helianthus.pack.storage",
+            "version": "1.1.0"
+          }
+        },
+        "id": "storage.capacity.remaining",
+        "version": "1.1.0"
+      },
+      "element_kind": "fact",
+      "disposition": "member",
+      "planes": [
+        "energy"
+      ],
+      "admission": {
+        "arm": "matter_baseline",
+        "evidence": [
+          "https://github.com/Project-Helianthus/helianthus-docs-semantic/blob/main/api/v1/packs/storage-bms-v1.md",
+          "https://github.com/Project-Helianthus/helianthus-docs-semantic/issues/175"
+        ]
+      },
+      "attributes": {
+        "value_kind": "quantity",
+        "subject": {
+          "status": "resolved",
+          "dimension": {
+            "owner": {
+              "kind": "pack",
+              "pack": {
+                "id": "helianthus.pack.storage",
+                "version": "1.1.0"
+              }
+            },
+            "id": "storage.dimension.pack",
+            "version": "1.1.0"
+          },
+          "kind": "resource.battery_pack"
+        },
+        "aggregation": "member",
+        "direction": "non_negative"
+      }
+    },
+    {
+      "ref": {
+        "owner": {
+          "kind": "pack",
+          "pack": {
+            "id": "helianthus.pack.storage",
+            "version": "1.1.0"
+          }
+        },
         "id": "storage.cell.voltage_maximum",
         "version": "1.1.0"
       },
@@ -9872,6 +9962,52 @@
             "version": "1.1.0"
           }
         },
+        "id": "storage.limit.charge_current",
+        "version": "1.1.0"
+      },
+      "element_kind": "fact",
+      "disposition": "member",
+      "planes": [
+        "energy"
+      ],
+      "admission": {
+        "arm": "two_vendors",
+        "evidence": [
+          "https://github.com/Project-Helianthus/helianthus-docs-semantic/blob/main/api/v1/packs/storage-bms-v1.md",
+          "https://github.com/Project-Helianthus/helianthus-docs-semantic/issues/172"
+        ],
+        "research_report": "https://github.com/Project-Helianthus/helianthus-docs-semantic/issues/172"
+      },
+      "attributes": {
+        "value_kind": "quantity",
+        "subject": {
+          "status": "resolved",
+          "dimension": {
+            "owner": {
+              "kind": "pack",
+              "pack": {
+                "id": "helianthus.pack.storage",
+                "version": "1.1.0"
+              }
+            },
+            "id": "storage.dimension.pack",
+            "version": "1.1.0"
+          },
+          "kind": "resource.battery_pack"
+        },
+        "aggregation": "not_applicable",
+        "direction": "non_negative"
+      }
+    },
+    {
+      "ref": {
+        "owner": {
+          "kind": "pack",
+          "pack": {
+            "id": "helianthus.pack.storage",
+            "version": "1.1.0"
+          }
+        },
         "id": "storage.limit.charge_power",
         "version": "1.1.0"
       },
@@ -9903,6 +10039,52 @@
             "version": "1.1.0"
           },
           "kind": "resource.storage_interface"
+        },
+        "aggregation": "not_applicable",
+        "direction": "non_negative"
+      }
+    },
+    {
+      "ref": {
+        "owner": {
+          "kind": "pack",
+          "pack": {
+            "id": "helianthus.pack.storage",
+            "version": "1.1.0"
+          }
+        },
+        "id": "storage.limit.discharge_current",
+        "version": "1.1.0"
+      },
+      "element_kind": "fact",
+      "disposition": "member",
+      "planes": [
+        "energy"
+      ],
+      "admission": {
+        "arm": "two_vendors",
+        "evidence": [
+          "https://github.com/Project-Helianthus/helianthus-docs-semantic/blob/main/api/v1/packs/storage-bms-v1.md",
+          "https://github.com/Project-Helianthus/helianthus-docs-semantic/issues/172"
+        ],
+        "research_report": "https://github.com/Project-Helianthus/helianthus-docs-semantic/issues/172"
+      },
+      "attributes": {
+        "value_kind": "quantity",
+        "subject": {
+          "status": "resolved",
+          "dimension": {
+            "owner": {
+              "kind": "pack",
+              "pack": {
+                "id": "helianthus.pack.storage",
+                "version": "1.1.0"
+              }
+            },
+            "id": "storage.dimension.pack",
+            "version": "1.1.0"
+          },
+          "kind": "resource.battery_pack"
         },
         "aggregation": "not_applicable",
         "direction": "non_negative"
@@ -11154,6 +11336,51 @@
         "arm": "accepted_pack",
         "evidence": [
           "https://github.com/Project-Helianthus/helianthus-docs-semantic/blob/f4f62ce20ce4b643f8f7d75d97063a1b0d346cee/api/v1/packs/storage-bms-v1.md"
+        ]
+      },
+      "attributes": {
+        "value_kind": "symbol",
+        "subject": {
+          "status": "resolved",
+          "dimension": {
+            "owner": {
+              "kind": "pack",
+              "pack": {
+                "id": "helianthus.pack.storage",
+                "version": "1.1.0"
+              }
+            },
+            "id": "storage.dimension.pack",
+            "version": "1.1.0"
+          },
+          "kind": "resource.battery_pack"
+        },
+        "aggregation": "not_applicable",
+        "direction": "not_applicable"
+      }
+    },
+    {
+      "ref": {
+        "owner": {
+          "kind": "pack",
+          "pack": {
+            "id": "helianthus.pack.storage",
+            "version": "1.1.0"
+          }
+        },
+        "id": "storage.status.charge_direction",
+        "version": "1.1.0"
+      },
+      "element_kind": "fact",
+      "disposition": "member",
+      "planes": [
+        "diagnostic"
+      ],
+      "admission": {
+        "arm": "matter_baseline",
+        "evidence": [
+          "https://github.com/Project-Helianthus/helianthus-docs-semantic/blob/main/api/v1/packs/storage-bms-v1.md",
+          "https://github.com/Project-Helianthus/helianthus-docs-semantic/issues/175"
         ]
       },
       "attributes": {

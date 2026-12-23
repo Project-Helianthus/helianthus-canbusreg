@@ -56,6 +56,60 @@ def set_member(profile, source, member, value):
     return change
 
 
+ROW_MEMBERS = (
+    "profile", "source", "frame", "native", "element", "dimension", "quals", "disposition", "grade", "reason",
+)
+NATIVE_REASON = "no_storage_element_for_date_and_time"
+
+
+def changed_rows(profile, source, **changes):
+    """The inventory with the named members of one row replaced."""
+    found = 0
+    rows = []
+    for item in gate.ROWS:
+        if (item[0], item[1]) == (profile, source):
+            members = dict(zip(ROW_MEMBERS, item))
+            members.update(changes)
+            item = tuple(members[name] for name in ROW_MEMBERS)
+            found += 1
+        rows.append(item)
+    if found != 1:
+        raise AssertionError(f"inventory row {profile} {source}: {found}")
+    return tuple(rows)
+
+
+def mapped_rows(*elements):
+    """Every mapped inventory row of the named elements."""
+    return [item for item in gate.ROWS if item[4] in elements and item[7] == "mapped"]
+
+
+def withheld(profile, source):
+    """The inventory with one row kept native."""
+    return changed_rows(profile, source, element=None, disposition="not_admitted", reason=NATIVE_REASON)
+
+
+def reject_inventory(error, **replaced):
+    """Change the inventory, publish the record it gives and require the named rule to refuse it.
+
+    The record agrees with the changed inventory, so only the rule can refuse it.
+    """
+    saved = {name: getattr(gate, name) for name in replaced}
+    for name, value in replaced.items():
+        setattr(gate, name, value)
+    try:
+        document = gate.document()
+        try:
+            gate.validate_contract(document)
+        except ValueError as exc:
+            if str(exc) != error:
+                raise AssertionError(f"{error}: {exc}") from exc
+        else:
+            raise AssertionError(f"{error} accepted: {sorted(replaced)}")
+    finally:
+        for name, value in saved.items():
+            setattr(gate, name, value)
+
+
 def test_missing_and_malformed():
     """A missing path and a malformed document are refused before mapping.
 
@@ -108,7 +162,7 @@ def test_header_and_identity():
 def alternate(member, current):
     """A different value for one field member."""
     if member == "disposition":
-        return "mapped" if current != "mapped" else "waiting"
+        return "mapped" if current != "mapped" else "not_admitted"
     if member == "emitted":
         return not current
     if member == "grade":
@@ -122,13 +176,6 @@ def alternate(member, current):
     if current:
         return None
     return "other"
-
-
-def set_package_member(index, member, value):
-    """Replace one member of one package E row."""
-    def change(document):
-        document["package_e_elements"][index][member] = value
-    return change
 
 
 def flip(profile, source, member):
@@ -148,11 +195,13 @@ def test_profile_and_field_members():
         ("v1_04", "pack_voltage"),
         ("v1_04", "charge_voltage_limit"),
         ("v1_04", "remaining_capacity"),
+        ("v1_04", "maximum_cell_voltage"),
+        ("monitor", "work_mode"),
     )
     members = (
         "source", "frame", "native_unit", "element", "dimension", "qualifiers",
         "conversion", "disposition", "grade", "subject_kind", "measurement_point",
-        "loss", "emitted", "package_e", "reason",
+        "loss", "emitted", "cell_index", "reason",
     )
     for profile, source in samples:
         for member in members:
@@ -162,8 +211,8 @@ def test_profile_and_field_members():
     reject(set_member("pcs_parallel", "summary_current", "qualifiers", []), "qualifiers")
 
 
-def test_conversions_and_package_e():
-    """The four unit-rule conversions and each package E element are refused when altered."""
+def test_conversions_and_blocks():
+    """The unit-rule conversions, the symbol crosswalks and each record block are refused when altered."""
     reject(lambda document: row(document, "v1_04", "pack_voltage").update(element="storage.energy.charged"), "element")
     soc = ("v1_04", "state_of_charge")
     reject(lambda document: row(document, *soc)["conversion"]["factor"].update(coefficient="2"), "conversion")
@@ -198,152 +247,387 @@ def test_conversions_and_package_e():
     finally:
         gate.UNIT_CONVERSION.clear()
         gate.UNIT_CONVERSION.update(saved)
-    reject(lambda document: document["package_e_elements"].pop(), "package_e_elements")
-    for index, item in enumerate(gate.load()["package_e_elements"]):
-        reject(set_package_member(index, "element", item["element"] + "_other"), "package_e_elements")
-        reject(set_package_member(index, "concern", "other"), "package_e_elements")
-        reject(set_package_member(index, "dimension", "module"), "package_e_elements")
+    for code in ("0", "1", "2", "3"):
+        reject(lambda document: row(document, "v1_04", "operating_state")["conversion"]["symbols"].update({code: "idle"}),
+               "conversion")
+    for member in gate.cell_resource():
+        reject(lambda document: document["cell_resource"].update({member: "other"}), "cell_resource")
+    for index, item in enumerate(gate.source_precedence()):
+        for member in item:
+            reject(lambda document: document["source_precedence"][index].update({member: "other"}), "source_precedence")
+    for member in ("dimension", "source", "required", "required_for"):
+        reject(lambda document: document["identity"]["resources"]["cell"].update({member: "other"}), "resources")
+    for member, error in (
+        ("kind", "kind_not_member"),
+        ("anchor_class", "anchor_class_mismatch"),
+        ("anchor_basis", "invalid_value"),
+        ("anchor_source", "anchor_source_not_allowed"),
+        ("identification_scheme", "invalid_value"),
+        ("parent_kind", "kind_not_member"),
+        ("evidence", "invalid_value"),
+    ):
+        reject(lambda document: document["graph"]["resources"][1].update({member: "other"}), error)
     reject(lambda document: document["field_rules"][0].update(target="storage.pack.power"), "field_rules")
     reject(lambda document: document["graph"]["resources"][0].update(kind="resource.not_a_catalog_kind"), "kind_not_member")
     reject(lambda document: document.update(plane="physical"), "plane_membership_stated")
     reject(lambda document: document["graph"]["resources"][0].update(planes=["physical"]), "plane_membership_stated")
 
 
-def test_module_source_is_not_pack():
-    """A module-sourced state of charge is withheld, and publishing it as the pack's is refused."""
-    field = row(gate.load(), "link", "fine_state_of_charge")
-    if field["emitted"] or field["disposition"] != "not_admitted" or field["dimension"] != "module":
-        raise AssertionError("link fine_state_of_charge is published as the pack's state of charge")
-    if field["reason"] != "module_report_is_not_the_pack":
-        raise AssertionError("link fine_state_of_charge reason")
-    print("link fine_state_of_charge withheld: PASS")
+def test_stated_pack_facts():
+    """Each limit, capacity, count and direction is on the pack for each profile that states it.
 
-    def as_pack(document):
-        found = row(document, "link", "fine_state_of_charge")
-        found.update(
-            element="storage.state.soc", dimension="pack", disposition="mapped",
-            subject_kind="resource.battery_pack", measurement_point="pack_as_a_whole",
-            emitted=True, reason=None,
-        )
-    reject(as_pack, "module_source_emitted_as_pack")
-    reject(set_member("link", "maximum_cell_voltage", "emitted", True), "module_source_emitted_as_pack")
+    Every mapped row of the six elements is withheld alone. The LINK full capacity
+    rows are refused by the LINK full capacity rule.
+    """
+    rows = mapped_rows(*gate.STATED_PACK_FACTS)
+    for item in rows:
+        profile, source = item[0], item[1]
+        link_full = profile == "link" and source in gate.LINK_FULL_CAPACITY_SOURCES
+        reject_inventory("link_full_capacity" if link_full else "stated_pack_fact", ROWS=withheld(profile, source))
+    seen = {(item[0], item[4]) for item in rows}
+    want = {(profile, element) for element, profiles in gate.STATED_PACK_FACTS.items() for profile in profiles}
+    if seen != want:
+        raise AssertionError("stated pack facts")
+    # A fact that the profile does not state is refused too: the 0x63X capacity has no unit.
+    reject_inventory("stated_pack_fact", ROWS=changed_rows(
+        "pcs_parallel", "full_charge_capacity", native="Ah", element="storage.capacity.full_charge",
+        disposition="mapped", reason=None,
+    ))
+    print(f"stated pack facts: all {len(rows)} withheld rows rejected")
 
 
-CYCLE_SOURCES = (
-    ("v1_04", "cycle_count", "0x314", []),
-    ("pcs_standard", "cycle_count", "0x314", []),
-    ("pcs_extended", "cycle_count", "0x1904", [{"name": "slot", "role": "stack_address"}]),
-    ("pcs_gauge", "fine_cycle_count", "0x316", []),
-    ("pcs_parallel", "cycle_count", "0x63X", [{"name": "bank", "role": "caller_resolved_bank"}]),
+def test_cumulative_charge_is_not_written():
+    """No profile writes the cumulative charge, and a LINK full capacity is the full charge."""
+    rows = mapped_rows("storage.capacity.full_charge", "storage.capacity.remaining")
+    for item in rows:
+        reject_inventory("cumulative_charge_written", ROWS=changed_rows(
+            item[0], item[1], element="storage.capacity.charge",
+        ))
+    reject_inventory("cumulative_charge_written", ROWS=changed_rows(
+        "monitor", "cumulative_charge", native="Ah", element="storage.capacity.charge",
+        disposition="mapped", reason=None,
+    ))
+    for source in ("capacity", "full_charge_capacity"):
+        field = row(gate.load(), "link", source)
+        if field["element"] != "storage.capacity.full_charge" or field["emitted"] is not True:
+            raise AssertionError(f"link {source} is not the full charge")
+        reject_inventory("link_full_capacity", ROWS=changed_rows("link", source, element="storage.capacity.remaining"))
+    print("cumulative charge: REJECTED")
+
+
+def test_native_reasons():
+    """A native row has a stated reason, and no element that the pack has is called absent or waiting."""
+    reject_inventory("native_reason", ROWS=changed_rows("v1_04", "chemistry", reason="waits_for_the_pack"))
+    for reason, element in gate.ABSENT_ELEMENTS.items():
+        if not any(item[9] == reason for item in gate.ROWS):
+            raise AssertionError(f"unused reason {reason}")
+        catalog = copy.deepcopy(gate.catalog_document())
+        added = copy.deepcopy(next(
+            item for item in catalog["elements"] if item["ref"]["id"] == "storage.pack.voltage"
+        ))
+        added["ref"]["id"] = element
+        catalog["elements"].append(added)
+        try:
+            gate.validate_contract(gate.load(), catalog)
+        except ValueError as exc:
+            if str(exc) != "element_exists":
+                raise AssertionError(f"element_exists: {exc}") from exc
+        else:
+            raise AssertionError(f"element_exists accepted: {element}")
+    for disposition in ("waiting", "missing"):
+        saved = gate.ROWS
+        gate.ROWS = changed_rows("v1_04", "chemistry", disposition=disposition)
+        try:
+            gate.document()
+        except RuntimeError as exc:
+            if str(exc) != "chemistry":
+                raise AssertionError(f"{disposition}: {exc}") from exc
+        else:
+            raise AssertionError(f"{disposition} row accepted")
+        finally:
+            gate.ROWS = saved
+    print("native reasons: REJECTED")
+
+
+def test_units_and_symbols_follow_the_pack():
+    """Each mapped element has the dimension, unit or symbols the gate states for it."""
+    elements = sorted({item[4] for item in gate.ROWS if item[4] is not None})
+    for element in elements:
+        if element in gate.ELEMENT_UNITS:
+            units = {**gate.ELEMENT_UNITS, element: "unit.watt"}
+            reject_inventory("element_unit", ELEMENT_UNITS=units)
+        else:
+            symbols = {**gate.ELEMENT_SYMBOLS, element: {"charging"}}
+            reject_inventory("element_symbol", ELEMENT_SYMBOLS=symbols)
+        catalog = copy.deepcopy(gate.catalog_document())
+        fact = next(item for item in catalog["elements"] if item["ref"]["id"] == element)
+        fact["attributes"]["subject"]["dimension"]["id"] = "storage.dimension.module"
+        try:
+            gate.check_units(gate.load(), gate.graph_rules.Index(catalog))
+        except ValueError as exc:
+            if str(exc) != "element_dimension":
+                raise
+        else:
+            raise AssertionError(f"element_dimension accepted: {element}")
+    print(f"storage pack fields: all {len(elements)} elements checked")
+
+
+def test_standby_states_no_direction():
+    """Standby and static publish no charge direction, even with a pack symbol."""
+    for source, code in (("operating_state", "1"), ("work_mode", "0")):
+        crosswalks = copy.deepcopy(gate.CROSSWALKS)
+        crosswalks[source][1][code] = "idle"
+        reject_inventory("standby_states_a_direction", CROSSWALKS=crosswalks)
+        crosswalks = copy.deepcopy(gate.CROSSWALKS)
+        crosswalks[source][1]["2"] = "resting"
+        reject_inventory("element_symbol", CROSSWALKS=crosswalks)
+    print("standby direction: REJECTED")
+
+
+def test_cells():
+    """A cell fact needs the frame's index, is a voltage extremum and has the pack as parent."""
+    for profile, source in gate.CELL_INDEX:
+        field = row(gate.load(), profile, source)
+        if field["emitted"] or field["subject_kind"] != "resource.battery_cell":
+            raise AssertionError(f"{profile} {source} is not an unpublished cell fact")
+        reject_inventory("cell_extremum_withheld", ROWS=withheld(profile, source))
+    unindexed = (
+        ("link", "maximum_cell_voltage", "storage.cell.voltage_maximum"),
+        ("pcs_standard", "location_maximum_cell_voltage", "storage.cell.voltage_maximum"),
+        ("pcs_standard", "location_minimum_cell_voltage", "storage.cell.voltage_minimum"),
+    )
+    for profile, source, element in unindexed:
+        reject_inventory("cell_without_index", ROWS=changed_rows(
+            profile, source, element=element, disposition="mapped", reason=None,
+        ))
+    reject_inventory("cell_without_index", ROWS=changed_rows(
+        "monitor", "maximum_cell_temperature", element="storage.temperature.cell",
+        disposition="mapped", reason=None,
+    ))
+    for parent in ("resource.battery_module", "resource.battery"):
+        graph = copy.deepcopy(gate.GRAPH)
+        graph["resources"][1]["parent_kind"] = parent
+        reject_inventory("cell_parent", GRAPH=graph)
+    graph = copy.deepcopy(gate.GRAPH)
+    del graph["resources"][1]
+    reject_inventory("cell_parent", GRAPH=graph)
+    if gate.profiles_without_index() != ["common", "pcs_gauge"]:
+        raise AssertionError("profiles without a cell index")
+    if gate.load()["cell_resource"]["profiles_without_index"] != ["common", "pcs_gauge"]:
+        raise AssertionError("published profiles without a cell index")
+    print("cell resources: REJECTED")
+
+
+def test_module_source():
+    """A LINK pack or cell fact keeps the address of the module that sent it."""
+    rows = [item for item in gate.ROWS if item[0] == "link" and item[7] == "mapped"]
+    for item in rows:
+        reject_inventory("module_source_dropped", ROWS=changed_rows("link", item[1], quals=""))
+        reject_inventory("module_source_dropped", ROWS=changed_rows("link", item[1], quals="slot:other"))
+    print(f"module source: all {len(rows)} link rows checked")
+
+
+def test_second_source_is_stated():
+    """Where a profile states a pack value twice, the gate names the source that supplies it."""
+    for index, entry in enumerate(gate.PRECEDENCE):
+        profile, element, supplier, ranked, native = entry
+        others = gate.PRECEDENCE[:index] + gate.PRECEDENCE[index + 1:]
+        reject_inventory("second_source_unstated", PRECEDENCE=others)
+        for changed in (
+            (profile, element, "remaining_capacity", ranked, native),
+            (profile, element, supplier, ("remaining_capacity",), native),
+            ("monitor", element, supplier, ranked, native),
+            (profile, "storage.state.soh", supplier, ranked, native),
+        ):
+            reject_inventory("second_source_unstated", PRECEDENCE=others + (changed,))
+    reject_inventory("second_source_unstated", ROWS=changed_rows(
+        "pcs_gauge", "full_charge_capacity_estimate", element="storage.capacity.full_charge",
+        disposition="mapped", reason=None,
+    ))
+    print("second sources: REJECTED")
+
+
+def test_publication_is_stated():
+    """Every mapped row says whether the driver publishes it, and each unpublished row has its reason."""
+    document = gate.load()
+    unpublished = gate.unpublished_sources()
+    for profile in document["profiles"]:
+        for field in profile["fields"]:
+            key = (profile["id"], field["source"])
+            want = field["disposition"] == "mapped" and key not in unpublished
+            if field["emitted"] is not want:
+                raise AssertionError(f"{key} emitted")
+            if field["disposition"] == "mapped":
+                reject(set_member(*key, "emitted", not want), "emitted")
+    for index, item in enumerate(document["unpublished"]):
+        if item["reason"] not in gate.UNPUBLISHED_REASONS:
+            raise AssertionError(f"unpublished reason {item['reason']}")
+        for member in ("profile", "reason", "sources"):
+            reject(lambda changed: changed["unpublished"][index].update({member: "other"}), "unpublished")
+    reject(lambda changed: changed["unpublished"].pop(), "unpublished")
+    totals = [sum(field["emitted"] for field in profile["fields"]) for profile in document["profiles"]]
+    if totals != [10, 11, 6, 5, 3, 0, 0, 10, 8]:
+        raise AssertionError(f"published totals {totals}")
+    print("publication statements: PASS")
+
+
+V104_MUTATIONS = (
+    (("profile",), "pcs_standard"),
+    (("dimension",), "storage.dimension.interface"),
+    (("retain_native",), False),
+    (("retain_native",), 1),
+    (("pack_power", "target"), "storage.pack.current"),
+    (("pack_power", "frame"), "0x311"),
+    (("pack_power", "inputs", 0), "output_port_voltage"),
+    (("pack_power", "inputs", 1), "discharge_current_limit"),
+    (("pack_power", "input_scope"), "latest_available"),
+    (("pack_power", "missing_input"), "substitute_zero"),
+    (("pack_power", "operation"), "add"),
+    (("pack_power", "unit"), "unit.ampere"),
+    (("pack_power", "sign"), "charge_positive"),
+    (("pack_power", "quality"), None),
+    (("pack_power", "origin"), "native_observation"),
+    (("pack_power", "evidence"), "one_input"),
+    (("operating", "target"), "storage.status.protection"),
+    (("operating", "frame"), "0x312"),
+    (("operating", "source"), "system_state"),
+    (("operating", "mask"), "0x000F"),
+    (("operating", "mapping_basis"), "inferred"),
+    (("operating", "symbols", "0"), "storage.status.operating.standby"),
+    (("operating", "symbols", "1"), "storage.status.operating.active"),
+    (("operating", "symbols", "2"), None),
+    (("operating", "symbols", "3"), None),
+    (("conditions", "frame"), "0x313"),
+    (("conditions", "named_bits_order"), "0_to_7"),
+    (("conditions", "set_when"), "any_bit_set"),
+    (("conditions", "clear_when"), "admitted_or_missing_frame"),
+    (("conditions", "clear_scope"), "until_next_frame"),
+    (("conditions", "protection", "target"), "storage.status.alarm"),
+    (("conditions", "protection", "set"), "storage.status.protection.clear"),
+    (("conditions", "protection", "clear"), "storage.status.protection.active"),
+    (("conditions", "protection", "named_bits_by_byte", "0", 0), None),
+    (("conditions", "protection", "named_bits_by_byte", "1", 7), "other protection"),
+    (("conditions", "warning", "target"), "storage.status.alarm"),
+    (("conditions", "warning", "set"), "storage.status.warning.clear"),
+    (("conditions", "warning", "clear"), "storage.status.warning.present"),
+    (("conditions", "warning", "named_bits_by_byte", "2", 2), "other warning"),
+    (("conditions", "warning", "named_bits_by_byte", "3", 7), None),
+    (("fault_lists", "frame"), "0x313"),
+    (("fault_lists", "no_member_bit_set"), "no_value"),
+    (("fault_lists", "faults", "target"), "storage.status.alarm"),
+    (("fault_lists", "faults", "member_masks", "unspecified"), "0xffff"),
+    (("fault_lists", "charge_faults", "member_masks", "battery_too_cold"), "0x0020"),
 )
-CYCLE_GRADES = {"pcs_parallel": "Unknown"}
+V108_MUTATIONS = (
+    (("profile",), "v1_04"),
+    (("conditions", "frames"), ["0x312"]),
+    (("conditions", "set_when"), "any_bit_set"),
+    (("conditions", "clear_when"), "all_named_bits_clear_in_admitted_frame"),
+    (("conditions", "held_when"), "never"),
+    (("conditions", "no_value_when"), "never"),
+    (("conditions", "age_bound"), "one_second"),
+    (("conditions", "protection", "named_bits_by_frame_byte", "0x312", "1", 7), None),
+    (("conditions", "protection", "named_bits_by_frame_byte", "0x323", "6", 0), "other protection"),
+    (("conditions", "warning", "named_bits_by_frame_byte", "0x323", "7", 7), None),
+)
 
 
-def test_pack_cycle_counts_are_mapped():
-    """Five selectors map the pack count unchanged. The module report stays withheld.
+def test_qualified_observations():
+    """Refuse drift in frame selection, signed derivation, status and fault rules of both profiles."""
+    def replace(document, entry, path, value):
+        parent = document["qualified_observations"][entry]
+        for key in path[:-1]:
+            parent = parent[key]
+        parent[path[-1]] = value
 
-    Each selector's cycle row is read from the record, field by field. The mapped
-    emitted totals of the six selectors, in selector order, are 5, 5, 5, 1, 3, 0.
-    """
+    for entry, mutations in enumerate((V104_MUTATIONS, V108_MUTATIONS)):
+        for path, value in mutations:
+            reject(lambda document: replace(document, entry, path, value), "qualified_observations")
+    reject(lambda document: document["qualified_observations"].pop(), "qualified_observations")
+    print("qualified observations: all record mutations rejected")
+
+
+def test_qualified_native_evidence():
+    """The qualified frames cite the native contract page and revision of their profile."""
+    for entry, revision in enumerate(("V1.04 Rev_04", "V1.08")):
+        evidence = gate.load()["qualified_observations"][entry].get("native_evidence")
+        assert evidence is not None, "qualified observations lack native evidence"
+        assert evidence["revision"] == revision
+        reject(lambda document: document["qualified_observations"][entry].pop("native_evidence"),
+               "qualified_observations")
+        for key in ("contract", "revision"):
+            reject(lambda document: document["qualified_observations"][entry]["native_evidence"].update({key: ""}),
+                   "qualified_observations")
+
+
+def test_qualified_symbol_losses():
+    """Each status crosswalk declares loss and cannot claim symbol-only recovery."""
+    for entry in (0, 1):
+        for path in (("operating",), ("conditions", "protection"), ("conditions", "warning")):
+            def crosswalk(document):
+                rule = document["qualified_observations"][entry]
+                for key in path:
+                    rule = rule[key]
+                return rule
+
+            losses = crosswalk(gate.load()).get("loss")
+            assert losses and losses[0]["kind"] == "symbol", f"{path} lacks symbol loss"
+            assert losses[0]["reversible"] is False
+            reject(lambda document: crosswalk(document).pop("loss"), "qualified_observations")
+            for key, value in (("kind", "unit"), ("reversible", True), ("reversible", 0), ("description", "")):
+                reject(lambda document: crosswalk(document)["loss"][0].update({key: value}), "qualified_observations")
+
+
+def test_qualified_observation_catalog_target():
+    """The signed product must still target a pack quantity in the live catalog."""
     document = gate.load()
-    for profile, source, frame, qualifiers in CYCLE_SOURCES:
-        field = row(document, profile, source)
-        want = {
-            "frame": frame, "native_unit": "cycles", "element": "storage.state.cycle_count",
-            "dimension": "pack", "qualifiers": qualifiers, "disposition": "mapped",
-            "grade": CYCLE_GRADES.get(profile, "Proven"), "subject_kind": "resource.battery_pack",
-            "measurement_point": "pack_as_a_whole", "loss": [], "emitted": True,
-            "package_e": None, "reason": None,
-        }
-        for member, value in want.items():
-            if field[member] != value:
-                raise AssertionError(f"{profile} {source} {member}: {field[member]!r}")
-        conversion = field["conversion"]
-        if conversion["rule"] != "count_unchanged" or conversion["canonical_unit"] is not None:
-            raise AssertionError(f"{profile} {source} conversion")
-        if conversion["factor"] != gate.ONE or conversion["offset"] != gate.ZERO:
-            raise AssertionError(f"{profile} {source} factor")
-    link = row(document, "link", "fine_cycle_count")
-    if (link["frame"], link["dimension"], link["disposition"], link["element"], link["emitted"], link["reason"], link["grade"]) != (
-        "0x180B", "module", "not_admitted", None, False, "module_report_is_not_the_pack", "Proven",
+    for path, value in (
+        (("value_kind",), "symbol"),
+        (("subject", "kind"), "resource.storage_interface"),
+        (("subject", "dimension", "id"), "storage.dimension.interface"),
     ):
-        raise AssertionError("link fine_cycle_count is not withheld as a module report")
-    if row(document, "link", "fine_cycle_count")["qualifiers"] != [{"name": "slot", "role": "module_source"}]:
-        raise AssertionError("link fine_cycle_count lost its module source")
-    totals = [
-        sum(1 for field in profile["fields"] if field["disposition"] == "mapped" and field["emitted"])
-        for profile in document["profiles"]
-    ]
-    if [profile["id"] for profile in document["profiles"]] != list(gate.SELECTORS) or totals != [5, 5, 5, 1, 3, 0]:
-        raise AssertionError(f"emitted totals {totals}")
-    if any(item["element"] == "storage.state.cycle_count" for item in document["package_e_elements"]):
-        raise AssertionError("cycle count still waits as a package E element")
-    print("pack cycle counts: PASS")
-
-
-def test_pack_cycle_count_refusals():
-    """A module mapped as a pack, lost qualifiers, a higher grade and split dispositions are refused.
-
-    Each mutation changes one member of one cycle row alone.
-    """
-    def module_as_pack(document):
-        row(document, "link", "fine_cycle_count").update(
-            element="storage.state.cycle_count", dimension="pack", disposition="mapped",
-            subject_kind="resource.battery_pack", measurement_point="pack_as_a_whole",
-            emitted=True, reason=None,
-        )
-    reject(module_as_pack, "module_source_emitted_as_pack")
-    reject(set_member("link", "fine_cycle_count", "emitted", True), "module_source_emitted_as_pack")
-    reject(set_member("link", "fine_cycle_count", "disposition", "mapped"), "disposition")
-    reject(set_member("link", "fine_cycle_count", "reason", None), "reason")
-    reject(set_member("pcs_extended", "cycle_count", "qualifiers", []), "qualifiers")
-    reject(set_member("pcs_parallel", "cycle_count", "qualifiers", []), "qualifiers")
-    reject(set_member("pcs_parallel", "cycle_count", "qualifiers", [{"name": "slot", "role": "stack_address"}]), "qualifiers")
-    reject(set_member("pcs_extended", "cycle_count", "qualifiers", [{"name": "bank", "role": "caller_resolved_bank"}]), "qualifiers")
-    reject(set_member("pcs_parallel", "cycle_count", "grade", "Hypothesis"), "grade")
-    reject(set_member("pcs_parallel", "cycle_count", "grade", "Proven"), "grade")
-    reject(set_member("pcs_gauge", "fine_cycle_count", "grade", "Unknown"), "grade")
-    for profile, source, _frame, _qualifiers in CYCLE_SOURCES:
-        reject(set_member(profile, source, "disposition", "waiting"), "disposition")
-        reject(set_member(profile, source, "emitted", False), "emitted")
-        reject(set_member(profile, source, "package_e", "cycle_count"), "package_e")
-        reject(set_member(profile, source, "subject_kind", None), "subject_kind")
-        reject(set_member(profile, source, "measurement_point", None), "measurement_point")
-        reject(set_member(profile, source, "dimension", "module"), "dimension")
-        reject(set_member(profile, source, "element", None), "element")
-        reject(set_member(profile, source, "frame", "0x31F"), "frame")
-        reject(set_member(profile, source, "native_unit", "unassigned"), "native_unit")
-        reject(set_member(profile, source, "conversion", None), "conversion")
-    reject(lambda document: row(document, "v1_04", "cycle_count")["conversion"].update(canonical_unit="unit.one"), "conversion")
-    reject(lambda document: row(document, "v1_04", "cycle_count")["conversion"]["factor"].update(coefficient="2"), "conversion")
-    reject(lambda document: row(document, "v1_04", "cycle_count")["conversion"].update(rule="identity"), "conversion")
-    reject(lambda document: row(document, "pcs_standard", "cycle_count")["loss"].append({"kind": "unit", "reversible": True}), "loss")
-    reject(lambda document: document["package_e_elements"].append(
-        {"concern": "cycle_count", "element": "storage.state.cycle_count", "dimension": "pack"}), "package_e_elements")
-    reject(lambda document: document["field_rules"].pop(), "field_rules")
-    document = gate.load()
-    catalog = copy.deepcopy(gate.catalog_document())
-    catalog["elements"] = [item for item in catalog["elements"] if item["ref"]["id"] != "storage.state.cycle_count"]
-    try:
-        gate.validate_contract(document, catalog)
-    except (ValueError, RuntimeError):
-        print("cycle count absent from the catalog: REJECTED")
-    else:
-        raise AssertionError("mapped cycle count accepted without its catalog element")
+        catalog = gate.catalog_document()
+        fact = next(item for item in catalog["elements"] if item["ref"]["id"] == "storage.pack.power")
+        parent = fact["attributes"]
+        for key in path[:-1]:
+            parent = parent[key]
+        parent[path[-1]] = value
+        try:
+            gate.validate_contract(document, catalog)
+        except ValueError as exc:
+            if str(exc) != "qualified_observation_target":
+                raise
+        else:
+            raise AssertionError(f"catalog target drift accepted at {path}")
+    print("qualified observation catalog target drift: REJECTED")
 
 
 def test_page_rows_follow_record():
-    """A page row whose disposition, element or conversion drifts from the record is refused."""
+    """Refuse drift in the page's native citations, fields or named bits."""
     original = gate.DOC.read_text(encoding="utf-8")
+    contracts = [entry["native_evidence"]["contract"] for entry in gate.load()["qualified_observations"]]
     drifts = (
-        ("| `percent_over_100` | `not_admitted` | Hypothesis |", "| `percent_over_100` | `mapped` | Hypothesis |"),
-        ("| `cycle_count` | `0x1904` | `storage.state.cycle_count` | `pack` | slot=stack_address | `count_unchanged` | `mapped` | Proven |",
-         "| `cycle_count` | `0x1904` | `storage.state.cycle_count` | `pack` | slot=stack_address | `count_unchanged` | `waiting` | Proven |"),
-        ("| `fine_cycle_count` | `0x180B` | `module_report_is_not_the_pack` | `module` |",
-         "| `fine_cycle_count` | `0x180B` | `storage.state.cycle_count` | `pack` |"),
+        *((contract, "https://example.invalid/native-contract") for contract in contracts),
+        ("| `percent_over_100` | `mapped` | yes | Hypothesis |",
+         "| `percent_over_100` | `not_admitted` | yes | Hypothesis |"),
+        ("| `percent_over_100` | `mapped` | yes | Hypothesis |",
+         "| `percent_over_100` | `mapped` | no | Hypothesis |"),
+        ("| `pcs_gauge` | `no_binding_for_this_source` |", "| `pcs_gauge` | `no_cell_resource_configured` |"),
+        ("| `driver_does_not_evaluate_this_frame` | A row table", "| `driver_does_not_evaluate_this_frame` | A table"),
         ("| `pack_voltage` | `0x313` | `storage.pack.voltage` |", "| `pack_voltage` | `0x313` | `storage.pack.current` |"),
         ("| `minimum_cell_voltage` | `0x1806` | `storage.cell.voltage_minimum` | `cell` | slot=module_source | `millivolt_to_volt` |",
          "| `minimum_cell_voltage` | `0x1806` | `storage.cell.voltage_minimum` | `cell` | slot=module_source | `identity` |"),
+        ("| `v1_04` | `maximum_cell_voltage` | `0x319` | B5 |", "| `v1_04` | `maximum_cell_voltage` | `0x319` | B6 |"),
+        ("| `storage.capacity.full_charge` | `capacity` | `full_charge_capacity` |",
+         "| `storage.capacity.full_charge` | `full_charge_capacity` | `capacity` |"),
+        ("| `storage.status.charge_direction` | `v1_04`, `v1_08`, `monitor` |",
+         "| `storage.status.charge_direction` | `v1_04`, `monitor` |"),
+        ("| `storage.limit.charge_current` | `resource.battery_pack` | `pack_terminals` |",
+         "| `storage.limit.charge_current` | `resource.storage_interface` | `pack_terminals` |"),
+        ("| `no_charge_voltage_limit_element` | The storage pack has no", "| `no_charge_voltage_limit_element` | The pack has no"),
+        ("| Warning | 2 | discharge over-current, charge over-current, reserved,",
+         "| Warning | 2 | discharge over-current, reserved, charge over-current,"),
+        ("| Protection | 0x323 byte 6 |", "| Protection | 0x323 byte 5 |"),
     )
     with tempfile.TemporaryDirectory() as scratch:
         for before, after in drifts:
@@ -365,16 +649,55 @@ def test_page_rows_follow_record():
     print("page drift: REJECTED")
 
 
+def test_page_statements():
+    """The page says which profiles publish no cell and calls nothing waiting."""
+    original = gate.DOC.read_text(encoding="utf-8")
+    cases = (
+        (original.replace("publish no cell: `common`, `pcs_gauge`.", "publish no cell: `common`."), "page_cell_index"),
+        (original + "\nThe limit waits for an element.\n", "page_waiting"),
+        (original + "\nA waiting row.\n", "page_waiting"),
+    )
+    with tempfile.TemporaryDirectory() as scratch:
+        for text, error in cases:
+            if text == original:
+                raise AssertionError(f"{error}: page fixture unchanged")
+            page = Path(scratch) / "page.md"
+            page.write_text(text, encoding="utf-8")
+            saved = gate.DOC
+            gate.DOC = page
+            try:
+                gate.check_page(gate.load())
+            except ValueError as exc:
+                if str(exc) != error:
+                    raise AssertionError(f"{error}: {exc}") from exc
+            else:
+                raise AssertionError(f"{error} accepted")
+            finally:
+                gate.DOC = saved
+    print("page statements: REJECTED")
+
+
 def main():
     test_missing_and_malformed()
     test_positive()
     test_header_and_identity()
     test_profile_and_field_members()
-    test_conversions_and_package_e()
-    test_module_source_is_not_pack()
-    test_pack_cycle_counts_are_mapped()
-    test_pack_cycle_count_refusals()
+    test_conversions_and_blocks()
+    test_stated_pack_facts()
+    test_cumulative_charge_is_not_written()
+    test_native_reasons()
+    test_units_and_symbols_follow_the_pack()
+    test_standby_states_no_direction()
+    test_cells()
+    test_module_source()
+    test_second_source_is_stated()
+    test_publication_is_stated()
+    test_qualified_observations()
+    test_qualified_native_evidence()
+    test_qualified_symbol_losses()
+    test_qualified_observation_catalog_target()
     test_page_rows_follow_record()
+    test_page_statements()
     print("can storage mapping mutations: PASS")
 
 

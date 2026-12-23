@@ -40,7 +40,6 @@ func nativeOnlyVectors(profile string) []nativeOnlyVector {
 	if profile == MonitorProfile {
 		return monitorNativeOnlyVectors()
 	}
-	limits := map[string]string{"charge_voltage_limit": "570", "charge_current_limit": "123", "discharge_current_limit": "345"}
 	bound := []string{"pack_voltage", "pack_current", "soc", "soh"}
 	switch profile {
 	case Profile:
@@ -55,17 +54,13 @@ func nativeOnlyVectors(profile string) []nativeOnlyVector {
 			operands: map[string]string{"pack_voltage": "5121", "pack_current": "-100"}},
 		{name: "PowerOperandsKeepChangedValues", id: 0x313, data: "1234007B00F064D0", bound: bound,
 			operands: map[string]string{"pack_voltage": "4660", "pack_current": "123"}},
-		// No signed read row carries device-reported limits.
-		{name: "DeviceLimitsStayNative", id: 0x311, data: "023A007B01590002", values: limits},
+		// The storage pack has no element for the charge voltage limit.
+		{name: "ChargeVoltageLimitStaysNative", id: 0x311, data: "023A007B01590002", values: map[string]string{"charge_voltage_limit": "570"},
+			bound: []string{"charge_current_limit", "discharge_current_limit"}},
 	}
 	if profile != CommonProfile {
-		// Neither revision defines a mapping from wire codes to SemReg operating symbols.
-		limits["operating_state"] = "2"
 		voltageExtrema := []string{"maximum_cell_voltage", "minimum_cell_voltage"}
 		vectors = append(vectors,
-			nativeOnlyVector{name: "SoftStartingCodeStaysNative", id: 0x311, data: "023A007B01590000", values: map[string]string{"operating_state": "0"}},
-			nativeOnlyVector{name: "StandbyCodeStaysNative", id: 0x311, data: "023A007B01590001", values: map[string]string{"operating_state": "1"}},
-			nativeOnlyVector{name: "DischargingCodeStaysNative", id: 0x311, data: "023A007B01590003", values: map[string]string{"operating_state": "3"}},
 			// The interlock bits have no assigned SemReg condition class.
 			nativeOnlyVector{name: "SetInterlockBitsStayNative", id: 0x319, data: "E10D160CDA030701", values: interlockValues("1"), bound: voltageExtrema},
 			nativeOnlyVector{name: "ClearInterlockBitsStayNative", id: 0x319, data: "010D160CDA030701", values: interlockValues("0"), bound: voltageExtrema},
@@ -84,11 +79,13 @@ func nativeOnlyVectors(profile string) []nativeOnlyVector {
 		{"StatusPatternStaysNative", "A659C9360172A610", "0xA659", "0xC936", "0xA672"},
 		{"InverseStatusPatternStaysNative", "59A636C9018D5910", "0x59A6", "0x36C9", "0x598D"},
 	} {
-		// No signed reduction binds the status words or named bits to SemReg.
-		// The common projection gives no revision-specific interpretation.
+		// The tables bind no status word or named bit; V1.04 publication reads
+		// the words itself. V1.08 publishes the words' conditions, so only its
+		// named bits and derating stay native. The common projection gives no
+		// revision-specific interpretation.
 		values := map[string]string{"protection_flags": p.protection, "warning_flags": p.warning}
 		if profile == V108Profile {
-			values["derating_reason"] = p.derating // no storage element for the reason or its bits
+			values = map[string]string{"derating_reason": p.derating} // no storage element for the reason or its bits
 		}
 		vectors = append(vectors, nativeOnlyVector{name: p.name, id: 0x312, data: p.data, values: values, group: profile != CommonProfile})
 	}
@@ -114,11 +111,7 @@ func monitorNativeOnlyVectors() []nativeOnlyVector {
 		// USOC, SOH and ASOC have a scale but no specified unit.
 		{name: "UnspecifiedUnitsKeepNativeValues", id: 0x04040005, data: "2103EE02AB020900", values: map[string]string{
 			"usoc": "80.1", "soh": "75", "asoc": "68.3",
-		}},
-		// No read-row limit carriage.
-		{name: "PermittedCurrentsStayNative", id: 0x04050005, data: "7B00C80101020304", values: map[string]string{
-			"permitted_charge_current": "12.3", "permitted_discharge_current": "45.6",
-		}},
+		}, bound: []string{"cycle_count"}},
 		// Unqualified integer byte order: these are native bit patterns, not quantities in Ah or Wh.
 		{name: "CumulativeChargeKeepsRawBytes", id: 0x04060005, data: "0102030405060708", values: map[string]string{
 			"cumulative_incoming_charge": "0x04030201", "cumulative_outgoing_charge": "0x08070605",

@@ -335,7 +335,7 @@ func TestLinkPublicationRejectsTiedSourcesWithoutDroppingOtherFacts(t *testing.T
 	other.Candidate.Key.FactID = "storage.state.soh"
 	other.From.For.Key = other.Candidate.Key
 	other.From.PathKey = "other.source"
-	inst.stage(context.Background(), session, evidence, nil, append(overlap, other))
+	inst.stage(context.Background(), session, evidence, nil, nil, append(overlap, other))
 	batches := pub.snapshot()
 	if len(batches) != 1 || len(batches[0].FactUpserts) != 1 ||
 		batches[0].FactUpserts[0].CandidateID != other.Candidate.CandidateID {
@@ -441,7 +441,7 @@ func TestV104StatusUsesOnlyAdmittedFrameDispositions(t *testing.T) {
 		data []byte
 		want map[semreg.DefinitionID]string
 	}{
-		{"soft start and limits stay native", 0x311, []byte{2, 58, 0, 123, 1, 89, 0xDF, 0xFC}, nil},
+		{"soft start", 0x311, []byte{2, 58, 0, 123, 1, 89, 0xDF, 0xFC}, nil},
 		{"standby", 0x311, []byte{2, 58, 0, 123, 1, 89, 0xDF, 0xFD}, map[semreg.DefinitionID]string{"storage.status.operating": "standby"}},
 		{"charging", 0x311, []byte{0, 0, 0, 0, 0, 0, 0, 2}, map[semreg.DefinitionID]string{"storage.status.operating": "active"}},
 		{"discharging", 0x311, []byte{0, 0, 0, 0, 0, 0, 0, 3}, map[semreg.DefinitionID]string{"storage.status.operating": "active"}},
@@ -462,12 +462,23 @@ func TestV104StatusUsesOnlyAdmittedFrameDispositions(t *testing.T) {
 			if tc.id == 0x312 && tc.want != nil {
 				lists = 2
 			}
-			if len(facts) != len(tc.want)+lists {
-				t.Fatalf("published %d facts, want %d", len(facts), len(tc.want)+lists)
+			// A 0x311 frame also gives its two current limits and, outside
+			// standby, the charge direction of its operating state.
+			other := 0
+			if tc.id == 0x311 {
+				other = 2
+				if tc.data[7]&3 != 1 {
+					other = 3
+				}
+			}
+			if len(facts) != len(tc.want)+lists+other {
+				t.Fatalf("published %d facts, want %d", len(facts), len(tc.want)+lists+other)
 			}
 			for _, fact := range facts {
 				id := fact.Key.FactID
-				if id == "storage.status.faults" || id == "storage.status.charge_faults" {
+				switch id {
+				case "storage.status.faults", "storage.status.charge_faults",
+					"storage.status.charge_direction", "storage.limit.charge_current", "storage.limit.discharge_current":
 					continue
 				}
 				token, ok := tc.want[id]

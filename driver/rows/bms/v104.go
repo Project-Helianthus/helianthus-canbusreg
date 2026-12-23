@@ -163,12 +163,13 @@ func withoutEmptySlots(c map[string]string) map[string]string {
 }
 
 // V104Table returns the native rows of the V1.04 frames 0x311 to 0x321 and the
-// bindings that feed storage elements from frames 0x311 to 0x313. The table
-// enforces frame admission itself: a 0x312 frame whose count bytes are outside
+// bindings that feed storage elements from frames 0x311, 0x313 and 0x314: the
+// current limits, the pack measurements and states, the capacities and the cycle
+// count. The charge voltage limit has no storage element. The table enforces frame admission itself: a 0x312 frame whose count bytes are outside
 // 1 through 254, or a 0x313 frame whose SOC is above 100, yields no rows.
 //
 // The cell bindings are added during evaluation. EvaluateV104Publication adds
-// the qualified status bindings and the pack power product.
+// the charge direction, the qualified status bindings and the pack power product.
 //
 // The V1.04 document gives the pack current of 0x313 as a signed word in 0.1 A
 // and states no direction for it ("Frame Map"): the value keeps the source sign,
@@ -195,15 +196,33 @@ func V104Table() roweval.Table[Selector] {
 	rows = append(rows, v104NamedRows()...)
 	return roweval.Table[Selector]{
 		Native: rows,
-		Bindings: []roweval.BindingRow{
+		Bindings: append([]roweval.BindingRow{
 			packRead("pack_current", "CAN 0x313", "storage.pack.current", "unit.ampere", 10, ""),
 			packRead("pack_voltage", "CAN 0x313", "storage.pack.voltage", "unit.volt", 100, ""),
 			packRead("soc", "CAN 0x313", "storage.state.soc", "unit.ratio", 100, ""),
 			packRead("soh", "CAN 0x313", "storage.state.soh", "unit.ratio", 100, sohValidityHook),
-		},
+		}, append(limitBindings(Profile), capacityBindings(Profile)...)...),
 		Hooks: map[string]roweval.RowHook{
 			sohValidityHook: sohValidity,
 		},
+	}
+}
+
+// limitBindings binds the current limits of 0x311, words in 0.1 A.
+func limitBindings(profile string) []roweval.BindingRow {
+	return []roweval.BindingRow{
+		packReadIn(profile, "charge_current_limit", "CAN 0x311", "storage.limit.charge_current", "unit.ampere", 10, ""),
+		packReadIn(profile, "discharge_current_limit", "CAN 0x311", "storage.limit.discharge_current", "unit.ampere", 10, ""),
+	}
+}
+
+// capacityBindings binds the capacities of 0x314, words in 10 mAh, and its cycle
+// count, as cellFrameRows lays them out for the V1.04 and V1.08 profiles.
+func capacityBindings(profile string) []roweval.BindingRow {
+	return []roweval.BindingRow{
+		packReadIn(profile, "remaining_capacity", "CAN 0x314", "storage.capacity.remaining", "unit.ampere_hour", 100, ""),
+		packReadIn(profile, "full_charge_capacity", "CAN 0x314", "storage.capacity.full_charge", "unit.ampere_hour", 100, ""),
+		packReadIn(profile, "cycle_count", "CAN 0x314", "storage.state.cycle_count", "unit.one", 1, ""),
 	}
 }
 
@@ -406,7 +425,7 @@ func evaluateUnchecked(table roweval.Table[Selector], frame canbus.Frame, row ro
 	// Each row of a frame may produce its own candidate; the candidate identity
 	// is the template's identity extended by the row, so the candidates of one
 	// frame are distinct within a batch.
-	a.Template.CandidateID = semreg.CandidateID(string(a.Template.CandidateID) + "." + rowName(row.ID))
+	a.Template.CandidateID = rowCandidateID(a.Template.CandidateID, row.ID)
 	a.Selector = Selector{Identifier: frame.ID().Value(), Extended: frame.ID().Extended(), DLC: frame.DLC(), RawDLC: frame.RawDLC(), Slice: row.At.Slice}
 	a.Payload = frame.Data()
 	a.Descriptors = V104Descriptors()
@@ -428,6 +447,12 @@ func evaluateUnchecked(table roweval.Table[Selector], frame canbus.Frame, row ro
 		return ev, nil
 	}
 	return ev, err
+}
+
+// rowCandidateID is the identity of the candidate the named row publishes under
+// a template identity.
+func rowCandidateID(template semreg.CandidateID, rowID string) semreg.CandidateID {
+	return semreg.CandidateID(string(template) + "." + rowName(rowID))
 }
 
 // unresolvedSlot is the reason of a binding whose pack resource slot is not

@@ -50,6 +50,7 @@ type nsBook struct {
 	bound       map[string]bool
 	methods     map[string]bool
 	greeMethods bool
+	retained    retainedSet
 }
 type nsRow struct {
 	value                    *string
@@ -190,6 +191,9 @@ func (b *nsBook) install(reg semdriver.NativeRegistry) error {
 	if err := b.bindRaw(device); err != nil {
 		return err
 	}
+	if err := b.bindRetainedPoints(); err != nil {
+		return err
+	}
 	return b.bindStored(device)
 }
 func (i *instance) observeNamespace(e canbusreg.Evidence) {
@@ -217,6 +221,14 @@ func (i *instance) observeNamespace(e canbusreg.Evidence) {
 		ev, reason, err = i.profileEvaluation(e)
 	}
 	admitted := i.greeReceiveAdmitted(e)
+	var indexed []retainedKey
+	// Declaring a point indexed for the first time needs the lock free. A refused
+	// declaration is tried again when the next frame carries the point.
+	defer func() {
+		for _, key := range indexed {
+			_ = b.registerPoint(key)
+		}
+	}()
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if err != nil {
@@ -236,6 +248,7 @@ func (i *instance) observeNamespace(e canbusreg.Evidence) {
 			row.name = names[id]
 			b.rows[id] = keepKnown(b.rows[id], row, one.Native.Reason != "")
 		}
+		indexed = b.retain(e, ev)
 	}
 	b.status = status
 }

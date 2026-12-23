@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math/bits"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -168,6 +169,10 @@ func withoutEmptySlots(c map[string]string) map[string]string {
 //
 // The cell bindings are added during evaluation. EvaluateV104Publication adds
 // the qualified status bindings and the pack power product.
+//
+// The V1.04 document gives the pack current of 0x313 as a signed word in 0.1 A
+// and states no direction for it ("Frame Map"): the value keeps the source sign,
+// and the evaluators mark it as direction unstated.
 func V104Table() roweval.Table[Selector] {
 	rows := []roweval.NativeRow[Selector]{
 		nativeRow(0x311, "charge_voltage_limit", signalSlice{0, 16, bigEndian, false}, "native.decivolt"),
@@ -356,17 +361,42 @@ func evaluateAdmitted(table roweval.Table[Selector], frame canbus.Frame, a rowev
 	return out, "", nil
 }
 
+// directionUnstatedFacts are the signed facts this package binds. No document of
+// a profile of this package states which flow its positive current is: V1.04,
+// V1.08, the common projection and the addressed monitor profile give the word,
+// its scale and its offset only. The value is published as the source gives it,
+// with no sign change, and its candidate carries
+// semreg.ReasonDirectionUnstated. Pack power is the product of the pack voltage
+// and that current, so it carries the same reason.
+var directionUnstatedFacts = map[semreg.DefinitionID]bool{
+	"storage.pack.current": true,
+	"storage.pack.power":   true,
+}
+
+// markDirectionUnstated adds semreg.ReasonDirectionUnstated to the candidate of
+// a fact of directionUnstatedFacts. The value is not changed.
+func markDirectionUnstated(ev *roweval.Evaluation) {
+	if ev.Candidate == nil || !directionUnstatedFacts[ev.Candidate.Key.FactID] {
+		return
+	}
+	reasons := append(slices.Clone(ev.Candidate.Quality.Reasons), semreg.ReasonDirectionUnstated)
+	slices.Sort(reasons)
+	ev.Candidate.Quality.Reasons = reasons
+}
+
 // evaluateRow evaluates one native row and its binding, then withholds the
 // candidate the catalog bounds of its fact refuse (bindings.go). The refusal is
 // explicit: the evaluation keeps the native value, its evidence and the refusal
 // detail, and the candidate of every other row of the frame stays publishable,
-// so one refused value cannot reject a batch that carries valid siblings.
+// so one refused value cannot reject a batch that carries valid siblings. A
+// signed candidate is marked as markDirectionUnstated states.
 func evaluateRow(table roweval.Table[Selector], frame canbus.Frame, row roweval.NativeRow[Selector], a roweval.Acquired[Selector]) (roweval.Evaluation, error) {
 	ev, err := evaluateUnchecked(table, frame, row, a)
 	if err != nil {
 		return ev, err
 	}
 	refuseUncatalogued(&ev)
+	markDirectionUnstated(&ev)
 	return ev, nil
 }
 

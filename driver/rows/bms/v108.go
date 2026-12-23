@@ -211,6 +211,10 @@ func v108Rows() []roweval.NativeRow[Selector] {
 // bindings declare no write; the V1.08 page documents no command that sets
 // these values.
 //
+// The V1.08 document gives the current of 0x313 B2-B3 as "Module or system
+// current" in 0.1 A and states no direction for it ("Frame map"): the value
+// keeps the source sign, and EvaluateV108Frame marks it as direction unstated.
+//
 // The cell voltage extrema of 0x319 are bound to the cell subject by cellBindings
 // when the host resolves a cell; the 0x322 cell temperatures stay native. The protection and
 // warning symbols and the device limits have no binding here, as in the V1.04

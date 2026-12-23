@@ -36,6 +36,17 @@ import (
 // summary bit meanings) and no class, so statusBindings writes none and every
 // summary bit, diagnostic word and diagnostic index stays a native row.
 //
+// Direction of the current. The storage elements are positive while charging.
+//   - 0x313 B2-B3: the page states "Positive is charging; negative is
+//     discharging" ("Measurement conversions") for local QAAA0006 and the
+//     release-11 standard contract, the only selections under which the native
+//     row has a value. The sign is kept.
+//   - 0x1902 B2-B3: the page states "positive charge" for the qualified
+//     QAAA0006 units ("1900…1909, 1910: stack publications"), the only
+//     selection under which the native row has a value. The sign is kept.
+//   - 0x61X B2-B3: the page gives (code - 10000) / 10 A and no direction. The
+//     source sign is kept and DirectionUnstated reports the row.
+//
 // No binding has a way back. The roweval write row of a binding is nil: the
 // page documents no command whose effect is read back as these values. The 191A
 // and 191C command rows are native setters and are not the inverse of any
@@ -120,6 +131,14 @@ func parallelBindings() []roweval.BindingRow {
 		packBinding(parallelRowPrefix+"610.current", "PCS 0x610 B2-B3", "storage.pack.current", "unit.ampere", identityConvert(), pair),
 		packBinding(parallelRowPrefix+"610.soc", "PCS 0x610 B6-B7", "storage.state.soc", "unit.ratio", scaleConvert(100), pair),
 	}
+}
+
+// DirectionUnstated reports whether the binding of this native row publishes a
+// signed value whose document states no direction. A caller that evaluates the
+// bindings of this package puts semreg.ReasonDirectionUnstated on the candidate
+// and keeps the source sign.
+func DirectionUnstated(nativeID string) bool {
+	return nativeID == parallelRowPrefix+"610.current"
 }
 
 // statusBindings returns the read bindings of the storage status facts. The

@@ -75,6 +75,8 @@ type pcsBindingSpec struct {
 	bank     string
 	cell     bool
 	priority int32
+	// directionUnstated is as in bindingSpec.
+	directionUnstated bool
 }
 
 func pcsBindingSpecs() []pcsBindingSpec {
@@ -87,7 +89,9 @@ func pcsBindingSpecs() []pcsBindingSpec {
 	for _, b := range banks {
 		out = append(out,
 			pcsBindingSpec{native: b.prefix + "326.voltage", ref: "PCS 0x326 B1-B2", fact: "storage.pack.voltage", unit: "unit.volt", convert: scaleConvert(1), flavor: b.flavor, bank: b.bank, priority: pcsPriorityPackCopy},
-			pcsBindingSpec{native: b.prefix + "326.current", ref: "PCS 0x326 B3-B4", fact: "storage.pack.current", unit: "unit.ampere", convert: scaleConvert(1), flavor: b.flavor, bank: b.bank, priority: pcsPriorityPackCopy},
+			// "Measurement conversions" gives the two bank offsets of the
+			// 0x326 current and no direction.
+			pcsBindingSpec{native: b.prefix + "326.current", ref: "PCS 0x326 B3-B4", fact: "storage.pack.current", unit: "unit.ampere", convert: scaleConvert(1), flavor: b.flavor, bank: b.bank, priority: pcsPriorityPackCopy, directionUnstated: true},
 			pcsBindingSpec{native: b.prefix + "327.maximum_cell", ref: "PCS 0x327 B1-B2", fact: "storage.cell.voltage_maximum", unit: "unit.volt", convert: scaleConvert(1000), flavor: b.flavor, bank: b.bank, cell: true, priority: pcsPrioritySlot},
 			pcsBindingSpec{native: b.prefix + "327.minimum_cell", ref: "PCS 0x327 B3-B4", fact: "storage.cell.voltage_minimum", unit: "unit.volt", convert: scaleConvert(1000), flavor: b.flavor, bank: b.bank, cell: true, priority: pcsPrioritySlot},
 		)

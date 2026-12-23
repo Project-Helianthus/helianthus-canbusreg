@@ -17,7 +17,8 @@ import (
 // LINK-scoped frame. Each row reads one native value from the payload; the
 // decoder decides admission, meaning and disposition, and its field status is
 // carried to the rows as a qualifier. Alternatives and conditional alternatives
-// are decoder output and have no row: no all-clear is derived here.
+// are decoder output and have no row: no all-clear is derived here. The
+// condition names of a result are the decoder's.
 
 const (
 	// qDiagStatus prefixes the decoder field status of one key, such as "A/12".
@@ -42,6 +43,9 @@ type DiagnosticResult struct {
 	// decoder refuses the observation. It is raw evidence, not a condition.
 	Diagnostics []byte
 	Rows        map[string]roweval.Evaluation
+	// Names is the decoder's condition name of each row value that has one,
+	// keyed by row identifier.
+	Names map[string]string
 }
 
 // attributionOf reads the selection context the observation was decoded under;
@@ -155,14 +159,46 @@ func EvaluateSummaryBits(s canbusreg.Selection, in canbusreg.PCSSummaryPCSInput)
 	for key, b := range decoded.Bits {
 		q.Values[qDiagStatus+key] = b.Field.Status
 	}
+	res.Names = make(map[string]string)
 	for _, spec := range diagSummarySpecs(frame.ID().Value()) {
 		ev, err := diagEvaluate(spec, frame, q)
 		if err != nil {
 			return res, "", err
 		}
 		res.Rows[spec.id] = ev
+		if ev.Native == nil || ev.Native.Value == nil {
+			continue
+		}
+		if name := diagSummaryName(s, in, spec.key, decoded.Bits[spec.key]); name != "" {
+			res.Names[spec.id] = name
+		}
 	}
 	return res, "", nil
+}
+
+// diagSummaryName is the condition text of one summary bit, taken from the
+// decoder's meaning of that bit. A bit with several possible conditions lists
+// each of them, an unnamed one by its index, and says that the cause is not
+// determined. A bit whose only condition has no documented name has no text.
+func diagSummaryName(s canbusreg.Selection, in canbusreg.PCSSummaryPCSInput, key string, bit canbusreg.SummaryBit) string {
+	if len(bit.ConditionalAlternatives) != 0 {
+		// The decoder's meaning lists the unconditional alternatives only. With
+		// the control state inactive it admits the state-gated condition too.
+		inactive := false
+		in.ControlActive = &inactive
+		bit = canbusreg.DecodePCSSummaries(s, in).Bits[key]
+	}
+	if len(bit.Alternatives) == 0 {
+		return ""
+	}
+	_, list, _ := strings.Cut(bit.Field.Meaning, ": ")
+	if len(bit.Alternatives) > 1 {
+		return list + "; cause not determined"
+	}
+	if list == fmt.Sprintf("condition %d", bit.Alternatives[0]) {
+		return ""
+	}
+	return list
 }
 
 // diagEvaluate evaluates one row under the qualifiers. The row is evaluated at
@@ -423,12 +459,20 @@ func EvaluateDTC(member canbusreg.Selection, in canbusreg.LINKInput, offset int)
 	for key, f := range decoded.Fields {
 		q.Values[qDiagStatus+key] = f.Status
 	}
+	name := ""
+	if index, ok := decoded.Fields[dtcNumericIndex]; ok {
+		name = canbusreg.LabelCondition(member, index).Meaning
+	}
+	res.Names = make(map[string]string)
 	for _, spec := range diagDTCSpecs(fam, member, offset, frame) {
 		ev, err := diagEvaluate(spec, frame, q)
 		if err != nil {
 			return res, "", err
 		}
 		res.Rows[spec.id] = ev
+		if name != "" && ev.Native != nil && ev.Native.Value != nil {
+			res.Names[spec.id] = name
+		}
 	}
 	return res, "", nil
 }

@@ -175,7 +175,7 @@ func extendedStateFieldAccepted(decoded canbusreg.NativeResult) bool {
 // selection's flavor is the extended one and the frame's route matches.
 // Another flavor, a route that does not match, and a frame neither evaluation
 // turns into rows give nothing. The decoder status is not a row.
-func (i *instance) evaluatePCSExtended(sel canbusreg.Selection, in canbusreg.PCSStandardPCSInput, e canbusreg.Evidence) (map[string]roweval.Evaluation, roweval.Reason, error) {
+func (i *instance) evaluatePCSExtended(sel canbusreg.Selection, in canbusreg.PCSStandardPCSInput, e canbusreg.Evidence, names conditionNames) (map[string]roweval.Evaluation, roweval.Reason, error) {
 	if i.config.Options.PCS == nil || i.config.Options.PCS.Flavor != "pcs-extended19" {
 		return nil, "", nil
 	}
@@ -192,6 +192,7 @@ func (i *instance) evaluatePCSExtended(sel canbusreg.Selection, in canbusreg.PCS
 		return nil, "", err
 	}
 	if reason == "" && len(faults.Rows) > 0 {
+		names.add(faults.Names, "")
 		return i.attachExtendedCandidates(sel, linkIn, e, faults.Rows, pcs.ExtendedFaultQualifiers)
 	}
 	return nil, "", nil

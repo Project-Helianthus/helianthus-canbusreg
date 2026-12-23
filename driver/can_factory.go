@@ -852,6 +852,7 @@ func keepKnown(prev, next nsRow, rejected bool) nsRow {
 		return next
 	}
 	next.value = prev.value
+	next.name = prev.name
 	next.received = prev.received
 	if next.unit == "" {
 		next.unit = prev.unit

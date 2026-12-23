@@ -861,7 +861,8 @@ func projectSessionReadings(t *testing.T, c sessionCase, run sessionObservation,
 			value := migrationRat(t, *body.Value)
 			body.Value = &value
 		}
-		readings[name] = sessionReading(body)
+		// The donor record has no condition name.
+		readings[name] = sessionReading{Value: body.Value, Unit: body.Unit, Validity: body.Validity, ReceivedAt: body.ReceivedAt}
 		if raw, ok := run.Withdrawals[name]; ok {
 			var withdrawn bool
 			sessionDecode(t, raw, &withdrawn)

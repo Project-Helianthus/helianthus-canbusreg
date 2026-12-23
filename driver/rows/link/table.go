@@ -229,6 +229,9 @@ type Result struct {
 	Status      string
 	Rows        map[string]roweval.Evaluation
 	Grades      map[string]string
+	// Names is the decoder's condition name of each row value that has one,
+	// keyed by row identifier.
+	Names map[string]string
 }
 
 // admitted reports the frame and route conditions of a module telemetry frame:

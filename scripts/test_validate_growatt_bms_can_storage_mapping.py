@@ -266,7 +266,7 @@ def test_conversions_and_blocks():
         ("parent_kind", "kind_not_member"),
         ("evidence", "invalid_value"),
     ):
-        reject(lambda document: document["graph"]["resources"][1].update({member: "other"}), error)
+        reject(lambda document: document["graph"]["resources"][2].update({member: "other"}), error)
     reject(lambda document: document["field_rules"][0].update(target="storage.pack.power"), "field_rules")
     reject(lambda document: document["graph"]["resources"][0].update(kind="resource.not_a_catalog_kind"), "kind_not_member")
     reject(lambda document: document.update(plane="physical"), "plane_membership_stated")
@@ -386,10 +386,13 @@ def test_standby_states_no_direction():
 
 def test_cells():
     """A cell fact needs the frame's index, is a voltage extremum and has the pack as parent."""
+    withheld_cells = {("monitor", source) for source in gate.CELL_SOURCES}
+    withheld_cells |= {("pcs_parallel", source) for source in gate.CELL_SOURCES}
     for profile, source in gate.CELL_INDEX:
         field = row(gate.load(), profile, source)
-        if field["emitted"] or field["subject_kind"] != "resource.battery_cell":
-            raise AssertionError(f"{profile} {source} is not an unpublished cell fact")
+        published = (profile, source) not in withheld_cells
+        if field["emitted"] is not published or field["subject_kind"] != "resource.battery_cell":
+            raise AssertionError(f"{profile} {source} is not a cell fact with its publication")
         reject_inventory("cell_extremum_withheld", ROWS=withheld(profile, source))
     unindexed = (
         ("link", "maximum_cell_voltage", "storage.cell.voltage_maximum"),
@@ -406,10 +409,10 @@ def test_cells():
     ))
     for parent in ("resource.battery_module", "resource.battery"):
         graph = copy.deepcopy(gate.GRAPH)
-        graph["resources"][1]["parent_kind"] = parent
+        graph["resources"][2]["parent_kind"] = parent
         reject_inventory("cell_parent", GRAPH=graph)
     graph = copy.deepcopy(gate.GRAPH)
-    del graph["resources"][1]
+    del graph["resources"][2]
     reject_inventory("cell_parent", GRAPH=graph)
     if gate.profiles_without_index() != ["common", "pcs_gauge"]:
         raise AssertionError("profiles without a cell index")
@@ -466,7 +469,7 @@ def test_publication_is_stated():
             reject(lambda changed: changed["unpublished"][index].update({member: "other"}), "unpublished")
     reject(lambda changed: changed["unpublished"].pop(), "unpublished")
     totals = [sum(field["emitted"] for field in profile["fields"]) for profile in document["profiles"]]
-    if totals != [10, 11, 6, 5, 3, 0, 0, 10, 8]:
+    if totals != [12, 13, 6, 9, 5, 0, 2, 11, 8]:
         raise AssertionError(f"published totals {totals}")
     print("publication statements: PASS")
 

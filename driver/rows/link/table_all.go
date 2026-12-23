@@ -12,7 +12,7 @@ import "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/roweval"
 // Rows that read one payload slice under different selections share an id, so
 // the table is validated part by part, as the parts are evaluated.
 func AllTable() roweval.Table[Selector] {
-	all := roweval.Table[Selector]{Hooks: map[string]roweval.RowHook{}, Bindings: append(Bindings(), statusBindings()...)}
+	all := roweval.Table[Selector]{Hooks: map[string]roweval.RowHook{}, Bindings: append(append(Bindings(), CellBindings()...), statusBindings()...)}
 	for _, p := range tableParts() {
 		all.Native = append(all.Native, p.Native...)
 		for name, hook := range p.Hooks {

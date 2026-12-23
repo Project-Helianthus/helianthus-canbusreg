@@ -35,9 +35,9 @@ var catalogBounds = map[semreg.DefinitionID]catalogBound{
 }
 
 const (
-	// cellRole is the subject role of a cell binding. The host binds it to the
-	// cell resource of the configured source; without a binding the cell is
-	// unresolved and the cell's native values stay published.
+	// cellRole is the subject role of a cell binding. The host binds it to a cell
+	// of the configured source; without a binding the cell is unresolved and the
+	// cell's native values stay published.
 	cellRole = "cell"
 	// cellSlot names the coordinate slot that carries the configured cell
 	// resource. The fact key takes its cell dimension from this slot, so two
@@ -46,6 +46,17 @@ const (
 	// cellDimension is the dimension a cell fact is keyed by in the pinned pack.
 	cellDimension = "storage.dimension.cell"
 )
+
+// The role and the coordinate of the cell subject, for a caller that resolves a
+// cell resource.
+const (
+	CellRole       = cellRole
+	CellCoordinate = cellSlot
+)
+
+// CellBindings returns the read bindings of the cell subject. A caller adds
+// their definitions to its role catalog.
+func CellBindings() []roweval.BindingRow { return cellBindings() }
 
 // cellBindings are the bindings of the cell subject: the cell extrema of the
 // V1.04, V1.08 and addressed monitor profiles and the maximum cell temperature of

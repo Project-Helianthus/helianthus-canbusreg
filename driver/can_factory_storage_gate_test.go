@@ -3,6 +3,7 @@ package driver
 import (
 	"encoding/json"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -19,7 +20,7 @@ func publishedBy(bindings ...[]roweval.BindingRow) []string {
 	var out []string
 	for _, list := range bindings {
 		for _, b := range list {
-			if b.Read != nil && b.SubjectRole != "cell" {
+			if b.Read != nil {
 				out = append(out, string(b.Read.Fact.ID))
 			}
 		}
@@ -80,6 +81,19 @@ func gatePublication(t *testing.T) map[string][]string {
 	return out
 }
 
+// cellsOf is the voltage extremum bindings of the native rows with the prefix.
+// The driver evaluates only these bindings of the cell tables.
+func cellsOf(bindings []roweval.BindingRow, prefix string) []roweval.BindingRow {
+	var out []roweval.BindingRow
+	for _, b := range bindings {
+		extremum := b.Read.Fact.ID == factCellMaximum || b.Read.Fact.ID == factCellMinimum
+		if extremum && strings.HasPrefix(b.NativeID, prefix) {
+			out = append(out, b)
+		}
+	}
+	return out
+}
+
 // TestStorageGateStatesWhatTheDriverBindingsPublish compares each gate profile
 // with the binding rows the factory evaluates for it.
 func TestStorageGateStatesWhatTheDriverBindingsPublish(t *testing.T) {
@@ -88,14 +102,14 @@ func TestStorageGateStatesWhatTheDriverBindingsPublish(t *testing.T) {
 		monitor = append(monitor, bms.MonitorTable(identifier).Bindings)
 	}
 	want := map[string][]string{
-		"v1_04":        publishedBy(bms.V104PublicationBindings()),
-		"v1_08":        publishedBy(bms.V108PublicationBindings()),
+		"v1_04":        publishedBy(bms.V104PublicationBindings(), cellsOf(bms.CellBindings(), bms.Profile+".")),
+		"v1_08":        publishedBy(bms.V108PublicationBindings(), cellsOf(bms.CellBindings(), bms.V108Profile+".")),
 		"common":       publishedBy(bms.CommonTable(bms.ScopeMember).Bindings),
-		"pcs_standard": publishedBy(pcs.BoundTable().Bindings),
-		"pcs_extended": publishedBy(pcs.BoundExtendedTable().Bindings),
+		"pcs_standard": publishedBy(pcs.BoundTable().Bindings, cellsOf(link.PCSBindings(), "growatt.bms.pcs.standard.319."), cellsOf(link.PCSBindings(), "growatt.bms.pcs.standard.327.")),
+		"pcs_extended": publishedBy(pcs.BoundExtendedTable().Bindings, pcs.ExtendedCellBindings()),
 		"pcs_gauge":    nil,
-		"pcs_parallel": nil,
-		"link":         publishedBy(link.Bindings()),
+		"pcs_parallel": publishedBy(cellsOf(link.PCSBindings(), "growatt.bms.pcs.parallel.327.")),
+		"link":         publishedBy(link.Bindings(), link.CellBindings()),
 		"monitor":      publishedBy(monitor...),
 	}
 	got := gatePublication(t)
@@ -109,8 +123,8 @@ func TestStorageGateStatesWhatTheDriverBindingsPublish(t *testing.T) {
 	}
 }
 
-// TestPCSGaugeAndParallelFramesPublishNoStorageFact holds the two gate profiles
-// without a published row to the factory.
+// TestPCSGaugeAndParallelFramesPublishNoStorageFact holds the gauge frames and
+// the parallel frames 0x610 to 0x640 to the factory.
 func TestPCSGaugeAndParallelFramesPublishNoStorageFact(t *testing.T) {
 	parallel := standardPCS()
 	parallel.Flavor, parallel.Bank, parallel.Release = "pcs-parallel", "parallel", "0011"

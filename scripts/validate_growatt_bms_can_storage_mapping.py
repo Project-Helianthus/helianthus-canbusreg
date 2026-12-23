@@ -144,24 +144,20 @@ ELEMENT_UNITS = {
 ELEMENT_SYMBOLS = {CHARGE_DIRECTION: {"charging", "discharging", "idle", "starting"}}
 # Why the CAN driver of this repository publishes no fact from a mapped row.
 UNPUBLISHED_REASONS = {
-    "no_cell_resource_configured": "The driver configures no cell resource, so the cell value stays among the native members.",
+    "no_cell_resource_configured": "The driver resolves no cell resource for this profile, so the cell value stays among the native members.",
     "no_binding_for_this_source": "No row table binds an element to this source; the value stays among the native members.",
     "driver_does_not_evaluate_this_frame": "A row table binds this value and the driver does not evaluate the frame.",
 }
 CELL_SOURCES = ("maximum_cell_voltage", "minimum_cell_voltage")
-SLOT_SOURCES = ("slot_voltage", "slot_current", "slot_maximum_cell_voltage", "slot_minimum_cell_voltage")
 # profile, reason, the mapped sources the driver publishes no fact from
 UNPUBLISHED = (
-    ("v1_04", "no_cell_resource_configured", CELL_SOURCES),
-    ("v1_08", "no_cell_resource_configured", CELL_SOURCES),
     ("pcs_standard", "no_binding_for_this_source",
-     ("remaining_capacity", "full_charge_capacity", "cycle_count", *CELL_SOURCES, *SLOT_SOURCES)),
+     ("remaining_capacity", "full_charge_capacity", "cycle_count", "slot_voltage", "slot_current")),
     ("pcs_extended", "no_binding_for_this_source",
-     ("full_charge_capacity", "remaining_capacity", "cycle_count", *CELL_SOURCES, "state_of_health")),
+     ("full_charge_capacity", "remaining_capacity", "cycle_count", "state_of_health")),
     ("pcs_gauge", "no_binding_for_this_source", ("full_charge_capacity", "fine_cycle_count")),
     ("pcs_parallel", "driver_does_not_evaluate_this_frame", ("summary_current", "state_of_charge")),
-    ("pcs_parallel", "no_binding_for_this_source", ("cycle_count", *CELL_SOURCES, *SLOT_SOURCES)),
-    ("link", "no_binding_for_this_source", ("minimum_cell_voltage",)),
+    ("pcs_parallel", "no_binding_for_this_source", ("cycle_count", *CELL_SOURCES, "slot_voltage", "slot_current")),
     ("monitor", "no_cell_resource_configured", CELL_SOURCES),
 )
 # Why a value stays native.
@@ -212,6 +208,9 @@ CELL_RESOURCE = {
     "slot": "cell-<index>",
     "index": "as_carried_by_the_frame",
     "scope": "index_local_to_the_pack_that_states_the_frame",
+    "module_parent_kind": "resource.battery_module",
+    "module_slot": "module-<n>",
+    "module_stated_by": ["link:source_address", "pcs_standard:slot_report", "pcs_parallel:slot_report"],
 }
 FORBIDDEN = ["interface", "profile", "vendor", "version"]
 IDENTITY = {
@@ -290,6 +289,18 @@ GRAPH = {
             "future_native_token:none_until_the_native_owner_documents_a_stable_pack_token",
             "native_owner_token_stability:unknown_until_the_native_owner_states_it",
             "identification_scheme:none_listed_for_family",
+        ],
+    }, {
+        "kind": "resource.battery_module",
+        "anchor_class": "component",
+        "anchor_basis": "operator_slot",
+        "anchor_source": "operator_label",
+        "identification_scheme": "none_listed",
+        "parent_kind": "resource.battery_pack",
+        "evidence": [
+            "catalog_subject:storage.dimension.module",
+            "slot:module-<n>",
+            "label:the_configured_link_source_or_pcs_slot",
         ],
     }, {
         "kind": "resource.battery_cell",

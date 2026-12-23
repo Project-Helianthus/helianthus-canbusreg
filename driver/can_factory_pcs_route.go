@@ -193,7 +193,13 @@ func (i *instance) evaluatePCSExtended(sel canbusreg.Selection, in canbusreg.PCS
 	}
 	if reason == "" && len(faults.Rows) > 0 {
 		names.add(faults.Names, "")
-		return i.attachExtendedCandidates(sel, linkIn, e, faults.Rows, pcs.ExtendedFaultQualifiers)
+		rows, reason, err := i.attachExtendedCandidates(sel, linkIn, e, faults.Rows, pcs.ExtendedFaultQualifiers)
+		kind := e.Frame.ID().Value() >> 16
+		if err != nil || reason != "" || kind != 0x1905 {
+			return rows, reason, err
+		}
+		rows, err = attachCellCandidates(i, pcs.BoundExtendedCellTable(), e, pcs.ExtendedFaultQualifiers(sel, linkIn, kind), pcs.Descriptors(), rows)
+		return rows, "", err
 	}
 	return nil, "", nil
 }

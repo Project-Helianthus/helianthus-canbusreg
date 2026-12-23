@@ -56,8 +56,10 @@ func (i *instance) publishReceived(ctx context.Context, session semdriver.Sessio
 	if err != nil {
 		return
 	}
+	unplaced := i.placeCells(evidence, evals)
 	facts := orderedFacts(evals)
 	unstated := i.publishedOf(bms.Unstated(i.template(evidence).CandidateID, evals))
+	unstated = append(unstated, i.publishedOf(unplaced)...)
 	if len(facts) == 0 && len(unstated) == 0 && !i.greeStructureReady() {
 		return
 	}
@@ -116,11 +118,13 @@ func (i *instance) boundEvaluations(evidence canbusreg.Evidence) (map[string]row
 	frame := evidence.Frame
 	switch i.config.Options.Profile {
 	case ProfileV104:
-		acquired := i.acquired(evidence, bms.V104PublicationBindings())
+		bindings := bms.V104PublicationBindings()
+		acquired := i.withCellRole(i.acquired(evidence, bindings), bindings)
 		acquired.Observation = acquired.Template.Evidence[0]
 		return bms.EvaluateV104Publication(frame, acquired)
 	case ProfileV108:
-		acquired := i.acquired(evidence, bms.V108PublicationBindings())
+		bindings := bms.V108PublicationBindings()
+		acquired := i.withCellRole(i.acquired(evidence, bindings), bindings)
 		acquired.Observation = acquired.Template.Evidence[0]
 		return bms.EvaluateV108Publication(frame, acquired, &i.conditions)
 	case ProfileCommon:
@@ -384,7 +388,7 @@ func (i *instance) stage(ctx context.Context, session semdriver.Session, evidenc
 		for _, sample := range samples {
 			facts = append(facts, sample.Candidate)
 		}
-		if len(facts) == 0 {
+		if len(facts) == 0 && len(unstated) == 0 {
 			return nil
 		}
 		sort.Slice(facts, func(a, b int) bool { return facts[a].CandidateID < facts[b].CandidateID })
@@ -400,11 +404,12 @@ func (i *instance) stage(ctx context.Context, session semdriver.Session, evidenc
 	if err != nil {
 		return nil
 	}
-	if len(unstated) != 0 {
-		batch.FactWithdrawals = unstated
-		if batch.BatchDigest, err = batch.ComputedDigest(); err != nil {
-			return nil
-		}
+	if i.config.Options.Profile != ProfileGree {
+		batch.ResourceUpserts = i.declareComponents(ctx, session, batch.ResourceUpserts)
+	}
+	batch.FactWithdrawals = append([]semreg.CandidateID{}, unstated...)
+	if batch.BatchDigest, err = batch.ComputedDigest(); err != nil {
+		return nil
 	}
 	if !commitPublication(ctx, session, batch, samples) {
 		if len(unstated) != 0 && len(facts) != 0 {
@@ -421,6 +426,9 @@ func (i *instance) stage(ctx context.Context, session semdriver.Session, evidenc
 			i.published = map[semreg.CandidateID]semreg.Uint64{}
 		}
 		i.published[fact.CandidateID] = fact.Revision
+	}
+	for _, resource := range batch.ResourceUpserts {
+		i.declare(resource)
 	}
 	i.acceptGreeRevisions(facts)
 	return facts
@@ -468,6 +476,12 @@ func (i *instance) projectPublication(session semdriver.Session, facts []semreg.
 	var direct []semreg.FactCandidate
 	samples := make([]semdriver.Sample, 0, len(facts))
 	for _, fact := range qualifyProjectPacks(string(i.key), profile, facts) {
+		// A cell has one source, so its fact takes the batch publication
+		// path: a value that moves to another cell leaves none behind.
+		if cellDimensionText(fact) != "" {
+			direct = append(direct, fact)
+			continue
+		}
 		path := paths[fact.CandidateID]
 		pack := packDimensionText(fact)
 		if pack == "" || path == "" {
@@ -623,9 +637,19 @@ func publicationBindings(key string, asset semreg.AssetID, source semreg.SourceI
 // so two instances that share a label stay distinct in one cut. A LINK
 // instance uses one pack per module source. The other profiles name the
 // instance battery resource. Each binding observes the pack its facts name.
-// The record of one pack stays the same on every frame.
+// The record of one pack stays the same on every frame. The cells the facts
+// name, and their modules, are declared below the packs.
 func publicationGraph(key string, asset semreg.AssetID, bindings []semreg.NativeBinding, profile Profile, facts []semreg.FactCandidate) ([]semreg.IdentityLink, []semreg.Resource) {
+	links, resources := packGraph(key, asset, bindings, profile, facts)
+	return links, append(resources, cellResources(key, facts)...)
+}
+
+func packGraph(key string, asset semreg.AssetID, bindings []semreg.NativeBinding, profile Profile, facts []semreg.FactCandidate) ([]semreg.IdentityLink, []semreg.Resource) {
 	if profile == ProfileLINK {
+		// A batch that only withdraws names no module, so it declares no pack.
+		if len(facts) == 0 {
+			return []semreg.IdentityLink{}, []semreg.Resource{}
+		}
 		return linkGraph(key, asset, bindings, facts)
 	}
 	subject := packSubject(semdriver.InstanceKey(key))
@@ -728,7 +752,7 @@ func distinctPacks(facts []semreg.FactCandidate) []string {
 	seen := map[string]struct{}{}
 	out := make([]string, 0, 1)
 	for _, fact := range facts {
-		text := packDimensionText(fact)
+		text := subjectPack(fact)
 		if text == "" {
 			continue
 		}
@@ -745,7 +769,7 @@ func distinctPacks(facts []semreg.FactCandidate) []string {
 func packOfBinding(facts []semreg.FactCandidate, id semreg.NativeBindingID) string {
 	for _, fact := range facts {
 		if fact.BindingID != nil && *fact.BindingID == id {
-			if text := packDimensionText(fact); text != "" {
+			if text := subjectPack(fact); text != "" {
 				return text
 			}
 		}

@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/Project-Helianthus/helianthus-canbusreg"
+	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/roweval"
 )
 
@@ -80,7 +81,7 @@ func boundFactCounts() map[string]int {
 	return counts
 }
 
-func TestNoStatusInterlockExtremumOrDischargeFactIsBoundBecauseTheEvidenceStatesNoClassOrCell(t *testing.T) {
+func TestNoStatusInterlockUnnumberedExtremumOrDischargeFactIsBound(t *testing.T) {
 	f := loadStatusVectors(t)
 	counts := boundFactCounts()
 	for _, fact := range f.UnboundFacts {
@@ -201,6 +202,8 @@ func TestAggregateValuesStayNativeAndNeverReachAMemberPack(t *testing.T) {
 func TestAssembledTableValidatesPartByPartAndCarriesEveryBinding(t *testing.T) {
 	table := AllTable()
 	roles := packRoles(t, "pack.ordinary")
+	roles.Subjects[cellRole] = roles.Subjects[packRole]
+	roles.Catalog[0].Services = append(roles.Catalog[0].Services, semreg.DefinitionRef{Pack: roles.Catalog[0].Pack, ID: "storage.service.cell"})
 	bindings := map[string][]roweval.BindingRow{}
 	for _, b := range table.Bindings {
 		bindings[b.NativeID] = append(bindings[b.NativeID], b)
@@ -280,7 +283,7 @@ func TestEveryBoundElementIsExposedWithoutSwitchOrWithdrawalRule(t *testing.T) {
 
 func TestNativeOnlyListingCoversEveryUnboundRowWithItsElement(t *testing.T) {
 	bound := map[string]bool{}
-	for _, b := range Bindings() {
+	for _, b := range append(Bindings(), CellBindings()...) {
 		bound[b.NativeID] = true
 	}
 	listed := map[string]NativeOnlyRow{}

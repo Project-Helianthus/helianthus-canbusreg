@@ -91,16 +91,16 @@ func TestFactoryDeclaresPCSAndLINKWithTheirOwnEvidence(t *testing.T) {
 }
 
 // A LINK pack fact is the pack of the sending module. The 0x1806 frame numbers
-// the cell of the lowest voltage and none for the highest, and the driver
-// configures no cell resource.
-func TestLINKStorageGatePublishesModulePackFactsAndNoCell(t *testing.T) {
+// the cell of the lowest voltage and none for the highest, so the lowest is the
+// one cell value LINK publishes.
+func TestLINKStorageGatePublishesModulePackFactsAndTheNumberedCell(t *testing.T) {
 	var maximumCell, minimumCell, moduleVoltage bool
 	for _, profile := range committedGate(t).Profiles {
 		if profile.ID != "link" {
 			continue
 		}
 		for _, field := range profile.Fields {
-			if field.Emitted && field.Dimension != "pack" {
+			if field.Emitted && field.Dimension != "pack" && field.Source != "minimum_cell_voltage" {
 				t.Errorf("LINK gate emits %s on %s", field.Source, field.Dimension)
 			}
 			switch field.Source {
@@ -109,7 +109,7 @@ func TestLINKStorageGatePublishesModulePackFactsAndNoCell(t *testing.T) {
 					field.Disposition == "not_admitted" && field.Reason == "frame_states_no_index_for_the_maximum_cell" && !field.Emitted
 			case "minimum_cell_voltage":
 				minimumCell = field.Frame == "0x1806" && field.Element == "storage.cell.voltage_minimum" &&
-					field.Dimension == "cell" && field.Disposition == "mapped" && !field.Emitted
+					field.Dimension == "cell" && field.Disposition == "mapped" && field.Emitted
 			case "module_voltage":
 				moduleVoltage = field.Frame == "0x1805" && field.Element == "storage.pack.voltage" &&
 					field.Dimension == "pack" && field.Disposition == "mapped" && field.Emitted

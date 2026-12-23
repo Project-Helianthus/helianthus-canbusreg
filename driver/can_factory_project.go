@@ -360,12 +360,21 @@ func (i *instance) evaluatePCSNamed(e canbusreg.Evidence, names conditionNames) 
 		return res.Rows, reason, err
 	case 0x319, 0x322, 0x330:
 		res, reason, err := pcs.EvaluateExtrema(sel, in)
-		return res.Rows, reason, err
+		if err != nil || reason != "" || frame.Value() != 0x319 {
+			return res.Rows, reason, err
+		}
+		rows, err := attachCellCandidates(i, link.PCSBoundTable(), e, pcs.ExtremaQualifiers(sel, in), pcs.Descriptors(), res.Rows)
+		return rows, "", err
 	case 0x320, 0x321, 0x323, 0x324, 0x325:
 		return i.evaluatePCSIdentity(sel, identityInput(in, ctx), e, names)
 	case 0x326, 0x327, 0x333, 0x334:
-		res, reason, err := pcs.EvaluateSlots(sel, slotInput(in, ctx))
-		return res.Rows, reason, err
+		slot := slotInput(in, ctx)
+		res, reason, err := pcs.EvaluateSlots(sel, slot)
+		if err != nil || reason != "" || frame.Value() != 0x327 {
+			return res.Rows, reason, err
+		}
+		rows, err := attachCellCandidates(i, link.PCSBoundTable(), e, pcs.SlotQualifiers(sel, slot), pcs.Descriptors(), res.Rows)
+		return rows, "", err
 	default:
 		return nil, "", nil
 	}
@@ -472,6 +481,16 @@ func (i *instance) evaluateLINKNamed(e canbusreg.Evidence, names conditionNames)
 	})
 	if err != nil {
 		return nil, "", err
+	}
+	if family == 0x1806 {
+		cells := link.CellBoundTable()
+		cellExtra, err := candidatesOf(cells, e, q, link.Descriptors(), i.projectTemplate(e, policyOf(cells.Bindings), source), cellRoles(i.key, source, cells.Bindings), func(at link.Selector) bool {
+			return at.Family == family && at.Extended == e.Frame.ID().Extended() && at.DLC == e.Frame.DLC() && at.RawDLC == e.Frame.RawDLC()
+		})
+		if err != nil {
+			return nil, "", err
+		}
+		extra = mergeCandidates(extra, cellExtra)
 	}
 	rows := qualifySource(mergeCandidates(res.Rows, extra), entry.Source)
 	qualifyPackDimension(rows, source)

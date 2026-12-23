@@ -4,7 +4,7 @@ go 1.22.0
 
 require (
 	github.com/Project-Helianthus/helianthus-canbus v0.0.0-20261125185731-7e636d3b3361
-	github.com/Project-Helianthus/helianthus-semreg v0.0.0-20261223000553-bd7bb194ad43
+	github.com/Project-Helianthus/helianthus-semreg v0.0.0-20261223102158-168da35cfab5
 	golang.org/x/sys v0.30.0
 )
 

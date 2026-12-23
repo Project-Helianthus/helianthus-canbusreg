@@ -458,11 +458,18 @@ func TestV104StatusUsesOnlyAdmittedFrameDispositions(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			evidence := evidenceOf(t, r, uint64(n+1), tc.id, false, tc.data)
 			facts := publishFacts(t, inst, evidence)
-			if len(facts) != len(tc.want) {
-				t.Fatalf("published %d facts, want %d", len(facts), len(tc.want))
+			lists := 0
+			if tc.id == 0x312 && tc.want != nil {
+				lists = 2
+			}
+			if len(facts) != len(tc.want)+lists {
+				t.Fatalf("published %d facts, want %d", len(facts), len(tc.want)+lists)
 			}
 			for _, fact := range facts {
 				id := fact.Key.FactID
+				if id == "storage.status.faults" || id == "storage.status.charge_faults" {
+					continue
+				}
 				token, ok := tc.want[id]
 				if !ok || fact.Value == nil || fact.Value.Symbol == nil ||
 					*fact.Value.Symbol != (semreg.Symbol{Namespace: id, Token: string(id) + "." + token, Known: true}) {

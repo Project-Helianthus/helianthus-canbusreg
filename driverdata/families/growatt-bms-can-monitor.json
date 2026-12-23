@@ -1,0 +1,25 @@
+{
+  "family_id": "growatt-bms-can-monitor",
+  "name": "Growatt low-voltage BMS CAN addressed monitor",
+  "native_owner": "Project-Helianthus/helianthus-canbusreg",
+  "semantic_pack": "helianthus.pack.storage@1.1.0",
+  "state": "qualified",
+  "composition": "not_composed",
+  "reason": "declared_by_specification",
+  "evidence": [
+    {
+      "owner": "Project-Helianthus/helianthus-docs-canbus@main",
+      "kind": "specification",
+      "locator": "protocols/growatt/growatt-low-voltage-bms-can-monitor-addressed-profile-v1.md",
+      "statement": "This page is the specification the growatt-bms-can-monitor family is declared from. The grades stated on the page stay."
+    },
+    {
+      "owner": "Project-Helianthus/helianthus-canbusreg@main",
+      "kind": "native_registry",
+      "locator": "driver/rows/bms/monitor.go",
+      "statement": "The configured addressed monitor profile evaluates its extended-identifier rows and is never a fallback decoder."
+    }
+  ],
+  "composition_verified": false,
+  "verification": "not_tested_on_hardware"
+}

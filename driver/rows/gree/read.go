@@ -28,6 +28,8 @@ const (
 
 	// ModuleOperation is the thermal operation field of one outdoor module.
 	ModuleOperation = "thermal.status.heat_generator_operation"
+	// ModuleFault is the thermal fault field of one outdoor module.
+	ModuleFault = "thermal.status.heat_generator_fault"
 	// ZoneHumidity is the thermal relative humidity field of one zone.
 	ZoneHumidity = "thermal.measurement.humidity"
 )
@@ -89,7 +91,7 @@ func ReadRows() []ReadBinding {
 		enum(Coordinate{0x21, 0x51, bytePoint}, outdoor, system, "thermal.mode.system", true, nil, "", "off", "cool", "dry", "fan_only", "heat"),
 		enum(Coordinate{0x1f, 0x51, bitPoint}, outdoor, system, "thermal.status.operation", true, nil, "idle", "active"),
 		enum(Coordinate{0x1e, 0x51, bitPoint}, outdoor, system, "thermal.status.fault", true, nil, "clear", "present"),
-		enum(Coordinate{0x1e, 0x8a, bitPoint}, outdoor, generator, "thermal.status.heat_generator_fault", false, nil, "clear", "present"),
+		enum(Coordinate{0x1e, 0x8a, bitPoint}, outdoor, generator, ModuleFault, false, nil, "clear", "present"),
 		{Coordinate{0x31, 0x85, bytePoint}, outdoor, generator, ModuleOperation, ModuleOperation, false, nil, roweval.Convert{Hook: "positive-capacity"}},
 		{Coordinate{0x31, 0x91, bytePoint}, outdoor, circuit, "thermal.measurement.refrigerant_high_side_pressure", "unit.pascal", false, nil, numeric(1000, 1)},
 		{Coordinate{0x31, 0x93, bytePoint}, outdoor, circuit, "thermal.measurement.refrigerant_low_side_pressure", "unit.pascal", false, nil, numeric(1000, 1)},
@@ -270,7 +272,7 @@ func Evaluate(p reg.GreeVRFTypedPoint, in ReadInput) (ReadResult, error) {
 			row.convert = roweval.Convert{Hook: "power-off"}
 		}
 	}
-	if row.Field == "thermal.status.fault" || row.Field == "thermal.status.heat_generator_fault" {
+	if row.Field == "thermal.status.fault" || row.Field == ModuleFault {
 		if !p.Value.Bits[0] {
 			other := in.NonHaltFault
 			if other == nil || !other.Present || other.Key != p.Key || coordinate(other.Row) != (Coordinate{0x1e, p.Row.Coordinate + 1, bitPoint}) {

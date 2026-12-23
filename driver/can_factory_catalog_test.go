@@ -4,9 +4,14 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -266,5 +271,71 @@ func TestFamilyPackCoverageCheckCatchesMissingFamilyPackAndVersionAndAdmitsOther
 	}
 	if err := coversGate(NewFactory().Descriptor(), id, storageGate{}); err == nil {
 		t.Error("an empty gate must not be covered")
+	}
+}
+
+// declaredProfiles reads every Profile constant of the factory configuration,
+// so a profile added there is compared without a change here.
+func declaredProfiles(t *testing.T) []string {
+	t.Helper()
+	file, err := parser.ParseFile(token.NewFileSet(), "can_factory_config.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	ast.Inspect(file, func(n ast.Node) bool {
+		spec, ok := n.(*ast.ValueSpec)
+		if !ok {
+			return true
+		}
+		if kind, ok := spec.Type.(*ast.Ident); !ok || kind.Name != "Profile" {
+			return true
+		}
+		for _, value := range spec.Values {
+			text, err := strconv.Unquote(value.(*ast.BasicLit).Value)
+			if err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, text)
+		}
+		return true
+	})
+	slices.Sort(out)
+	return out
+}
+
+func TestEveryAcceptedProfileHasOneDescriptorFamily(t *testing.T) {
+	profiles := declaredProfiles(t)
+	if len(profiles) == 0 {
+		t.Fatal("no profile constants")
+	}
+	families := map[string]int{}
+	d := NewFactory().Descriptor()
+	if err := d.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range d.Families {
+		families[f.FamilyID]++
+		if want := committedFamily(t, f.FamilyID+".json"); !reflect.DeepEqual(f, want) {
+			t.Errorf("family %q differs from its committed document", f.FamilyID)
+		}
+	}
+	got := make([]string, 0, len(families))
+	for id := range families {
+		got = append(got, id)
+	}
+	slices.Sort(got)
+	if !slices.Equal(got, profiles) {
+		t.Fatalf("descriptor families %v, accepted profiles %v", got, profiles)
+	}
+	for _, profile := range profiles {
+		if families[profile] != 1 {
+			t.Errorf("profile %q has %d families", profile, families[profile])
+		}
+		options := fmt.Sprintf(`{"profile":%q}`, profile)
+		_, err := ParseConfig(json.RawMessage(`{"interface":"can0"}`), json.RawMessage(options))
+		if err != nil && strings.Contains(err.Error(), "unsupported profile") {
+			t.Errorf("factory does not accept the declared profile %q: %v", profile, err)
+		}
 	}
 }

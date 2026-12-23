@@ -22,6 +22,8 @@ const (
 	IdentityCell      IdentityKind = "cell"
 	IdentityGree      IdentityKind = "gree-equipment"
 	IdentityZone      IdentityKind = "thermal-system"
+	IdentitySystem    IdentityKind = "vrf-system"
+	IdentityCircuit   IdentityKind = "refrigerant-circuit"
 )
 
 var identityPart = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:@-]*$`)
@@ -93,6 +95,16 @@ func GreeEquipmentKey(bridge semdriver.BridgeID, instance semdriver.InstanceKey,
 // ZoneKey keys a configured thermal system by its configured name.
 func ZoneKey(bridge semdriver.BridgeID, instance semdriver.InstanceKey, zone string) IdentityKey {
 	return IdentityKey{bridge, instance, IdentityZone, []string{zone}}
+}
+
+// SystemKey keys a declared VRF system by its configured name.
+func SystemKey(bridge semdriver.BridgeID, instance semdriver.InstanceKey, system string) IdentityKey {
+	return IdentityKey{bridge, instance, IdentitySystem, []string{system}}
+}
+
+// CircuitKey keys a declared refrigerant circuit by its configured name.
+func CircuitKey(bridge semdriver.BridgeID, instance semdriver.InstanceKey, circuit string) IdentityKey {
+	return IdentityKey{bridge, instance, IdentityCircuit, []string{circuit}}
 }
 
 // SerialClaim returns the unbound match claim of a reported serial for one

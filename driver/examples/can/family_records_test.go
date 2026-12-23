@@ -18,6 +18,9 @@ func TestDriverDeclaredCANFamilyRecords(t *testing.T) {
 	for _, tc := range []struct{ id, pack string }{
 		{"gree-vrf-can", "helianthus.pack.thermal@1.0.0"},
 		{"growatt-bms-can-v104", "helianthus.pack.storage@1.1.0"},
+		{"growatt-bms-can-v108", "helianthus.pack.storage@1.1.0"},
+		{"growatt-bms-can-common", "helianthus.pack.storage@1.1.0"},
+		{"growatt-bms-can-monitor", "helianthus.pack.storage@1.1.0"},
 	} {
 		t.Run(tc.id, func(t *testing.T) {
 			path := filepath.Join("driverdata", "families", tc.id+".json")

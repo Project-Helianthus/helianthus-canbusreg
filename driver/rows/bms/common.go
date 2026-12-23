@@ -56,6 +56,10 @@ func commonRows(scope string) []roweval.NativeRow[Selector] {
 // charge and discharge limits and the pack power product have no binding here:
 // the pinned read row carries no value limit and no derived product, so those
 // rows stay native and are listed in the package report.
+//
+// The common projection states no direction for the pack current of 0x313
+// ("Common Field Projection"): the value keeps the source sign, and
+// EvaluateCommonFrame marks it as direction unstated.
 func CommonTable(scope string) roweval.Table[Selector] {
 	if scope != ScopeMember && scope != ScopeAggregate {
 		return roweval.Table[Selector]{}

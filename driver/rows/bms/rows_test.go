@@ -203,7 +203,12 @@ func checkAdmitted(t *testing.T, v vector, table roweval.Table[Selector], frame 
 		if ev.Subject == nil || string(ev.Subject.Role) != f.Subject {
 			t.Fatalf("%s: candidate subject %+v, want %s", name, ev.Subject, f.Subject)
 		}
-		if !reflect.DeepEqual(c.Quality, a.Template.Quality) || !reflect.DeepEqual(c.Evidence, a.Template.Evidence) {
+		wantQuality := a.Template.Quality
+		if c.Key.FactID == "storage.pack.current" {
+			// The V1.04 document states no direction for the pack current.
+			wantQuality.Reasons = []semreg.DefinitionID{semreg.ReasonDirectionUnstated}
+		}
+		if !reflect.DeepEqual(c.Quality, wantQuality) || !reflect.DeepEqual(c.Evidence, a.Template.Evidence) {
 			t.Fatalf("%s: candidate lost its quality or evidence", name)
 		}
 		if !reflect.DeepEqual(c.FreshnessPolicy, a.Template.FreshnessPolicy) || !reflect.DeepEqual(c.Times, a.Template.Times) {

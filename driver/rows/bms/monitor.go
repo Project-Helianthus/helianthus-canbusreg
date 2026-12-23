@@ -139,6 +139,10 @@ func monitorNativeRow(id uint32, f monitorField) roweval.NativeRow[Selector] {
 // temperature of the third family are bound by cellBindings, to a resolved cell
 // only. The usable state of charge and health, the protection words, the device
 // limits and the cumulative counters are not bound here; see the package report.
+//
+// The current of 0x04010000 B2-B3 is (raw - 30000) x 0.1 A, and the profile
+// states no direction for it ("04010000: Voltage and current"): the value keeps
+// the source sign, and EvaluateMonitorFrame marks it as direction unstated.
 func MonitorTable(identifier uint32) roweval.Table[Selector] {
 	base, ok := monitorBase(identifier)
 	if !ok {

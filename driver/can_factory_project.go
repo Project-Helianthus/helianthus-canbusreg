@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"time"
@@ -620,6 +621,10 @@ func candidatesOf[S any](table roweval.Table[S], e canbusreg.Evidence, q roweval
 		}
 		one := template
 		one.CandidateID = semreg.CandidateID(string(template.CandidateID) + "." + row.ID)
+		if link.DirectionUnstated(row.ID) || pcs.DirectionUnstated(row.ID) {
+			one.Quality.Reasons = append(slices.Clone(one.Quality.Reasons), semreg.ReasonDirectionUnstated)
+			slices.Sort(one.Quality.Reasons)
+		}
 		ev, err := roweval.Evaluate(table, roweval.Acquired[S]{
 			Template: one, Roles: roles, Qualifiers: q, Descriptors: desc, Selector: row.At, Payload: e.Frame.Data(),
 			Receipt: roweval.Receipt{ReceivedAt: one.Times.ReceivedAt, Monotonic: one.Times.ReceiptMonotonic},

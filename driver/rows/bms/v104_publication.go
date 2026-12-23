@@ -9,7 +9,9 @@ import (
 )
 
 // V104PublicationBindings lists the definitions the publication acquisition
-// must resolve, including the separate pack power product.
+// must resolve, including the separate pack power product. The source states no
+// direction for the pack current, so EvaluateV104Publication marks the current
+// and the power as direction unstated.
 func V104PublicationBindings() []roweval.BindingRow {
 	table, power := v104PublicationRows()
 	return append(table.Bindings, power)

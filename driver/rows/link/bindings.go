@@ -36,6 +36,10 @@ type bindingSpec struct {
 	when     map[string]string
 	priority int32
 	fine     bool
+	// directionUnstated marks a signed value whose document states no
+	// direction. It is published with the source sign and
+	// semreg.ReasonDirectionUnstated.
+	directionUnstated bool
 }
 
 func scaleConvert(divisor int64) roweval.Convert {
@@ -60,7 +64,8 @@ func bindingSpecs() []bindingSpec {
 	release11 := map[string]string{qGroupEight: "true"}
 	return []bindingSpec{
 		{native: rowPrefix + "pack_voltage", ref: "LINK 1805 bits 0-13", fact: "storage.pack.voltage", unit: "unit.volt", convert: scaleConvert(1), when: local, priority: 100},
-		{native: rowPrefix + "1805.current", ref: "LINK 1805 bits 14-26", fact: "storage.pack.current", unit: "unit.ampere", convert: scaleConvert(1), when: local, priority: 100},
+		// "1805 packed fields" gives (code - 4000) / 10 A and no direction.
+		{native: rowPrefix + "1805.current", ref: "LINK 1805 bits 14-26", fact: "storage.pack.current", unit: "unit.ampere", convert: scaleConvert(1), when: local, priority: 100, directionUnstated: true},
 		{native: rowPrefix + "1807.b4", ref: "LINK 1807 B4-B5, fine SOC", fact: "storage.state.soc", unit: "unit.ratio", convert: scaleConvert(100), when: release11, priority: 200},
 		{native: rowPrefix + "whole_estimate", ref: "LINK 1807 B6, whole-percent estimate", fact: "storage.state.soc", unit: "unit.ratio", convert: scaleConvert(100), when: release11, priority: 100},
 		{native: rowPrefix + "capacity", ref: "LINK 1803 B4-B5", fact: "storage.capacity.charge", unit: "unit.ampere_hour", convert: scaleConvert(1), when: map[string]string{qGroupTwo: "true"}, priority: 200},
@@ -107,6 +112,24 @@ func Bindings() []roweval.BindingRow {
 		out = append(out, b.rows()...)
 	}
 	return out
+}
+
+// DirectionUnstated reports whether the binding of this native row publishes a
+// signed value whose document states no direction, for the LINK bindings and
+// the PCS bindings of this package. A caller that evaluates those bindings puts
+// semreg.ReasonDirectionUnstated on the candidate and keeps the source sign.
+func DirectionUnstated(nativeID string) bool {
+	for _, b := range bindingSpecs() {
+		if b.native == nativeID && b.directionUnstated {
+			return true
+		}
+	}
+	for _, b := range pcsBindingSpecs() {
+		if b.native == nativeID && b.directionUnstated {
+			return true
+		}
+	}
+	return false
 }
 
 // SourcePriority is the priority score the driver publishes for one source of

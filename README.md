@@ -51,3 +51,35 @@ qualification. This partial provider slice makes no physical support or release
 closure claim; the API is not stable before Helianthus 1.0.
 
 Provider identifiers use behavior names for selection, replay, LINK, PCS and BMS providers. The offline rename is reproducible with `python3 scripts/rename_provider_names.py`. Native records, qualification and retained partial state are unchanged. Gateway adoption is coordinated in Project-Helianthus/helianthus-gateway#1476.
+
+## Startup flags
+
+`driver.Factory.BindFlags(fs)` declares the startup flags of the CAN families on
+the host's flag set. Call the returned function after parsing. `options` holds
+one record per configured instance: the `driver.Config` to plan, the position of
+a `-fieldbus-instances` entry (zero for family flags) and, when the instance is
+refused, the reason. A refused record is disabled and carries no operands.
+`enabled` reports that at least one instance is to be started. The host plans one
+instance per record, so it declares each accepted record separately.
+
+| Flag | Default | Accepted value |
+| --- | --- | --- |
+| `-growatt-bms-can-enabled` | `false` | boolean |
+| `-growatt-bms-can-interface` | empty | CAN interface name; required when enabled |
+| `-growatt-bms-can-stale-after` | `0s` | positive Go duration when enabled |
+| `-growatt-bms-{pcs,link}-can-enabled` | `false` | boolean |
+| `-growatt-bms-{pcs,link}-can-interface` | empty | CAN interface name; required when enabled |
+| `-growatt-bms-{pcs,link}-can-stale-after` | `0s` | positive Go duration when enabled |
+| `-growatt-bms-{pcs,link}-can-project-code` | empty | exact-case project code; LINK uses it for `use_default` entries |
+| `-growatt-bms-{pcs,link}-can-release` | empty | four-digit release; LINK uses it for `use_default` entries |
+| `-growatt-bms-{pcs,link}-can-native-profile` | empty | `standard`, `extended19` or `parallel` |
+| `-growatt-bms-{pcs,link}-can-scope` | empty | `local` or `aggregate`; LINK requires `local` |
+| `-growatt-bms-{pcs,link}-can-bank` | empty | `parallel` for the parallel profile, else `ordinary` |
+| `-growatt-bms-{pcs,link}-can-context` | empty | JSON array of 1..32 entries, at most 128 KiB, every key required; PCS takes one entry, LINK one per selector |
+| `-growatt-bms-pcs-can-native-contract` | empty | empty, `legacy19` or `release11` |
+| `-growatt-bms-link-can-source-selectors` | empty | JSON array of 1..32 selectors, at most 16 KiB |
+| `-fieldbus-instances` | empty | JSON array of `{"interface": string, "options": object}` |
+
+A flag of a disabled family refuses that family. An interface claimed by more
+than one enabled family or declared entry refuses every claimant. A profile stays
+with its first accepted instance, family flags first.

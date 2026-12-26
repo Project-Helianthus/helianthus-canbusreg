@@ -52,6 +52,42 @@ closure claim; the API is not stable before Helianthus 1.0.
 
 Provider identifiers use behavior names for selection, replay, LINK, PCS and BMS providers. The offline rename is reproducible with `python3 scripts/rename_provider_names.py`. Native records, qualification and retained partial state are unchanged. Gateway adoption is coordinated in Project-Helianthus/helianthus-gateway#1476.
 
+## Recorded input for a managed CAN driver
+
+Register the factory from `driver.NewFactoryWithRecordedSource(origin, open)`
+with the host and use the ordinary instance configuration. The opener takes
+the configured interface name and supplies its positive interface index and
+two callbacks. An opener can use this signature with standard library types.
+
+```go
+func open(name string) (
+    index int,
+    receive func(context.Context) ([]byte, uint64, time.Duration, error),
+    closeInput func() error,
+    err error,
+)
+```
+
+Each receive returns the exact native-endian Linux `struct can_frame` bytes,
+the sequence within that open, and elapsed receive time relative to the
+nonzero wall-clock `origin` shared by the factory's inputs. Supply nonnegative
+offsets and sequences in recorded order. The driver uses that origin for
+receipt timestamps and for the age of retained observations. It uses the
+configured name and supplied index for native admission. Its regular receive
+loop validates the bytes and skips malformed records.
+
+Opens can run concurrently. Provide independent callbacks and input state for
+each successful open, including reopen of the same interface. The input
+transfers ownership of each returned byte slice to the driver. When idle,
+receive can wait for a record and must return promptly on context cancellation.
+Other receive errors follow the ordinary managed lifecycle. The driver owns
+the successful open and closes it once, potentially while the canceled receive
+is returning. A close error is reported through the managed lifecycle. The
+opener cleans up any input it fails to open.
+
+Use the recorded factory for receive-only composition. `driver.NewFactory()`
+continues to open the live receiver and the eligible live send paths.
+
 ## Startup flags
 
 `driver.Factory.BindFlags(fs)` declares the startup flags of the CAN families on

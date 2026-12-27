@@ -528,8 +528,11 @@ def test_membership_scopes():
     for index, entry in enumerate(gate.MEMBERSHIP_SCOPES):
         others = gate.MEMBERSHIP_SCOPES[:index] + gate.MEMBERSHIP_SCOPES[index + 1:]
         reject_inventory("membership_premise", MEMBERSHIP_SCOPES=others + (entry[:3] + ("",),))
-    without_gauge = tuple(item for item in gate.MEMBERSHIP_SCOPES if item[0] != "pcs_gauge")
-    reject_inventory("membership_scope", MEMBERSHIP_SCOPES=without_gauge)
+        reject_inventory("membership_scope", MEMBERSHIP_SCOPES=others)
+        reject_inventory("membership_scope", MEMBERSHIP_SCOPES=gate.MEMBERSHIP_SCOPES + (entry,))
+        for scope in {"local", "aggregate", "local_and_aggregate", "whole_profile", "other"} - {entry[1]}:
+            changed = others + ((entry[0], scope, *entry[2:]),)
+            reject_inventory("membership_scope", MEMBERSHIP_SCOPES=changed)
     for index, item in enumerate(scopes):
         for member in item:
             reject(lambda document: document["membership"]["scopes"][index].update({member: "other"}), "membership")

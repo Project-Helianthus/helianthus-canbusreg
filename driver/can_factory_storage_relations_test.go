@@ -397,6 +397,97 @@ func TestChangedStorageDeclarationWithdrawsTheEarlierRelation(t *testing.T) {
 	}
 }
 
+// TestSilentRestartWithdrawsTheEarlierRelation reopens one state directory with
+// other options on an interface that gives no record. What the options no longer
+// state is withdrawn before the first record, also when the instance has another
+// profile now. A new label waits for a record, as on a first start.
+func TestSilentRestartWithdrawsTheEarlierRelation(t *testing.T) {
+	const (
+		home, cabin = "can/one/storage-system/home", "can/one/storage-system/cabin"
+		battery     = "can/one/storage-battery/stack-a"
+		gree        = `{"profile":"gree-vrf-can","cache_age":1000000000,"units":[{"anchor":"terminal","unit":32}]}`
+	)
+	for _, c := range storageCases(t) {
+		for name, next := range map[string]struct {
+			options        string
+			silent, spoken map[string]string
+			relations      [][2]string
+		}{
+			"no battery": {withOwners(c.options, `"system":"home"`),
+				map[string]string{home: "current 1", battery: "withdrawn 2"}, map[string]string{home: "current 1", battery: "withdrawn 2"}, nil},
+			"no labels": {c.options,
+				map[string]string{home: "withdrawn 2", battery: "withdrawn 2"}, map[string]string{home: "withdrawn 2", battery: "withdrawn 2"}, nil},
+			"other system": {withOwners(c.options, `"system":"cabin","battery":"stack-a"`),
+				map[string]string{home: "withdrawn 2", battery: "current 1"},
+				map[string]string{home: "withdrawn 2", cabin: "current 1", battery: "current 1"}, [][2]string{{cabin, battery}}},
+			"gree": {gree, map[string]string{home: "withdrawn 2", battery: "withdrawn 2"}, nil, nil},
+		} {
+			t.Run(c.name+"/"+name, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), storageTestLimit)
+				defer cancel()
+				state := t.TempDir()
+				site := openStorageSite(t, ctx, state, storageInstance{key: "one",
+					options: withOwners(c.options, `"system":"home","battery":"stack-a"`), records: [][]byte{c.record}})
+				captureStorageGraph(t, ctx, site, "one").requireRelations(t, [2]string{home, battery})
+				if err := site.Close(ctx); err != nil {
+					t.Fatal(err)
+				}
+				keep := func(f *driver.Factory) semdriver.Factory { return f }
+				site = openStorageSiteWith(t, ctx, state, keep, storageInstance{key: "one", options: next.options})
+				input := <-site.opened["can0"]
+				awaitRecording(t, ctx, input.waiting)
+				silent := captureStorageGraph(t, ctx, site, "one")
+				silent.requireRelations(t)
+				silent.requireOwners(t, next.silent)
+				if next.spoken == nil {
+					return
+				}
+				offerRecording(t, ctx, input, syntheticRecord{c.record, 1, time.Millisecond})
+				spoken := captureStorageGraph(t, ctx, site, "one")
+				spoken.requireRelations(t, next.relations...)
+				spoken.requireOwners(t, next.spoken)
+				spoken.requirePack(t, "can/one/"+c.pack)
+			})
+		}
+	}
+}
+
+// TestInstanceKeyThatContinuesAnotherKeepsItsOwnRelation: the identifiers of
+// the first instance start with the system prefix of the second one. Each asset
+// holds its own edge, and a later change of the second leaves the first alone.
+func TestInstanceKeyThatContinuesAnotherKeepsItsOwnRelation(t *testing.T) {
+	const longer = "one/storage-system/aux"
+	for _, c := range storageCases(t) {
+		t.Run(c.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), storageTestLimit)
+			defer cancel()
+			state, records := t.TempDir(), [][]byte{c.record}
+			both := withOwners(c.options, `"system":"home","battery":"stack-a"`)
+			edge := func(key string) [2]string {
+				return [2]string{"can/" + key + "/storage-system/home", "can/" + key + "/storage-battery/stack-a"}
+			}
+			site := openStorageSite(t, ctx, state, storageInstance{key: longer, options: both, records: records},
+				storageInstance{key: "one", options: both, records: records})
+			for _, key := range []string{longer, "one"} {
+				g := captureStorageGraph(t, ctx, site, key)
+				g.requireRelations(t, edge(key))
+				g.requireOwners(t, map[string]string{edge(key)[0]: "current 1", edge(key)[1]: "current 1"})
+				g.requirePack(t, "can/"+key+"/"+c.pack)
+			}
+			if err := site.Close(ctx); err != nil {
+				t.Fatal(err)
+			}
+			site = openStorageSite(t, ctx, state, storageInstance{key: longer, options: both}, storageInstance{key: "one", options: c.options})
+			kept := captureStorageGraph(t, ctx, site, longer)
+			kept.requireRelations(t, edge(longer))
+			kept.requireOwners(t, map[string]string{edge(longer)[0]: "current 1", edge(longer)[1]: "current 1"})
+			changed := captureStorageGraph(t, ctx, site, "one")
+			changed.requireRelations(t)
+			changed.requireOwners(t, map[string]string{edge("one")[0]: "withdrawn 2", edge("one")[1]: "withdrawn 2"})
+		})
+	}
+}
+
 // refusingFactory runs the real factory behind a publisher that refuses the
 // first batches that state a storage system or battery.
 type refusingFactory struct {

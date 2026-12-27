@@ -145,7 +145,8 @@ definition is in the
 The driver publishes the resources and the relation with the first record that
 gives a value, so an instance that is disabled, not opened or silent states
 nothing. They stay when the instance stops. When the operator changes or removes
-a label, the next start withdraws what the options no longer state. If the host
+a label, the next start withdraws what the options no longer state, before the
+first record and also on a silent interface. If the host
 refuses the declaration, the values of the record are still published and the
 declaration is sent again with the next record.
 

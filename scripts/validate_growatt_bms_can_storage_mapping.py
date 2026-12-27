@@ -402,6 +402,18 @@ MEMBERSHIP_SCOPES = (
     ("link", "aggregate", "no_pack", "aggregated_sources_are_not_named"),
     ("monitor", "whole_profile", "address_pair_of_one_bmu_and_one_bcu", "bcu_is_not_defined_as_a_battery"),
 )
+# The scopes that the native contract gives each profile. The membership scopes cover each of them once.
+MEMBERSHIP_COVERAGE = {
+    "v1_04": ("whole_profile",),
+    "v1_08": ("whole_profile",),
+    "common": ("whole_profile",),
+    "pcs_standard": ("aggregate", "local"),
+    "pcs_extended": ("aggregate", "local"),
+    "pcs_gauge": ("local",),
+    "pcs_parallel": ("aggregate", "local"),
+    "link": ("aggregate", "local"),
+    "monitor": ("whole_profile",),
+}
 PREMISES = {
     "packs_of_the_parallel_connection_are_not_listed": "The document counts the batteries in parallel and lists none; it defines neither battery nor system.",
     "battery_id_is_not_mapped_to_a_pack": "No statement maps a battery ID to a pack, or two battery IDs to one parallel connection.",
@@ -1436,7 +1448,10 @@ def check_membership(got, index):
     if edges != configured:
         fail("fabricated_edge")
     check_relation_evidence(got)
-    if {item["profile"] for item in decided["scopes"]} != set(SELECTORS):
+    covered = {profile: [] for profile in SELECTORS}
+    for item in decided["scopes"]:
+        covered.setdefault(item["profile"], []).extend(item["scope"].split("_and_"))
+    if {profile: tuple(sorted(scopes)) for profile, scopes in covered.items()} != MEMBERSHIP_COVERAGE:
         fail("membership_scope")
     for item in decided["scopes"]:
         if item["missing_premise"] not in PREMISES:

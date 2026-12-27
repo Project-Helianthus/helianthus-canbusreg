@@ -24,6 +24,9 @@ const (
 	ownerEvidenceContract  semreg.ContractVersion = "helianthus.configuration/v1"
 	ownerEvidenceKind      semreg.DefinitionID    = "evidence.configuration"
 	ownerEvidenceSeparator                        = "\x00"
+
+	kindStorageSystem semreg.DefinitionID = "resource.storage_system"
+	kindBattery       semreg.DefinitionID = "resource.battery"
 )
 
 // validateStorageOwners checks the operator's labels. An empty label names no
@@ -68,8 +71,8 @@ func declaredOwners(key semdriver.InstanceKey, o Options) storageOwners {
 		prefix string
 		label  string
 	}{
-		{"resource.battery", semreg.AnchorEquipment, ownerPrefix(key, IdentityStorageBattery), o.Battery},
-		{"resource.storage_system", semreg.AnchorFunction, ownerPrefix(key, IdentityStorageSystem), o.System},
+		{kindBattery, semreg.AnchorEquipment, ownerPrefix(key, IdentityStorageBattery), o.Battery},
+		{kindStorageSystem, semreg.AnchorFunction, ownerPrefix(key, IdentityStorageSystem), o.System},
 	} {
 		if owner.label == "" {
 			continue
@@ -127,10 +130,8 @@ func (i *instance) dueOwners(ctx context.Context, session semdriver.Session) sto
 		return storageOwners{}
 	}
 	declared := declaredOwners(i.key, i.config.Options)
-	var due storageOwners
-	stated := map[semreg.ResourceID]bool{}
+	due := unstatedOwners(held, declared)
 	for _, resource := range declared.resources {
-		stated[resource.ResourceID] = true
 		at := slices.IndexFunc(held.resources, func(old semreg.Resource) bool { return old.ResourceID == resource.ResourceID })
 		if at >= 0 {
 			if held.resources[at].State == semreg.ResourceCurrent {
@@ -140,27 +141,63 @@ func (i *instance) dueOwners(ctx context.Context, session semdriver.Session) sto
 		}
 		due.resources = append(due.resources, resource)
 	}
-	for _, old := range held.resources {
-		if !stated[old.ResourceID] && old.State == semreg.ResourceCurrent {
-			old.State, old.Revision = semreg.ResourceWithdrawn, nextGreeRevision(old.Revision)
-			due.resources = append(due.resources, old)
-		}
-	}
-	has := func(relations []semreg.RelationInstance, one semreg.RelationInstance) bool {
-		return slices.ContainsFunc(relations, func(other semreg.RelationInstance) bool { return relationKey(other) == relationKey(one) })
-	}
 	for _, relation := range declared.relations {
-		if !has(held.relations, relation) {
+		if !hasRelation(held.relations, relation) {
 			due.relations = append(due.relations, relation)
-		}
-	}
-	for _, old := range held.relations {
-		if !has(declared.relations, old) {
-			due.withdrawals = append(due.withdrawals, relationKey(old))
 		}
 	}
 	i.ownersPublished = due.empty()
 	return due
+}
+
+// unstatedOwners is the withdrawal of each held record that the options no
+// longer state.
+func unstatedOwners(held, declared storageOwners) storageOwners {
+	var due storageOwners
+	for _, old := range held.resources {
+		stated := slices.ContainsFunc(declared.resources, func(one semreg.Resource) bool { return one.ResourceID == old.ResourceID })
+		if !stated && old.State == semreg.ResourceCurrent {
+			old.State, old.Revision = semreg.ResourceWithdrawn, nextGreeRevision(old.Revision)
+			due.resources = append(due.resources, old)
+		}
+	}
+	for _, old := range held.relations {
+		if !hasRelation(declared.relations, old) {
+			due.withdrawals = append(due.withdrawals, relationKey(old))
+		}
+	}
+	return due
+}
+
+// withdrawUnstatedOwners withdraws, before the first record is received, what
+// the options no longer state. The host keeps an operator's record across
+// sessions, and a silent interface has no record to withdraw it with. The
+// profile can have changed too, so this applies to every profile.
+func (i *instance) withdrawUnstatedOwners(ctx context.Context, session semdriver.Session) {
+	if session == nil || session.Publisher() == nil || i.withdrawn() {
+		return
+	}
+	held, ok := i.heldOwners(ctx, session)
+	if !ok {
+		return
+	}
+	due := unstatedOwners(held, declaredOwners(i.key, i.config.Options))
+	if due.empty() {
+		return
+	}
+	batch, err := session.Prepare(func(b *semreg.PublicationBatch) {
+		b.SourceUpserts = []semreg.SourceDescriptor{
+			publicationSource(string(i.key), i.config.Options.Profile, b.SourceID, b.SourceEpochID, b.ObservedAt),
+		}
+		b.ResourceUpserts, b.RelationWithdrawals = due.resources, due.withdrawals
+	})
+	if err == nil && commitPublication(ctx, session, batch, nil) {
+		i.sourcePublished = true
+	}
+}
+
+func hasRelation(relations []semreg.RelationInstance, one semreg.RelationInstance) bool {
+	return slices.ContainsFunc(relations, func(other semreg.RelationInstance) bool { return relationKey(other) == relationKey(one) })
 }
 
 func relationKey(relation semreg.RelationInstance) semreg.RelationKey {
@@ -168,7 +205,9 @@ func relationKey(relation semreg.RelationInstance) semreg.RelationKey {
 }
 
 // heldOwners is the storage systems and batteries of this instance that the host
-// holds, and the relations that start at one of its systems.
+// holds, and the relations that start at one of its systems. The capture has the
+// assets of other instances too, and the key of one can continue the prefix of
+// this one. A label has no separator, so only the last segment is compared.
 func (i *instance) heldOwners(ctx context.Context, session semdriver.Session) (storageOwners, bool) {
 	var held storageOwners
 	input := session.SemanticInput()
@@ -179,15 +218,19 @@ func (i *instance) heldOwners(ctx context.Context, session semdriver.Session) (s
 	if err != nil {
 		return held, false
 	}
-	system, battery := ownerPrefix(i.key, IdentityStorageSystem), ownerPrefix(i.key, IdentityStorageBattery)
+	own := func(id semreg.ResourceID, kind IdentityKind) bool {
+		label, found := strings.CutPrefix(string(id), ownerPrefix(i.key, kind))
+		return found && identityPart.MatchString(label)
+	}
 	for _, snapshot := range cut.Snapshots {
 		for _, resource := range snapshot.Resources {
-			if id := string(resource.ResourceID); strings.HasPrefix(id, system) || strings.HasPrefix(id, battery) {
+			if (resource.Kind == kindStorageSystem && own(resource.ResourceID, IdentityStorageSystem)) ||
+				(resource.Kind == kindBattery && own(resource.ResourceID, IdentityStorageBattery)) {
 				held.resources = append(held.resources, resource)
 			}
 		}
 		for _, relation := range snapshot.Relations {
-			if strings.HasPrefix(string(relation.From), system) {
+			if own(relation.From, IdentityStorageSystem) {
 				held.relations = append(held.relations, relation)
 			}
 		}

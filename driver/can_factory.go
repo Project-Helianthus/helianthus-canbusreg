@@ -472,6 +472,10 @@ func (i *instance) run(ctx context.Context, recv receiver.Receiver, decode decod
 			<-heartbeatDone
 		}()
 	}
+	i.mu.Lock()
+	session := i.session
+	i.mu.Unlock()
+	i.withdrawUnstatedOwners(ctx, session)
 	for {
 		record, err := recv.Receive(ctx)
 		if err != nil {
@@ -500,7 +504,6 @@ func (i *instance) run(ctx context.Context, recv receiver.Receiver, decode decod
 		if out, ok := decode(evidence); ok {
 			i.latest = out
 		}
-		session := i.session
 		i.mu.Unlock()
 		if path != nil && i.config.Options.Profile == ProfileV108 && evidence.Interface == path.identity {
 			switch frame.ID().Value() {

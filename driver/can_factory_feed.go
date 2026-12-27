@@ -592,8 +592,8 @@ func (i *instance) publicationBatch(evidence canbusreg.Evidence, facts []semreg.
 	return batch, nil
 }
 
-// publicationSource declares the instance's native source at the receipt
-// time of its first committed batch.
+// publicationSource declares the instance's native source at the time of its
+// first committed batch.
 func publicationSource(key string, profile Profile, source semreg.SourceID, epoch semreg.SourceEpochID, started semreg.TimePoint) semreg.SourceDescriptor {
 	return semreg.SourceDescriptor{
 		SourceID: source, SourceEpochID: epoch,

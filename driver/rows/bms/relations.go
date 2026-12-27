@@ -9,16 +9,18 @@ import (
 // read by the tests.
 var storagePack = semreg.PackRef{ID: "helianthus.pack.storage", Version: "1.1.0"}
 
-// ResourceRow declares one resource kind the BMS family always publishes. The
-// anchor class is the catalog attribute of the kind.
+// ResourceRow defines one resource kind of the BMS family. The anchor class is
+// the catalog attribute of the kind.
 type ResourceRow struct {
 	Kind   semreg.DefinitionID
 	Anchor semreg.AnchorClass
 }
 
-// RelationRow declares one storage relation definition the BMS family always
-// publishes. CoreType, From, To, Cardinality, OverTime and Basis are the catalog
-// attributes of the definition; From and To are the resource kinds at its ends.
+// RelationRow is one storage relation definition of the BMS family. CoreType,
+// From, To, Cardinality, OverTime and Basis are the catalog attributes of the
+// definition; From and To are the resource kinds at its ends. Stated reports
+// that the storage mapping gate of the CAN profiles states the relation. An
+// instance of any other definition stays unknown and is not published.
 type RelationRow struct {
 	Definition  semreg.DefinitionRef
 	CoreType    string
@@ -27,11 +29,13 @@ type RelationRow struct {
 	Cardinality string
 	OverTime    bool
 	Basis       semreg.RelationBasis
+	Stated      bool
 }
 
 // ResourceRows returns the resource kinds of the BMS family: the battery,
-// its modules and its cells. The family publishes them unconditionally; the
-// function takes no switch and returns a fresh slice on every call.
+// its modules and its cells. A battery exists only where the operator declares
+// it, and a module or a cell only where a frame names a cell. The function
+// returns a fresh slice on every call.
 func ResourceRows() []ResourceRow {
 	return []ResourceRow{
 		{Kind: "resource.battery", Anchor: semreg.AnchorEquipment},
@@ -41,9 +45,11 @@ func ResourceRows() []ResourceRow {
 }
 
 // RelationRows returns the three storage relations that connect the storage
-// system, the battery, the pack and the pack interface. The family publishes
-// them unconditionally; the function takes no switch and returns a fresh slice
-// on every call.
+// system, the battery, the pack and the pack interface. Only system_battery is
+// stated: the operator declares both of its ends. No CAN profile says which
+// packs form one battery, so battery_pack has no native ground for its gate_rule
+// basis, and no storage interface is published. The function returns a fresh
+// slice on every call.
 func RelationRows() []RelationRow {
 	return []RelationRow{
 		{
@@ -54,6 +60,7 @@ func RelationRows() []RelationRow {
 			Cardinality: "one_to_many",
 			OverTime:    false,
 			Basis:       semreg.RelationConfiguration,
+			Stated:      true,
 		},
 		{
 			Definition:  storageRelation("storage.relation.battery_pack"),

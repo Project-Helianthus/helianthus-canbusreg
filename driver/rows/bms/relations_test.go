@@ -49,10 +49,10 @@ type catalogAttributes struct {
 	BasisClasses []string `json:"basis_classes"`
 }
 
-// wantResourceKinds is the resource kinds the BMS family publishes, in row order.
+// wantResourceKinds is the resource kinds the BMS family defines, in row order.
 var wantResourceKinds = []semreg.DefinitionID{"resource.battery", "resource.battery_module", "resource.battery_cell"}
 
-// wantRelationIDs is the storage relations the BMS family publishes, in row order.
+// wantRelationIDs is the storage relations the BMS family defines, in row order.
 var wantRelationIDs = []semreg.DefinitionID{"storage.relation.system_battery", "storage.relation.battery_pack", "storage.relation.pack_interface"}
 
 // pinnedCatalog reads the element catalog of the SemReg revision go.mod pins.
@@ -106,7 +106,7 @@ func findPackElement(t *testing.T, elements []catalogElement, ref semreg.Definit
 }
 
 // graphRowGaps names what a set of resource and relation rows lacks against the
-// published set, and what it has more than once. An empty result is complete.
+// defined set, and what it has more than once. An empty result is complete.
 func graphRowGaps(resources []ResourceRow, relations []RelationRow) []string {
 	var gaps []string
 	seen := map[semreg.DefinitionID]int{}
@@ -201,15 +201,15 @@ func TestBMSRelationRowsUseTheCatalogDefinitionsAndBasis(t *testing.T) {
 	}
 }
 
-func TestBMSRelationRowsAreAlwaysPublishedWithNoSwitch(t *testing.T) {
+func TestBMSRelationRowsReturnFreshCompleteSlices(t *testing.T) {
 	var _ = (func() []ResourceRow)(ResourceRows)
 	var _ = (func() []RelationRow)(RelationRows)
 	first := RelationRows()
 	if gaps := graphRowGaps(ResourceRows(), first); len(gaps) != 0 {
-		t.Fatalf("published graph is incomplete: %v", gaps)
+		t.Fatalf("defined graph is incomplete: %v", gaps)
 	}
 	// Each call returns a fresh slice, so an edit of one result never changes the
-	// rows a later call publishes.
+	// rows a later call returns.
 	first[0].From = "resource.other"
 	first[0].Basis = semreg.RelationGateRule
 	again := RelationRows()
@@ -220,6 +220,50 @@ func TestBMSRelationRowsAreAlwaysPublishedWithNoSwitch(t *testing.T) {
 	resources[0].Kind = "resource.other"
 	if got := ResourceRows()[0].Kind; got != "resource.battery" {
 		t.Fatalf("second resource call returned an edited row: %s", got)
+	}
+}
+
+// TestBMSRelationRowsStateWhatTheMappingGateStates compares each row with the
+// committed gate: a stated row has the gate's basis and ends, and every other
+// row is one the gate withholds.
+func TestBMSRelationRowsStateWhatTheMappingGateStates(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "driverdata", "families", "mapping-gates", "growatt-bms-can-storage.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	type ends struct {
+		Definition string `json:"definition"`
+		Basis      string `json:"basis_class"`
+		From       string `json:"from_kind"`
+		To         string `json:"to_kind"`
+	}
+	var gate struct {
+		Graph struct {
+			Relations []ends `json:"relations"`
+		} `json:"graph"`
+		Unstated []ends `json:"unstated_relations"`
+	}
+	if err := json.Unmarshal(raw, &gate); err != nil {
+		t.Fatal(err)
+	}
+	stated, unstated := map[ends]bool{}, map[ends]bool{}
+	for _, r := range gate.Graph.Relations {
+		stated[r] = true
+	}
+	for _, r := range gate.Unstated {
+		unstated[r] = true
+	}
+	for _, row := range RelationRows() {
+		r := ends{Definition: string(row.Definition.ID), From: string(row.From), To: string(row.To)}
+		withheld := unstated[r]
+		r.Basis = string(row.Basis)
+		if stated[r] != row.Stated || withheld == row.Stated {
+			t.Errorf("%s: row stated %t, gate stated %t, withheld %t", row.Definition.ID, row.Stated, stated[r], withheld)
+		}
+		delete(stated, r)
+	}
+	if len(stated) != 0 {
+		t.Errorf("the gate states relations without a row: %v", stated)
 	}
 }
 

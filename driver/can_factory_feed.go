@@ -411,7 +411,7 @@ func (i *instance) stage(ctx context.Context, session semdriver.Session, evidenc
 	if batch.BatchDigest, err = batch.ComputedDigest(); err != nil {
 		return nil
 	}
-	if !commitPublication(ctx, session, batch, samples) {
+	if !i.commitOwners(ctx, session, batch, samples) && !commitPublication(ctx, session, batch, samples) {
 		if len(unstated) != 0 && len(facts) != 0 {
 			return i.stage(ctx, session, evidence, facts, nil, samples)
 		}

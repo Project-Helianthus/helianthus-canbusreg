@@ -120,6 +120,39 @@ A flag of a disabled family refuses that family. An interface claimed by more
 than one enabled family or declared entry refuses every claimant. A profile stays
 with its first accepted instance, family flags first.
 
+## Storage system and battery of a CAN instance
+
+No Growatt CAN profile says which storage system or battery it reports. The
+operator can name both in the options of any Growatt instance:
+
+```json
+{"profile": "growatt-bms-can-v108", "system": "home", "battery": "stack-a"}
+```
+
+Each label has 1 to 128 letters, digits, `.`, `_`, `:`, `@` or `-`, and starts
+with a letter or a digit. It names a resource in the asset of its own instance.
+An equal label in another instance is another resource.
+
+| Options of instance `one` | Resources | Relations |
+| --- | --- | --- |
+| `system` and `battery` | `can/one/storage-system/home`, `can/one/storage-battery/stack-a` | `storage.relation.system_battery` from the system to the battery |
+| only one of them | that resource | none |
+| none | none | none |
+
+The relation has the `configuration` basis and an `operator` origin. Its
+definition is in the
+[storage mapping gate](driverdata/families/mapping-gates/growatt-bms-can-storage.md#system-battery-and-pack-membership).
+The driver publishes the resources and the relation with the first record that
+gives a value, so an instance that is disabled, not opened or silent states
+nothing. They stay when the instance stops. When the operator changes or removes
+a label, the next start withdraws what the options no longer state. If the host
+refuses the declaration, the values of the record are still published and the
+declaration is sent again with the next record.
+
+The labels do not say which packs the battery has. That relation,
+`storage.relation.battery_pack`, is not published: no profile gives a native
+ground for it, and the element catalog does not admit an operator's statement.
+
 ## Gree VRF units
 
 The `units` option of a `gree-vrf-can` instance lists the configured units. The

@@ -72,6 +72,9 @@ type CommonSelection struct {
 // Context is one association entry for PCS, or one entry per LINK source in
 // source order. A value that is already a member of the typed selection is not
 // repeated here. Units is the configured equipment of a Gree instance.
+// System and Battery are the operator's labels of a storage system and of its
+// battery, for every profile but Gree. Together they state that the system has
+// the battery. Neither says which packs the battery has.
 type Options struct {
 	Profile   Profile               `json:"profile"`
 	V104Role  V104Role              `json:"v104_role,omitempty"`
@@ -81,6 +84,8 @@ type Options struct {
 	Sources   []LINKSourceSelection `json:"sources,omitempty"`
 	Context   json.RawMessage       `json:"context,omitempty"`
 	Units     GreeUnits             `json:"units,omitempty"`
+	System    string                `json:"system,omitempty"`
+	Battery   string                `json:"battery,omitempty"`
 }
 
 // InstanceConfig is one validated configured instance.
@@ -179,12 +184,16 @@ func ParseConfig(transport, options json.RawMessage) (InstanceConfig, error) {
 	if o.Profile != ProfileGree && unitsMemberSet(options) {
 		return InstanceConfig{}, fmt.Errorf("options: units applies only to profile %q", ProfileGree)
 	}
+	if err := validateStorageOwners(o); err != nil {
+		return InstanceConfig{}, err
+	}
 	return finishParse(t.Interface, options, o)
 }
 
-// rejectDuplicateProjectOptions checks context, cache_age and pcs before
-// decoding. A second context can overwrite the first, a trailing null can leave
-// an earlier cache_age in effect, and a second pcs object merges into the first.
+// rejectDuplicateProjectOptions checks context, cache_age, pcs, system and
+// battery before decoding. A second context, system or battery can overwrite the
+// first, a trailing null can leave an earlier cache_age in effect, and a second
+// pcs object merges into the first.
 // Names are matched with the decoder's case folding.
 func rejectDuplicateProjectOptions(raw json.RawMessage) error {
 	dec := json.NewDecoder(bytes.NewReader(bytes.TrimSpace(raw)))
@@ -210,7 +219,7 @@ func rejectDuplicateProjectOptions(raw json.RawMessage) error {
 		if err := dec.Decode(&value); err != nil {
 			return nil
 		}
-		for _, name := range []string{"context", "cache_age", "pcs"} {
+		for _, name := range []string{"context", "cache_age", "pcs", "system", "battery"} {
 			if !strings.EqualFold(key, name) {
 				continue
 			}

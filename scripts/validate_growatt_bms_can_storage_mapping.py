@@ -268,14 +268,19 @@ UNSUPPORTED = [
     "pack_module_cell_string_topology",
 ]
 UNSTATED_BY = {
-    "storage.relation.battery_pack": "unsupported:repeated_pack_identity",
+    "storage.relation.battery_pack": "membership:no_native_ground_and_configuration_not_admitted_by_the_catalog",
     "storage.relation.interface_supply": "configuration:electrical_supply_sign_reference_not_stated_by_this_gate",
     "storage.relation.module_cell": "unsupported:pack_module_cell_string_topology",
     "storage.relation.pack_interface": "configuration:no_storage_interface_published_by_this_gate",
     "storage.relation.pack_module": "unsupported:pack_module_cell_string_topology",
     "storage.relation.pack_string": "unsupported:pack_module_cell_string_topology",
-    "storage.relation.system_battery": "configuration:no_storage_system_declared_by_this_gate",
 }
+SYSTEM_BATTERY = "storage.relation.system_battery"
+BATTERY_PACK = "storage.relation.battery_pack"
+MEMBERSHIP_CONTRACT = (
+    "https://github.com/Project-Helianthus/helianthus-docs-canbus/blob/main/protocols/growatt/"
+    "growatt-low-voltage-bms-can-common-projection-v1.md#pack-and-battery-membership"
+)
 GRAPH = {
     "resources": [{
         "kind": "resource.battery_pack",
@@ -314,8 +319,44 @@ GRAPH = {
             "slot:cell-<index>",
             "index:as_carried_by_the_frame",
         ],
+    }, {
+        "kind": "resource.storage_system",
+        "anchor_class": "function",
+        "anchor_basis": "operator_slot",
+        "anchor_source": "operator_label",
+        "identification_scheme": "none_listed",
+        "parent_kind": None,
+        "evidence": [
+            "catalog_subject:storage.dimension.system",
+            "native_contract:no_system_identifier_in_any_profile",
+            "operator_configuration:slot_declared_by_the_operator",
+        ],
+    }, {
+        "kind": "resource.battery",
+        "anchor_class": "equipment",
+        "anchor_basis": "operator_slot",
+        "anchor_source": "operator_label",
+        "identification_scheme": "none_listed",
+        "parent_kind": None,
+        "evidence": [
+            "catalog_subject:storage.dimension.battery",
+            "native_contract:no_persistent_battery_identifier_in_any_profile",
+            "operator_configuration:slot_declared_by_the_operator",
+        ],
     }],
-    "relations": [],
+    "relations": [{
+        "definition": SYSTEM_BATTERY,
+        "basis_class": "configuration",
+        "from_kind": "resource.storage_system",
+        "to_kind": "resource.battery",
+        "evidence": ["operator_configuration:explicit_system_battery_statement"],
+        "validity_scope": {
+            "profile": "independent_of_the_selected_native_profile",
+            "version": CONTRACT,
+            "rule_scope": "each_explicit_operator_statement_that_names_one_system_and_one_battery",
+        },
+        "absence_sides": [],
+    }],
     "relayed": [],
     "joins": [{
         "kind": "resource.battery_pack",
@@ -343,6 +384,165 @@ GRAPH = {
         },
     ],
 }
+# profile, scope, what a native report names at most, the premise that is missing
+# before its packs are the packs of one battery
+MEMBERSHIP_SCOPES = (
+    ("v1_04", "whole_profile", "address_of_a_pack_with_a_reported_fault_or_update",
+     "packs_of_the_parallel_connection_are_not_listed"),
+    ("v1_08", "whole_profile", "serial_of_one_battery_id", "battery_id_is_not_mapped_to_a_pack"),
+    ("common", "whole_profile", "no_pack", "projection_carries_no_pack_identity"),
+    ("pcs_standard", "local", "serial_of_one_slot_of_the_endpoint", "slots_are_not_stated_to_be_one_battery"),
+    ("pcs_standard", "aggregate", "no_pack", "contributing_packs_are_not_named"),
+    ("pcs_extended", "local_and_aggregate", "address_of_a_stack", "packs_in_each_stack_are_not_named"),
+    ("pcs_gauge", "local", "no_pack", "gauge_frames_carry_no_pack_identifier"),
+    ("pcs_parallel", "local", "serial_of_one_module_of_a_group_address",
+     "group_address_is_not_stated_to_be_one_battery"),
+    ("pcs_parallel", "aggregate", "no_pack", "contributing_groups_and_modules_are_not_named"),
+    ("link", "local", "serial_of_one_module_source", "stack_of_the_module_sources_is_not_identified"),
+    ("link", "aggregate", "no_pack", "aggregated_sources_are_not_named"),
+    ("monitor", "whole_profile", "address_pair_of_one_bmu_and_one_bcu", "bcu_is_not_defined_as_a_battery"),
+)
+PREMISES = {
+    "packs_of_the_parallel_connection_are_not_listed": "The document counts the batteries in parallel and lists none; it defines neither battery nor system.",
+    "battery_id_is_not_mapped_to_a_pack": "No statement maps a battery ID to a pack, or two battery IDs to one parallel connection.",
+    "projection_carries_no_pack_identity": "The projection has a pack count and no pack ID or serial.",
+    "slots_are_not_stated_to_be_one_battery": "No statement says that the slots of an endpoint are one battery, or that the list is complete.",
+    "contributing_packs_are_not_named": "A summary value names no pack that contributed; a count does not name one.",
+    "packs_in_each_stack_are_not_named": "The source address names a stack endpoint; no frame names the packs in it.",
+    "gauge_frames_carry_no_pack_identifier": "The gauge frames 0x315 and 0x316 carry no slot, address or serial.",
+    "group_address_is_not_stated_to_be_one_battery": "No statement says that one group address is one battery, or that two are not.",
+    "contributing_groups_and_modules_are_not_named": "No field of a coordinator summary is assigned to a serial, group or module.",
+    "stack_of_the_module_sources_is_not_identified": "No frame says which stack the sources belong to or which modules the coordinator accepted.",
+    "aggregated_sources_are_not_named": "The coordinator gives a module count and does not say which sources it counted.",
+    "bcu_is_not_defined_as_a_battery": "The profile does not define a BCU as a battery, and no record names its parent.",
+}
+# The catalog change that an operator statement of pack membership needs.
+UPSTREAM_CHANGE = {
+    "element": BATTERY_PACK,
+    "member": "basis_classes",
+    "current": ["gate_rule"],
+    "required": ["configuration", "gate_rule"],
+}
+BASIS_ORIGIN = {
+    "configuration": "operator",
+    "gate_rule": "native_observation",
+    "native_observation": "native_observation",
+}
+OPERATOR_STATEMENT = "operator_configuration:"
+# The one evidence item that states each configured relation. A declared label is operator configuration, not a statement.
+RELATION_STATEMENT = {SYSTEM_BATTERY: OPERATOR_STATEMENT + "explicit_system_battery_statement"}
+STATEMENT_REASONS = {
+    "relation_not_member": "The catalog has no such relation.",
+    "basis_class_not_admitted": "The catalog does not admit the basis for the relation.",
+    "origin_disagrees_with_basis": "The origin is not the one that the basis requires.",
+    "native_scope_not_of_this_contract": "The native scope is not one of the scopes above.",
+    "relation_not_stated_by_this_gate": "The gate does not state the relation.",
+    "evidence_is_not_an_operator_statement": "A parent anchor, a count, an address or a shared bus is not a statement of the operator.",
+    "statement_withdrawn": "The operator withdrew the statement.",
+    "endpoint_kind_mismatch": "The relation does not admit the kind of an endpoint.",
+    "endpoint_absent": "The named asset has no declared resource of that kind with the label.",
+    "ambiguous_identity": "Two resources of that kind have the label in the named asset.",
+    "identity_not_supported": "The endpoint is not anchored by an operator label.",
+    "system_homed_in_another_asset": "Another asset publishes the system, and only that asset publishes its relations.",
+}
+
+
+def example_resource(kind, slot, home="asset-a", anchor_basis="operator_slot"):
+    return {"kind": "resource." + kind, "slot": slot, "anchor_basis": anchor_basis, "home": home}
+
+
+def example_endpoint(kind, slot, home="asset-a"):
+    """An endpoint as the operator names it: the home asset, the kind and the label."""
+    return {"kind": "resource." + kind, "slot": slot, "home": home}
+
+
+SYSTEM_A = example_resource("storage_system", "system-a")
+BATTERY_A = example_resource("battery", "battery-a")
+BATTERY_B = example_resource("battery", "battery-b")
+PACK_A = example_resource("battery_pack", "pack-a")
+
+
+def example(name, resources, reason=None, **changes):
+    """One synthetic statement, the resources it can name, and the reason if it gives no edge."""
+    statement = {
+        "definition": SYSTEM_BATTERY,
+        "basis_class": "configuration",
+        "origin": "operator",
+        "native_scope": None,
+        "evidence": [OPERATOR_STATEMENT + "explicit_system_battery_statement"],
+        "withdrawn": False,
+        "publisher": "asset-a",
+        "from": example_endpoint("storage_system", "system-a"),
+        "to": example_endpoint("battery", "battery-a"),
+    }
+    statement.update(changes)
+    return {
+        "id": name,
+        "statement": statement,
+        "resources": [dict(item) for item in resources],
+        "outcome": "stated" if reason is None else "unknown_not_absent",
+        "reason": reason,
+    }
+
+
+def pack_example(name, reason, **changes):
+    """A synthetic statement that a pack is part of a battery, on native structure unless changed."""
+    values = {
+        "definition": BATTERY_PACK,
+        "basis_class": "gate_rule",
+        "origin": "native_observation",
+        "evidence": ["native_contract:reported_structure"],
+        "from": example_endpoint("battery", "battery-a"),
+        "to": example_endpoint("battery_pack", "pack-a"),
+    }
+    values.update(changes)
+    return example(name, (BATTERY_A, PACK_A), reason, **values)
+
+
+MEMBERSHIP_EXAMPLES = (
+    example("one_system_and_one_battery", (SYSTEM_A, BATTERY_A)),
+    example("second_battery_of_the_system", (SYSTEM_A, BATTERY_A, BATTERY_B),
+            to=example_endpoint("battery", "battery-b")),
+    example("system_and_battery_with_equal_labels", (SYSTEM_A, example_resource("battery", "system-a")),
+            to=example_endpoint("battery", "system-a")),
+    example("battery_homed_in_another_asset", (SYSTEM_A, example_resource("battery", "battery-a", "asset-b")),
+            to=example_endpoint("battery", "battery-a", "asset-b")),
+    example("equal_label_in_an_asset_not_named", (SYSTEM_A, example_resource("battery", "battery-a", "asset-b")),
+            "endpoint_absent"),
+    example("system_from_a_foreign_source", (example_resource("storage_system", "system-a", "asset-b"), BATTERY_A),
+            "system_homed_in_another_asset", **{"from": example_endpoint("storage_system", "system-a", "asset-b")}),
+    example("two_batteries_with_one_label", (SYSTEM_A, BATTERY_A, BATTERY_A), "ambiguous_identity"),
+    example("battery_not_declared", (SYSTEM_A,), "endpoint_absent"),
+    example("system_not_declared", (BATTERY_A,), "endpoint_absent"),
+    example("battery_named_by_a_native_position",
+            (SYSTEM_A, example_resource("battery", "battery-a", anchor_basis="native_slot")),
+            "identity_not_supported"),
+    example("pack_in_place_of_the_battery", (SYSTEM_A, PACK_A), "endpoint_kind_mismatch",
+            to=example_endpoint("battery_pack", "pack-a")),
+    example("parent_anchor_alone", (SYSTEM_A, BATTERY_A), "evidence_is_not_an_operator_statement",
+            evidence=["anchor_parent:system-a"]),
+    example("equal_bus_and_count", (SYSTEM_A, BATTERY_A), "evidence_is_not_an_operator_statement",
+            evidence=["native_contract:one_bus", "native_contract:reported_count"]),
+    example("withdrawn_statement", (SYSTEM_A, BATTERY_A), "statement_withdrawn", withdrawn=True),
+    example("system_membership_as_a_gate_rule", (SYSTEM_A, BATTERY_A), "basis_class_not_admitted",
+            basis_class="gate_rule", origin="native_observation", native_scope="link:local"),
+    example("configuration_with_a_native_origin", (SYSTEM_A, BATTERY_A), "origin_disagrees_with_basis",
+            origin="native_observation"),
+    example("invented_relation", (SYSTEM_A, PACK_A), "relation_not_member",
+            definition="storage.relation.system_pack", to=example_endpoint("battery_pack", "pack-a")),
+    pack_example("pack_membership_by_the_operator", "basis_class_not_admitted", basis_class="configuration",
+                 origin="operator", evidence=[OPERATOR_STATEMENT + "explicit_battery_pack_statement"]),
+    pack_example("pack_membership_as_a_native_observation", "basis_class_not_admitted",
+                 basis_class="native_observation", native_scope="link:local"),
+    pack_example("packs_of_local_pcs_slots", "slots_are_not_stated_to_be_one_battery",
+                 native_scope="pcs_standard:local"),
+    pack_example("packs_of_a_pcs_aggregate", "contributing_packs_are_not_named",
+                 native_scope="pcs_standard:aggregate"),
+    pack_example("packs_of_link_module_sources", "stack_of_the_module_sources_is_not_identified",
+                 native_scope="link:local"),
+    pack_example("packs_of_a_link_module_count", "aggregated_sources_are_not_named", native_scope="link:aggregate"),
+    pack_example("rule_of_the_rs485_battery", "native_scope_not_of_this_contract", native_scope="rs485:whole_profile"),
+)
 # profile, source, frame, native unit, element, dimension, qualifiers, disposition, grade, reason
 ROWS = (
     ("v1_04", "charge_voltage_limit", "0x311", "V", None, "interface", "", "not_admitted", "Proven", "no_charge_voltage_limit_element"),
@@ -509,7 +709,7 @@ ROWS = (
 )
 TOP = {
     "contract", "mapping_id", "pack", "status", "native_contract", "identity", "graph",
-    "unstated_relations", "lifecycle", "unsupported", "cell_resource", "source_precedence", "profiles",
+    "unstated_relations", "membership", "lifecycle", "unsupported", "cell_resource", "source_precedence", "profiles",
     "field_rules", "qualified_observations", "unpublished",
 }
 FIELD_ORDER = (
@@ -880,8 +1080,11 @@ def storage_relations(catalog):
 def unstated_rows(catalog):
     """Every storage relation this gate does not state stays unknown, not absent."""
     rows = []
+    stated = {relation["definition"] for relation in GRAPH["relations"]}
     for element in storage_relations(catalog):
         name = element["ref"]["id"]
+        if name in stated:
+            continue
         attributes = element["attributes"]
         rows.append({
             "definition": name,
@@ -891,6 +1094,38 @@ def unstated_rows(catalog):
             "withheld_by": UNSTATED_BY[name],
         })
     return rows
+
+
+def membership(index):
+    """The decision on the system, battery and pack relations, for each native scope."""
+    return {
+        "native_contract": MEMBERSHIP_CONTRACT,
+        "relations": [
+            {
+                "definition": SYSTEM_BATTERY,
+                "basis_classes": list(index.relations[SYSTEM_BATTERY]["basis_classes"]),
+                "outcome": "configured_if_declared",
+                "otherwise": "unknown_not_absent",
+                "ends": "explicit_withdrawal",
+            },
+            {
+                "definition": BATTERY_PACK,
+                "basis_classes": list(index.relations[BATTERY_PACK]["basis_classes"]),
+                "outcome": "unknown_not_absent",
+                "otherwise": "unknown_not_absent",
+                "ends": None,
+            },
+        ],
+        "scopes": [
+            {
+                "id": f"{profile}:{scope}", "profile": profile, "scope": scope, "native_report_names": named,
+                "battery_pack": "unknown_not_absent", "missing_premise": premise,
+            }
+            for profile, scope, named, premise in MEMBERSHIP_SCOPES
+        ],
+        "upstream_change": UPSTREAM_CHANGE,
+        "examples": list(MEMBERSHIP_EXAMPLES),
+    }
 
 
 def document():
@@ -906,6 +1141,7 @@ def document():
         "identity": IDENTITY,
         "graph": GRAPH,
         "unstated_relations": unstated_rows(catalog),
+        "membership": membership(index),
         "lifecycle": LIFECYCLE,
         "unsupported": UNSUPPORTED,
         "cell_resource": cell_resource(),
@@ -1005,6 +1241,8 @@ def check_blocks(got, catalog, index):
         fail(differ_key(got.get("graph"), GRAPH) or "graph")
     if got.get("unstated_relations") != unstated_rows(catalog):
         fail("unstated_relations")
+    if got.get("membership") != membership(index):
+        fail("membership")
     if got.get("lifecycle") != LIFECYCLE:
         fail("lifecycle")
     if got.get("unsupported") != UNSUPPORTED:
@@ -1129,6 +1367,90 @@ def check_precedence(got):
     check_native_second_sources(got, fields)
 
 
+def endpoint_reason(endpoint, kinds, resources, anchors):
+    """Why an endpoint of a statement names no single supported resource, or None."""
+    if endpoint["kind"] not in kinds:
+        return "endpoint_kind_mismatch"
+    named = (endpoint["home"], endpoint["kind"], endpoint["slot"])
+    found = [item for item in resources if (item["home"], item["kind"], item["slot"]) == named]
+    if not found:
+        return "endpoint_absent"
+    if len(found) > 1:
+        return "ambiguous_identity"
+    if found[0]["anchor_basis"] != anchors.get(endpoint["kind"]):
+        return "identity_not_supported"
+    return None
+
+
+def basis_reason(statement, got, index):
+    """Why the basis of a statement does not carry the relation, or None."""
+    definition = index.relations.get(statement["definition"])
+    if definition is None:
+        return "relation_not_member"
+    basis = statement["basis_class"]
+    if basis not in definition["basis_classes"]:
+        return "basis_class_not_admitted"
+    if statement["origin"] != BASIS_ORIGIN[basis]:
+        return "origin_disagrees_with_basis"
+    if basis != "configuration":
+        premises = {item["id"]: item["missing_premise"] for item in got["membership"]["scopes"]}
+        return premises.get(statement["native_scope"], "native_scope_not_of_this_contract")
+    if statement["definition"] not in {relation["definition"] for relation in got["graph"]["relations"]}:
+        return "relation_not_stated_by_this_gate"
+    if statement["evidence"] != [RELATION_STATEMENT.get(statement["definition"])]:
+        return "evidence_is_not_an_operator_statement"
+    return "statement_withdrawn" if statement["withdrawn"] else None
+
+
+def statement_reason(statement, resources, got, index):
+    """Why a membership statement gives no edge. None means that the gate states the edge."""
+    reason = basis_reason(statement, got, index)
+    if reason is not None:
+        return reason
+    definition = index.relations[statement["definition"]]
+    anchors = {item["kind"]: item["anchor_basis"] for item in got["graph"]["resources"]}
+    for side in ("from", "to"):
+        reason = endpoint_reason(statement[side], definition[f"{side}_kinds"], resources, anchors)
+        if reason is not None:
+            return reason
+    return None if statement["from"]["home"] == statement["publisher"] else "system_homed_in_another_asset"
+
+
+def check_relation_evidence(got):
+    """Each stated edge rests on the explicit statement of its own relation."""
+    for item in got["graph"]["relations"]:
+        if item["evidence"] != [RELATION_STATEMENT.get(item["definition"])]:
+            fail("evidence_is_not_an_operator_statement")
+
+
+def check_membership(got, index):
+    """Only an operator statement gives a membership edge, and each other scope has its missing premise."""
+    decided = got["membership"]
+    edges = {(item["definition"], item["basis_class"]) for item in got["graph"]["relations"]}
+    if not edges:
+        fail("no_relation_stated")
+    configured = {
+        (item["definition"], "configuration") for item in decided["relations"]
+        if item["outcome"] == "configured_if_declared"
+    }
+    if edges != configured:
+        fail("fabricated_edge")
+    check_relation_evidence(got)
+    if {item["profile"] for item in decided["scopes"]} != set(SELECTORS):
+        fail("membership_scope")
+    for item in decided["scopes"]:
+        if item["missing_premise"] not in PREMISES:
+            fail("membership_premise")
+    change = decided["upstream_change"]
+    if index.relations[change["element"]][change["member"]] != change["current"]:
+        fail("upstream_change")
+    for item in decided["examples"]:
+        reason = statement_reason(item["statement"], item["resources"], got, index)
+        outcome = "stated" if reason is None else "unknown_not_absent"
+        if (item["outcome"], item["reason"]) != (outcome, reason):
+            fail("membership_example")
+
+
 def check_units(got, index):
     """Each mapped row has the dimension and value kind of its element, and its unit or symbols."""
     for _profile, field in published_fields(got):
@@ -1245,11 +1567,40 @@ def summary_tables(got):
     }
 
 
+def membership_tables(got):
+    """The page tables of the membership decision, by section heading."""
+    decided = got["membership"]
+    return {
+        "Native grounds for pack membership": [
+            f"| `{item['profile']}` | `{item['scope']}` | `{item['native_report_names']}` | `{item['missing_premise']}` "
+            f"| {PREMISES[item['missing_premise']]} |"
+            for item in decided["scopes"]
+        ],
+        "Membership examples": [
+            f"| `{item['id']}` | `{item['statement']['definition']}` | `{item['statement']['basis_class']}` "
+            f"| `{item['outcome']}` | {ticked([item['reason']]) if item['reason'] else 'none'} |"
+            for item in decided["examples"]
+        ],
+        "Reasons a statement gives no edge": [
+            f"| `{code}` | {text} |" for code, text in STATEMENT_REASONS.items()
+        ],
+    }
+
+
+def membership_text(got):
+    """The membership citation and the row of each resource, as the page states them."""
+    return [f"({got['membership']['native_contract']})"] + [
+        f"`{item['kind']}` | {item['anchor_class']} | `{item['anchor_basis']}` | `{item['anchor_source']}`"
+        for item in got["graph"]["resources"]
+    ]
+
+
 def check_page(got):
     """The page repeats the evidence citations, field, summary and named bit tables."""
     text = DOC.read_text(encoding="utf-8")
     required = ["3 600 000", "273.15", "ampere-hour", "Proven", "Hypothesis", "Unknown", *SELECTORS, *SELECTORS.values()]
     required.extend((CELL_RESOURCE["slot"], CUMULATIVE_CHARGE))
+    required.extend(membership_text(got))
     for entry in got["qualified_observations"]:
         evidence = entry["native_evidence"]
         required.extend((evidence["revision"], f"({evidence['contract']})"))
@@ -1265,7 +1616,7 @@ def check_page(got):
     for chunk in re.split(r"^## ", text, flags=re.MULTILINE)[1:]:
         heading, _, body = chunk.partition("\n")
         sections[heading.strip()] = body
-    expected = summary_tables(got)
+    expected = {**summary_tables(got), **membership_tables(got)}
     expected.update({profile["id"]: [page_row(field) for field in profile["fields"]] for profile in got["profiles"]})
     for heading, rows in expected.items():
         body = sections.get(heading)
@@ -1301,6 +1652,7 @@ def validate_contract(got, catalog=None):
     check_units(got, index)
     check_standby(got)
     check_cells(got)
+    check_membership(got, index)
     check_module_source(got)
     check_precedence(got)
     check_qualified_observations(got, index)

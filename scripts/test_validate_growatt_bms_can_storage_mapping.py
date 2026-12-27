@@ -421,6 +421,208 @@ def test_cells():
     print("cell resources: REJECTED")
 
 
+def changed_example(name, change):
+    """The examples with one of them changed."""
+    items = copy.deepcopy(gate.MEMBERSHIP_EXAMPLES)
+    found = [item for item in items if item["id"] == name]
+    if len(found) != 1:
+        raise AssertionError(f"example {name}: {len(found)}")
+    change(found[0])
+    return items
+
+
+def decide(name, change=lambda item: None, catalog=None):
+    """The reason that the gate gives for one example after a change."""
+    item = next(copy.deepcopy(entry) for entry in gate.MEMBERSHIP_EXAMPLES if entry["id"] == name)
+    change(item)
+    index = gate.graph_rules.Index(gate.catalog_document() if catalog is None else catalog)
+    return gate.statement_reason(item["statement"], item["resources"], gate.load(), index)
+
+
+def test_membership_relations():
+    """The one stated edge is the configured one, and a fabricated edge is refused."""
+    graph = gate.load()["graph"]
+    stated = [(item["definition"], item["basis_class"], item["from_kind"], item["to_kind"]) for item in graph["relations"]]
+    if stated != [("storage.relation.system_battery", "configuration", "resource.storage_system", "resource.battery")]:
+        raise AssertionError(f"stated relations: {stated}")
+    unstated = {item["definition"] for item in gate.load()["unstated_relations"]}
+    pack_relations = {item["ref"]["id"] for item in gate.storage_relations(gate.catalog_document())}
+    if unstated != pack_relations - {"storage.relation.system_battery"}:
+        raise AssertionError("unstated relations")
+
+    def edge(definition, basis, from_kind, to_kind):
+        item = copy.deepcopy(gate.GRAPH["relations"][0])
+        item.update(definition=definition, basis_class=basis, from_kind=from_kind, to_kind=to_kind)
+        return item
+
+    pack_ends = ("resource.battery", "resource.battery_pack")
+    cases = (
+        ("fabricated_edge", [edge(gate.BATTERY_PACK, "gate_rule", *pack_ends)]),
+        ("basis_class_not_admitted", [edge(gate.BATTERY_PACK, "configuration", *pack_ends)]),
+        ("fabricated_edge", [edge("relation.relays", "configuration", *pack_ends)]),
+        ("relation_not_member", [edge("storage.relation.system_pack", "configuration", *pack_ends)]),
+        ("endpoint_kind_mismatch", [edge(gate.SYSTEM_BATTERY, "configuration", "resource.storage_system",
+                                         "resource.battery_pack")]),
+        ("basis_class_not_admitted", [edge(gate.SYSTEM_BATTERY, "gate_rule", "resource.storage_system",
+                                           "resource.battery")]),
+    )
+    for error, added in cases:
+        changed = copy.deepcopy(gate.GRAPH)
+        changed["relations"] = [item for item in changed["relations"]
+                                if item["definition"] != added[0]["definition"]] + added
+        reject_inventory(error, GRAPH=changed)
+    empty = copy.deepcopy(gate.GRAPH)
+    empty["relations"] = []
+    unstated_by = {**gate.UNSTATED_BY, gate.SYSTEM_BATTERY: "configuration:none"}
+    reject_inventory("no_relation_stated", GRAPH=empty, UNSTATED_BY=unstated_by)
+    for kind in ("resource.storage_system", "resource.battery"):
+        changed = copy.deepcopy(gate.GRAPH)
+        changed["resources"] = [item for item in changed["resources"] if item["kind"] != kind]
+        reject_inventory("dangling_endpoint", GRAPH=changed)
+    for member, value in (("evidence", ["anchor_parent:system-a"]), ("absence_sides", ["to"])):
+        reject(lambda document: document["graph"]["relations"][0].update({member: value}), "relations")
+    for member in ("profile", "version", "rule_scope"):
+        reject(lambda document: document["graph"]["relations"][0]["validity_scope"].update({member: "other"}),
+               "relations")
+    print("membership relations: REJECTED")
+
+
+def test_membership_statement():
+    """Only the explicit statement of the relation carries its edge; a declared label does not."""
+    statement = "operator_configuration:explicit_system_battery_statement"
+    label = "operator_configuration:slot_declared_by_the_operator"
+    reason = "evidence_is_not_an_operator_statement"
+    refused = (
+        [label],
+        [statement, label],
+        ["operator_configuration:explicit_battery_pack_statement"],
+        ["operator_configuration:"],
+        [],
+    )
+    for evidence in refused:
+        found = decide("one_system_and_one_battery", lambda item: item["statement"].update(evidence=evidence))
+        if found != reason:
+            raise AssertionError(f"{evidence}: {found}")
+        reject_inventory("membership_example", MEMBERSHIP_EXAMPLES=changed_example(
+            "one_system_and_one_battery", lambda item: item["statement"].update(evidence=evidence)))
+        if evidence:
+            changed = copy.deepcopy(gate.GRAPH)
+            changed["relations"][0]["evidence"] = evidence
+            reject_inventory(reason, GRAPH=changed)
+    print("membership statement: REJECTED")
+
+
+def test_membership_scopes():
+    """Each profile and scope gives its own missing premise, and no basis gives a pack edge."""
+    scopes = gate.load()["membership"]["scopes"]
+    split = {(item["profile"], item["scope"]) for item in scopes}
+    for profile in ("pcs_standard", "pcs_parallel", "link"):
+        if not {(profile, "local"), (profile, "aggregate")} <= split:
+            raise AssertionError(f"{profile} does not keep local and aggregate apart")
+    for item in scopes:
+        found = decide("packs_of_local_pcs_slots", lambda entry: entry["statement"].update(native_scope=item["id"]))
+        if found != item["missing_premise"]:
+            raise AssertionError(f"{item['id']}: {found}")
+    if len({item["missing_premise"] for item in scopes}) != len(scopes):
+        raise AssertionError("two scopes share a premise")
+    for index, entry in enumerate(gate.MEMBERSHIP_SCOPES):
+        others = gate.MEMBERSHIP_SCOPES[:index] + gate.MEMBERSHIP_SCOPES[index + 1:]
+        reject_inventory("membership_premise", MEMBERSHIP_SCOPES=others + (entry[:3] + ("",),))
+    without_gauge = tuple(item for item in gate.MEMBERSHIP_SCOPES if item[0] != "pcs_gauge")
+    reject_inventory("membership_scope", MEMBERSHIP_SCOPES=without_gauge)
+    for index, item in enumerate(scopes):
+        for member in item:
+            reject(lambda document: document["membership"]["scopes"][index].update({member: "other"}), "membership")
+    print(f"membership scopes: all {len(scopes)} scopes checked")
+
+
+def test_membership_examples():
+    """Each example has the stated outcome, and each part of a statement decides one reason."""
+    decided = {item["id"]: item["reason"] for item in gate.load()["membership"]["examples"]}
+    if list(decided.values()).count(None) != 4:
+        raise AssertionError("accepted examples")
+    for name, reason in decided.items():
+        if decide(name) != reason:
+            raise AssertionError(f"{name}: {decide(name)}")
+        other = "relation_not_member" if reason != "relation_not_member" else "endpoint_absent"
+        reject_inventory("membership_example", MEMBERSHIP_EXAMPLES=changed_example(
+            name, lambda item: item.update(outcome="unknown_not_absent", reason=other)))
+        if reason is not None:
+            reject_inventory("membership_example", MEMBERSHIP_EXAMPLES=changed_example(
+                name, lambda item: item.update(outcome="stated", reason=None)))
+    accepted = "one_system_and_one_battery"
+    changes = (
+        (lambda item: item["statement"].update(definition="storage.relation.other"), "relation_not_member"),
+        (lambda item: item["statement"].update(basis_class="gate_rule"), "basis_class_not_admitted"),
+        (lambda item: item["statement"].update(origin="native_observation"), "origin_disagrees_with_basis"),
+        (lambda item: item["statement"].update(evidence=[]), "evidence_is_not_an_operator_statement"),
+        (lambda item: item["statement"]["evidence"].append("anchor_parent:system-a"),
+         "evidence_is_not_an_operator_statement"),
+        (lambda item: item["statement"].update(withdrawn=True), "statement_withdrawn"),
+        (lambda item: item["statement"].update(publisher="asset-b"), "system_homed_in_another_asset"),
+        (lambda item: item["statement"]["from"].update(kind="resource.site"), "endpoint_kind_mismatch"),
+        (lambda item: item["statement"]["to"].update(kind="resource.battery_pack"), "endpoint_kind_mismatch"),
+        (lambda item: item["statement"]["from"].update(slot="other"), "endpoint_absent"),
+        (lambda item: item["statement"]["to"].update(slot="other"), "endpoint_absent"),
+        (lambda item: item["resources"].append(item["resources"][0]), "ambiguous_identity"),
+        (lambda item: item["resources"].append(item["resources"][1]), "ambiguous_identity"),
+        (lambda item: item["resources"][0].update(anchor_basis="native_slot"), "identity_not_supported"),
+        (lambda item: item["resources"][1].update(anchor_basis="native_identity"), "identity_not_supported"),
+        (lambda item: (item["resources"][0].update(home="asset-b"), item["statement"]["from"].update(home="asset-b")),
+         "system_homed_in_another_asset"),
+        (lambda item: item["resources"][0].update(home="asset-b"), "endpoint_absent"),
+        (lambda item: item["resources"][1].update(home="asset-b"), "endpoint_absent"),
+    )
+    for change, reason in changes:
+        if decide(accepted, change) != reason:
+            raise AssertionError(f"{reason}: {decide(accepted, change)}")
+    print(f"membership examples: all {len(decided)} examples and {len(changes)} changes checked")
+
+
+def test_membership_names_the_home_asset():
+    """An equal label in an asset that the statement does not name never takes the place of the endpoint."""
+    accepted = "one_system_and_one_battery"
+    for position, side in enumerate(("from", "to")):
+        def add_twin(item):
+            item["resources"].append({**item["resources"][position], "home": "asset-b"})
+
+        def only_twin(item):
+            add_twin(item)
+            del item["resources"][position]
+
+        if decide(accepted, add_twin) is not None:
+            raise AssertionError(f"{side}: the named endpoint is not found beside its twin")
+        if decide(accepted, only_twin) != "endpoint_absent":
+            raise AssertionError(f"{side}: another asset's resource takes the place of the endpoint")
+    examples = {item["id"]: item for item in gate.load()["membership"]["examples"]}
+    named, other = examples["battery_homed_in_another_asset"], examples["equal_label_in_an_asset_not_named"]
+    if named["resources"] != other["resources"] or (named["outcome"], other["outcome"]) != ("stated", "unknown_not_absent"):
+        raise AssertionError("the named asset does not decide the edge")
+    print("membership home asset: REJECTED")
+
+
+def test_upstream_change():
+    """The recorded catalog change is the missing basis, and the gate is refused once the catalog has it."""
+    change = gate.load()["membership"]["upstream_change"]
+    catalog = gate.catalog_document()
+    entry = next(item for item in catalog["elements"] if item["ref"]["id"] == change["element"])
+    if entry["attributes"][change["member"]] != change["current"]:
+        raise AssertionError("the catalog does not have the recorded basis")
+    entry["attributes"][change["member"]] = change["required"]
+    name = "pack_membership_by_the_operator"
+    if decide(name) != "basis_class_not_admitted":
+        raise AssertionError("the missing basis is not the reason")
+    if decide(name, catalog=catalog) != "relation_not_stated_by_this_gate":
+        raise AssertionError("the catalog change alone gives an edge")
+    original = gate.catalog_document
+    reject_inventory("upstream_change", catalog_document=lambda: copy.deepcopy(catalog))
+    if gate.catalog_document is not original:
+        raise AssertionError("catalog_document not restored")
+    for member in change:
+        reject(lambda document: document["membership"]["upstream_change"].update({member: "other"}), "membership")
+    print("upstream change: REJECTED")
+
+
 def test_module_source():
     """A LINK pack or cell fact keeps the address of the module that sent it."""
     rows = [item for item in gate.ROWS if item[0] == "link" and item[7] == "mapped"]
@@ -628,6 +830,12 @@ def test_page_rows_follow_record():
         ("| `storage.limit.charge_current` | `resource.battery_pack` | `pack_terminals` |",
          "| `storage.limit.charge_current` | `resource.storage_interface` | `pack_terminals` |"),
         ("| `no_charge_voltage_limit_element` | The storage pack has no", "| `no_charge_voltage_limit_element` | The pack has no"),
+        ("| `link` | `aggregate` | `no_pack` |", "| `link` | `aggregate` | `serial_of_one_module_source` |"),
+        ("| `parent_anchor_alone` | `storage.relation.system_battery` | `configuration` | `unknown_not_absent` |",
+         "| `parent_anchor_alone` | `storage.relation.system_battery` | `configuration` | `stated` |"),
+        ("| `ambiguous_identity` | Two resources", "| `ambiguous_identity` | Three resources"),
+        ("| Battery, `resource.battery` | equipment | `operator_slot` |", "| Battery, `resource.battery` | equipment | `native_slot` |"),
+        (gate.MEMBERSHIP_CONTRACT, "https://example.invalid/membership"),
         ("| Warning | 2 | discharge over-current, charge over-current, reserved,",
          "| Warning | 2 | discharge over-current, reserved, charge over-current,"),
         ("| Protection | 0x323 byte 6 |", "| Protection | 0x323 byte 5 |"),
@@ -692,6 +900,12 @@ def main():
     test_units_and_symbols_follow_the_pack()
     test_standby_states_no_direction()
     test_cells()
+    test_membership_relations()
+    test_membership_statement()
+    test_membership_scopes()
+    test_membership_examples()
+    test_membership_names_the_home_asset()
+    test_upstream_change()
     test_module_source()
     test_second_source_is_stated()
     test_publication_is_stated()

@@ -181,10 +181,16 @@ The gate states the resources asked for by section 15 of the
 | Pack, `resource.battery_pack` | equipment | `operator_slot` | `operator_label` | none listed | none |
 | Module, `resource.battery_module` | component | `operator_slot` | `operator_label` | none listed | `resource.battery_pack` |
 | Cell, `resource.battery_cell` | component | `native_slot` | `native_position` | none listed | `resource.battery_pack` |
+| System, `resource.storage_system` | function | `operator_slot` | `operator_label` | none listed | none |
+| Battery, `resource.battery` | equipment | `operator_slot` | `operator_label` | none listed | none |
 
 The pack is anchored by an operator label. The catalog lists no identification
 scheme for this family, so no pack token is recorded as stable. Its stability
 is Unknown.
+
+No profile gives a system or a battery a persistent identifier. Both exist only
+where the operator declares them with a label. A configured instance, an
+interface or a profile does not create one. The gate publishes no fact on them.
 
 A cell is named by the cell index that the frame states, as carried, in the
 slot `cell-<index>` under its pack. The highest and the lowest voltage are
@@ -207,14 +213,137 @@ are below the pack. A module or cell is declared only when a frame names a cell.
 In every fact key, the value of the subject dimension is the
 gateway-allocated resource identifier of that pack or cell.
 
-The gate publishes no battery, string, interface or storage system,
-and it states no relation. Every Storage relation stays unknown, not absent.
+The gate publishes no string or interface. It states one relation,
+`storage.relation.system_battery`, under
+[System, battery and pack membership](#system-battery-and-pack-membership).
+Every other Storage relation stays unknown, not absent.
 The gate states no containment relation, so a graph cut reports
 `anchor_parent_unresolved` for each module and cell: the resource keeps its
 identity and is not presented under a parent. A second view of the pack joins only by an
 operator declaration. The profile and the interface name are provenance
 selectors. The interface name is never an anchor and never identity evidence.
 The gate states no plane membership.
+
+## System, battery and pack membership
+
+The native contract states what each profile reports about packs, batteries and
+systems, and keeps native evidence, operator configuration and unknown
+membership apart
+([pack and battery membership](https://github.com/Project-Helianthus/helianthus-docs-canbus/blob/main/protocols/growatt/growatt-low-voltage-bms-can-common-projection-v1.md#pack-and-battery-membership)).
+The [element catalog](https://github.com/Project-Helianthus/helianthus-docs-semantic/blob/main/api/v1/element-catalog-v1.json) states which basis each
+relation admits.
+
+- `storage.relation.system_battery`, from `resource.storage_system` to
+  `resource.battery`, admits only `configuration`. The gate states it when the
+  operator names one system and one battery, each by its home asset, kind and
+  label. A resource with an equal label in another asset never takes the place
+  of a named one: the statement then gives no edge. The origin is `operator`. No
+  native profile is involved, so the end of a session or of a source epoch does
+  not end it. It ends by explicit withdrawal. Without the statement it is
+  unknown, not absent.
+- `storage.relation.battery_pack`, from `resource.battery` to
+  `resource.battery_pack`, admits only `gate_rule`, which derives the relation
+  from native structure. No scope below has a native ground, so the gate does
+  not state it. The rule of another battery protocol is not a ground here.
+
+A resource and its label do not state a relation. The parent of an anchor, a
+count, an equal address or serial, a shared bus and frames close in time do not
+state one either.
+
+### What pack membership needs
+
+An operator can say which packs form a battery, and the native contract permits
+that. The catalog does not admit the basis. The change that it needs is in the
+catalog: the `basis_classes` of `storage.relation.battery_pack` go from
+`gate_rule` to `configuration` and `gate_rule`. The rule table of
+[the catalog generator](https://github.com/Project-Helianthus/helianthus-docs-semantic/blob/main/scripts/generate_element_catalog_v1.py)
+holds the value. This gate then has to
+add the relation with the limits of the native contract:
+
+- the statement names the pack in one exact reporting context, including the
+  session for LINK and the identity epoch for PCS;
+- it ends when that session or epoch ends, or when the association changes. A
+  relation with a `configuration` basis stays until it is withdrawn
+  ([graph rule REL-5](https://github.com/Project-Helianthus/helianthus-docs-semantic/blob/main/api/v1/graph.md#73-rules)), so the publisher withdraws it.
+
+Until then the operator can declare the system and its batteries, and each pack
+stays without a battery.
+
+## Native grounds for pack membership
+
+Pack membership is unknown, not absent, in every scope. The last two columns
+give the premise that is missing.
+
+| Profile | Scope | A native report names at most | Missing premise | Meaning |
+| --- | --- | --- | --- | --- |
+| `v1_04` | `whole_profile` | `address_of_a_pack_with_a_reported_fault_or_update` | `packs_of_the_parallel_connection_are_not_listed` | The document counts the batteries in parallel and lists none; it defines neither battery nor system. |
+| `v1_08` | `whole_profile` | `serial_of_one_battery_id` | `battery_id_is_not_mapped_to_a_pack` | No statement maps a battery ID to a pack, or two battery IDs to one parallel connection. |
+| `common` | `whole_profile` | `no_pack` | `projection_carries_no_pack_identity` | The projection has a pack count and no pack ID or serial. |
+| `pcs_standard` | `local` | `serial_of_one_slot_of_the_endpoint` | `slots_are_not_stated_to_be_one_battery` | No statement says that the slots of an endpoint are one battery, or that the list is complete. |
+| `pcs_standard` | `aggregate` | `no_pack` | `contributing_packs_are_not_named` | A summary value names no pack that contributed; a count does not name one. |
+| `pcs_extended` | `local_and_aggregate` | `address_of_a_stack` | `packs_in_each_stack_are_not_named` | The source address names a stack endpoint; no frame names the packs in it. |
+| `pcs_gauge` | `local` | `no_pack` | `gauge_frames_carry_no_pack_identifier` | The gauge frames 0x315 and 0x316 carry no slot, address or serial. |
+| `pcs_parallel` | `local` | `serial_of_one_module_of_a_group_address` | `group_address_is_not_stated_to_be_one_battery` | No statement says that one group address is one battery, or that two are not. |
+| `pcs_parallel` | `aggregate` | `no_pack` | `contributing_groups_and_modules_are_not_named` | No field of a coordinator summary is assigned to a serial, group or module. |
+| `link` | `local` | `serial_of_one_module_source` | `stack_of_the_module_sources_is_not_identified` | No frame says which stack the sources belong to or which modules the coordinator accepted. |
+| `link` | `aggregate` | `no_pack` | `aggregated_sources_are_not_named` | The coordinator gives a module count and does not say which sources it counted. |
+| `monitor` | `whole_profile` | `address_pair_of_one_bmu_and_one_bcu` | `bcu_is_not_defined_as_a_battery` | The profile does not define a BCU as a battery, and no record names its parent. |
+
+A gauge frame has no slot, so its row rests on the local layout of the PCS
+contract. The membership section of the native contract has no row of its own
+for the gauge frames.
+
+## Membership examples
+
+The examples are synthetic. The record holds each statement with the resources
+that it can name, and the validator decides each one again.
+
+| Example | Relation | Basis | Outcome | Reason |
+| --- | --- | --- | --- | --- |
+| `one_system_and_one_battery` | `storage.relation.system_battery` | `configuration` | `stated` | none |
+| `second_battery_of_the_system` | `storage.relation.system_battery` | `configuration` | `stated` | none |
+| `system_and_battery_with_equal_labels` | `storage.relation.system_battery` | `configuration` | `stated` | none |
+| `battery_homed_in_another_asset` | `storage.relation.system_battery` | `configuration` | `stated` | none |
+| `equal_label_in_an_asset_not_named` | `storage.relation.system_battery` | `configuration` | `unknown_not_absent` | `endpoint_absent` |
+| `system_from_a_foreign_source` | `storage.relation.system_battery` | `configuration` | `unknown_not_absent` | `system_homed_in_another_asset` |
+| `two_batteries_with_one_label` | `storage.relation.system_battery` | `configuration` | `unknown_not_absent` | `ambiguous_identity` |
+| `battery_not_declared` | `storage.relation.system_battery` | `configuration` | `unknown_not_absent` | `endpoint_absent` |
+| `system_not_declared` | `storage.relation.system_battery` | `configuration` | `unknown_not_absent` | `endpoint_absent` |
+| `battery_named_by_a_native_position` | `storage.relation.system_battery` | `configuration` | `unknown_not_absent` | `identity_not_supported` |
+| `pack_in_place_of_the_battery` | `storage.relation.system_battery` | `configuration` | `unknown_not_absent` | `endpoint_kind_mismatch` |
+| `parent_anchor_alone` | `storage.relation.system_battery` | `configuration` | `unknown_not_absent` | `evidence_is_not_an_operator_statement` |
+| `equal_bus_and_count` | `storage.relation.system_battery` | `configuration` | `unknown_not_absent` | `evidence_is_not_an_operator_statement` |
+| `withdrawn_statement` | `storage.relation.system_battery` | `configuration` | `unknown_not_absent` | `statement_withdrawn` |
+| `system_membership_as_a_gate_rule` | `storage.relation.system_battery` | `gate_rule` | `unknown_not_absent` | `basis_class_not_admitted` |
+| `configuration_with_a_native_origin` | `storage.relation.system_battery` | `configuration` | `unknown_not_absent` | `origin_disagrees_with_basis` |
+| `invented_relation` | `storage.relation.system_pack` | `configuration` | `unknown_not_absent` | `relation_not_member` |
+| `pack_membership_by_the_operator` | `storage.relation.battery_pack` | `configuration` | `unknown_not_absent` | `basis_class_not_admitted` |
+| `pack_membership_as_a_native_observation` | `storage.relation.battery_pack` | `native_observation` | `unknown_not_absent` | `basis_class_not_admitted` |
+| `packs_of_local_pcs_slots` | `storage.relation.battery_pack` | `gate_rule` | `unknown_not_absent` | `slots_are_not_stated_to_be_one_battery` |
+| `packs_of_a_pcs_aggregate` | `storage.relation.battery_pack` | `gate_rule` | `unknown_not_absent` | `contributing_packs_are_not_named` |
+| `packs_of_link_module_sources` | `storage.relation.battery_pack` | `gate_rule` | `unknown_not_absent` | `stack_of_the_module_sources_is_not_identified` |
+| `packs_of_a_link_module_count` | `storage.relation.battery_pack` | `gate_rule` | `unknown_not_absent` | `aggregated_sources_are_not_named` |
+| `rule_of_the_rs485_battery` | `storage.relation.battery_pack` | `gate_rule` | `unknown_not_absent` | `native_scope_not_of_this_contract` |
+
+## Reasons a statement gives no edge
+
+An example with a `gate_rule` basis in a scope above has the missing premise of
+that scope as its reason. The other reasons are:
+
+| Reason | Meaning |
+| --- | --- |
+| `relation_not_member` | The catalog has no such relation. |
+| `basis_class_not_admitted` | The catalog does not admit the basis for the relation. |
+| `origin_disagrees_with_basis` | The origin is not the one that the basis requires. |
+| `native_scope_not_of_this_contract` | The native scope is not one of the scopes above. |
+| `relation_not_stated_by_this_gate` | The gate does not state the relation. |
+| `evidence_is_not_an_operator_statement` | A parent anchor, a count, an address or a shared bus is not a statement of the operator. |
+| `statement_withdrawn` | The operator withdrew the statement. |
+| `endpoint_kind_mismatch` | The relation does not admit the kind of an endpoint. |
+| `endpoint_absent` | The named asset has no declared resource of that kind with the label. |
+| `ambiguous_identity` | Two resources of that kind have the label in the named asset. |
+| `identity_not_supported` | The endpoint is not anchored by an operator label. |
+| `system_homed_in_another_asset` | Another asset publishes the system, and only that asset publishes its relations. |
 
 ## Subjects and measurement points
 

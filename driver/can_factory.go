@@ -193,8 +193,11 @@ type instance struct {
 	published map[semreg.CandidateID]semreg.Uint64
 	// declared is each module and cell this session has declared or found
 	// current; receive loop only.
-	declared   map[semreg.ResourceID]bool
-	conditions bms.V108Conditions
+	declared map[semreg.ResourceID]bool
+	// ownersPublished is set once the host holds the storage system and battery
+	// the options declare; receive loop only.
+	ownersPublished bool
+	conditions      bms.V108Conditions
 
 	mu       sync.Mutex
 	started  bool

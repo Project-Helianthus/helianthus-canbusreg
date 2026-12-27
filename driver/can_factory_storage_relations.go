@@ -268,7 +268,7 @@ func (i *instance) commitOwnersAlone(ctx context.Context, session semdriver.Sess
 				publicationSource(string(i.key), i.config.Options.Profile, b.SourceID, b.SourceEpochID, b.ObservedAt),
 			}
 		}
-		b.ResourceUpserts, b.RelationUpserts = due.resources, due.relations
+		b.ResourceUpserts, b.RelationUpserts = inResourceOrder(due.resources), due.relations
 		b.RelationWithdrawals, b.AbsenceWithdrawals = due.withdrawals, due.absenceWithdrawals
 	})
 	if err != nil || !commitPublication(ctx, session, batch, nil) {
@@ -276,6 +276,14 @@ func (i *instance) commitOwnersAlone(ctx context.Context, session semdriver.Sess
 	}
 	i.sourcePublished = true
 	return true
+}
+
+// inResourceOrder is one list of the resources in the order of their
+// identifiers. The host refuses a batch with another order.
+func inResourceOrder(resources []semreg.Resource, more ...semreg.Resource) []semreg.Resource {
+	all := slices.Concat(resources, more)
+	slices.SortFunc(all, func(a, b semreg.Resource) int { return cmp.Compare(a.ResourceID, b.ResourceID) })
+	return all
 }
 
 func hasRelation(relations []semreg.RelationInstance, one semreg.RelationInstance) bool {
@@ -343,8 +351,7 @@ func (i *instance) commitOwners(ctx context.Context, session semdriver.Session, 
 	if due.empty() {
 		return false
 	}
-	batch.ResourceUpserts = append(slices.Clone(batch.ResourceUpserts), due.resources...)
-	slices.SortFunc(batch.ResourceUpserts, func(a, b semreg.Resource) int { return cmp.Compare(a.ResourceID, b.ResourceID) })
+	batch.ResourceUpserts = inResourceOrder(batch.ResourceUpserts, due.resources...)
 	batch.RelationUpserts, batch.RelationWithdrawals = due.relations, due.withdrawals
 	batch.AbsenceWithdrawals = due.absenceWithdrawals
 	digest, err := batch.ComputedDigest()

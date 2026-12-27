@@ -538,6 +538,37 @@ func TestNativeOnlyRecordStatesTheDeclaration(t *testing.T) {
 	}
 }
 
+// TestNativeOnlyRecordStatesARenamedSystemAfterARefusedWithdrawal: the start
+// withdrawal of the earlier label is refused, so the only record, which gives no
+// fact, withdraws it together with the new declaration. The identifier of the
+// new label sorts before the earlier one, and the host takes only sorted batches.
+func TestNativeOnlyRecordStatesARenamedSystemAfterARefusedWithdrawal(t *testing.T) {
+	const (
+		home, cabin = "can/one/storage-system/@home", "can/one/storage-system/@cabin"
+		battery     = "can/one/storage-battery/@stack-a"
+	)
+	ctx, cancel := context.WithTimeout(context.Background(), storageTestLimit)
+	defer cancel()
+	state, pcs := t.TempDir(), string(recordedPCSOptions(t, 1))
+	records := [][]byte{socketRecord(0x316, 0x13, 0x88, 0, 0x2a, 0, 0x35, 0, 0x43)}
+	site := openStorageSite(t, ctx, state, storageInstance{key: "one", options: withOwners(pcs, `"system":"home","battery":"stack-a"`), records: records})
+	captureStorageGraph(t, ctx, site, "one").requireRelations(t, [2]string{home, battery})
+	if err := site.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	refusals := &atomic.Int32{}
+	refusals.Store(1)
+	site = openStorageSiteWith(t, ctx, state, func(f *driver.Factory) semdriver.Factory { return refusingFactory{f, refusals} },
+		storageInstance{key: "one", options: withOwners(pcs, `"system":"cabin","battery":"stack-a"`)})
+	site.feed(t, ctx, "can0", records)
+	if refusals.Load() > 0 {
+		t.Fatal("the start withdrawal was not refused")
+	}
+	g := captureStorageGraph(t, ctx, site, "one")
+	g.requireRelations(t, [2]string{cabin, battery})
+	g.requireOwners(t, map[string]string{home: "withdrawn 2", cabin: "current 1", battery: "current 1"})
+}
+
 // TestSilentRestartWithdrawsTheEarlierRelation reopens one state directory with
 // other options on an interface that gives no record. What the options no longer
 // state is withdrawn before the first record, also when the instance has another

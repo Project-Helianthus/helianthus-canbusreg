@@ -810,6 +810,13 @@ def test_qualified_observation_catalog_target():
     print("qualified observation catalog target drift: REJECTED")
 
 
+PARENTLESS = (
+    "Pack, `resource.battery_pack` | equipment | `operator_slot` | `operator_label` | none listed | none |",
+    "System, `resource.storage_system` | function | `operator_slot` | `operator_label` | none listed | none |",
+    "Battery, `resource.battery` | equipment | `operator_slot` | `operator_label` | none listed | none |",
+)
+
+
 def test_page_rows_follow_record():
     """Refuse drift in the page's native citations, fields or named bits."""
     original = gate.DOC.read_text(encoding="utf-8")
@@ -838,6 +845,10 @@ def test_page_rows_follow_record():
          "| `parent_anchor_alone` | `storage.relation.system_battery` | `configuration` | `stated` |"),
         ("| `ambiguous_identity` | Two resources", "| `ambiguous_identity` | Three resources"),
         ("| Battery, `resource.battery` | equipment | `operator_slot` |", "| Battery, `resource.battery` | equipment | `native_slot` |"),
+        *((f"| {row}", f"| {row[:-len('none |')]}`resource.storage_system` |") for row in PARENTLESS),
+        *((f"| {row}", f"| {row}\n| {row[:-len('none |')]}`resource.storage_system` |") for row in PARENTLESS),
+        ("| none listed | `resource.battery_pack` |", "| none listed | none |"),
+        ("| none listed | none |", "| `serial` | none |"),
         (gate.MEMBERSHIP_CONTRACT, "https://example.invalid/membership"),
         ("| Warning | 2 | discharge over-current, charge over-current, reserved,",
          "| Warning | 2 | discharge over-current, reserved, charge over-current,"),

@@ -63,9 +63,10 @@ func (i *instance) publishReceived(ctx context.Context, session semdriver.Sessio
 	unstated := i.publishedOf(bms.Unstated(i.template(evidence).CandidateID, evals))
 	unstated = append(unstated, i.publishedOf(unplaced)...)
 	if len(facts) == 0 && len(unstated) == 0 && !i.greeStructureReady() {
-		// A record can give native values only, such as a PCS gauge frame. It
-		// admits the instance's declaration as any other record does.
-		if givesNativeValue(evals) {
+		// A record can give native values only, such as a PCS gauge frame, or
+		// values without a scope. It admits the instance's declaration as any
+		// other record does.
+		if givesNativeValue(evals) || i.givesUnscopedValue(evidence) {
 			i.publishOwners(ctx, session)
 		}
 		return
@@ -155,6 +156,13 @@ func givesNativeValue(evals map[string]roweval.Evaluation) bool {
 		}
 	}
 	return false
+}
+
+// givesUnscopedValue reports whether the common projection without a selection
+// decodes values from the frame. Its scope is unknown, so no row evaluates them.
+func (i *instance) givesUnscopedValue(evidence canbusreg.Evidence) bool {
+	return i.config.Options.Profile == ProfileCommon && i.commonScope() == "" &&
+		bms.CommonFrameDisposition(evidence.Frame) == ""
 }
 
 func orderedFacts(evals map[string]roweval.Evaluation) []semreg.FactCandidate {

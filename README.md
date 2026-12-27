@@ -133,7 +133,8 @@ Each label has 1 to 128 letters, digits, `.`, `_`, `:`, `@` or `-`, and starts
 with a letter or a digit. It names a resource in the asset of its own instance.
 An equal label in another instance is another resource. The `@` before the label
 keeps the identifier apart from every pack, also when the key of another instance
-continues this one.
+continues this one. The identifier has at most 256 bytes, with the instance key in
+it. A label that gives a longer one is refused with the configuration.
 
 | Options of instance `one` | Resources | Relations |
 | --- | --- | --- |
@@ -145,12 +146,14 @@ The relation has the `configuration` basis and an `operator` origin. Its
 definition is in the
 [storage mapping gate](driverdata/families/mapping-gates/growatt-bms-can-storage.md#system-battery-and-pack-membership).
 The driver publishes the resources and the relation with the first record that
-gives a value, also when the value is only a native member, so an instance that
-is disabled, not opened or silent states nothing. They stay when the instance
+gives a value, also when the value is only a native member or comes from the
+common projection without a `selection`, so an instance that is disabled, not
+opened or silent states nothing. They stay when the instance
 stops. When the operator changes or removes a label, the next start withdraws
 what the options no longer state, before the first record and also on a silent
 interface. A relation that another publisher states for the same system or
-battery stays as long as both of its resources stay. If the host refuses that
+battery stays as long as both of its resources stay. A statement that one of them
+has no such relation stays as long as that resource stays. If the host refuses that
 withdrawal, the driver sends it again until the host takes it, with or without
 records. If the host refuses the declaration, the values of the record are
 still published and the declaration is sent again with the next record.

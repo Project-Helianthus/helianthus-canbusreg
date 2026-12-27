@@ -126,6 +126,9 @@ func (f *Factory) Plan(c semdriver.Config) ([]semdriver.InstancePlan, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := validateOwnerIdentifiers(semdriver.InstanceKey(c.Instance), config.Options); err != nil {
+		return nil, err
+	}
 	plan := semdriver.InstancePlan{
 		Driver:   Kind,
 		Instance: semdriver.InstanceKey(c.Instance),

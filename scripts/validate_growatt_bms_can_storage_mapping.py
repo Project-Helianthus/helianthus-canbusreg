@@ -1602,12 +1602,20 @@ def membership_tables(got):
     }
 
 
-def membership_text(got):
-    """The membership citation and the row of each resource, as the page states them."""
-    return [f"({got['membership']['native_contract']})"] + [
-        f"`{item['kind']}` | {item['anchor_class']} | `{item['anchor_basis']}` | `{item['anchor_source']}`"
+def resource_rows(got):
+    """The row of each resource on the page, from its kind to its parent kind."""
+    return [
+        f"`{item['kind']}` | {item['anchor_class']} | `{item['anchor_basis']}` | `{item['anchor_source']}` "
+        f"| {item['identification_scheme'].replace('_', ' ')} "
+        f"| {ticked([item['parent_kind']]) if item['parent_kind'] else 'none'} |"
         for item in got["graph"]["resources"]
     ]
+
+
+def stated_resource_rows(body):
+    """The resource rows of the page, each without the plain name before the kind."""
+    rows = [line for line in body.splitlines() if line.startswith("|") and "`resource." in line]
+    return [line[line.index("`resource."):] for line in rows]
 
 
 def check_page(got):
@@ -1615,7 +1623,7 @@ def check_page(got):
     text = DOC.read_text(encoding="utf-8")
     required = ["3 600 000", "273.15", "ampere-hour", "Proven", "Hypothesis", "Unknown", *SELECTORS, *SELECTORS.values()]
     required.extend((CELL_RESOURCE["slot"], CUMULATIVE_CHARGE))
-    required.extend(membership_text(got))
+    required.append(f"({got['membership']['native_contract']})")
     for entry in got["qualified_observations"]:
         evidence = entry["native_evidence"]
         required.extend((evidence["revision"], f"({evidence['contract']})"))
@@ -1631,6 +1639,8 @@ def check_page(got):
     for chunk in re.split(r"^## ", text, flags=re.MULTILINE)[1:]:
         heading, _, body = chunk.partition("\n")
         sections[heading.strip()] = body
+    if stated_resource_rows(sections.get("Resources", "")) != resource_rows(got):
+        fail("page_resources")
     expected = {**summary_tables(got), **membership_tables(got)}
     expected.update({profile["id"]: [page_row(field) for field in profile["fields"]] for profile in got["profiles"]})
     for heading, rows in expected.items():

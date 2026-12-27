@@ -149,6 +149,7 @@ func openStorageSiteWith(t *testing.T, ctx context.Context, stateDir string, wra
 type storageGraph struct {
 	resources map[string]semreg.Resource
 	relations []semreg.RelationInstance
+	absences  []semreg.RelationAbsence
 	facts     map[string]string
 }
 
@@ -168,6 +169,7 @@ func captureStorageGraph(t *testing.T, ctx context.Context, site storageSite, in
 			out.resources[string(resource.ResourceID)] = resource
 		}
 		out.relations = append(out.relations, snapshot.Relations...)
+		out.absences = append(out.absences, snapshot.RelationAbsences...)
 		for _, envelope := range snapshot.Facts {
 			for _, candidate := range envelope.Candidates {
 				if len(candidate.Key.Dimensions) == 1 && candidate.Key.Dimensions[0].Value.Text != nil {
@@ -419,27 +421,16 @@ func (i sessionInstance) Start(ctx context.Context, session semdriver.Session) e
 	return i.Instance.Start(ctx, session)
 }
 
-// stateInverter publishes an inverter and its relation from the storage system,
-// which the options of a CAN instance cannot state.
-func stateInverter(t *testing.T, ctx context.Context, session semdriver.Session, system, inverter semreg.ResourceID) {
+// stateIndependently publishes what the options of a CAN instance cannot state,
+// with the evidence and the origin of another operator statement.
+func stateIndependently(t *testing.T, ctx context.Context, session semdriver.Session, state func(*semreg.PublicationBatch, []semreg.EvidenceRef, semreg.OriginRef)) {
 	t.Helper()
-	slot := "inverter"
 	evidence := []semreg.EvidenceRef{{
 		Owner: "test.operator", Kind: "evidence.configuration", Digest: semreg.Digest("sha256:" + strings.Repeat("1", 64)),
 		Contract: "helianthus.configuration/v1", Access: semreg.EvidenceAccessPublic, Redaction: semreg.RedactionNone,
 	}}
 	origin := semreg.OriginRef{OriginID: "origin.operator.independent", Kind: semreg.OriginOperator, Evidence: evidence}
-	batch, err := session.Prepare(func(b *semreg.PublicationBatch) {
-		b.ResourceUpserts = []semreg.Resource{{
-			ResourceID: inverter, Kind: "resource.inverter", State: semreg.ResourceCurrent, Origin: origin, Revision: "1",
-			Anchor: semreg.ResourceAnchor{Class: semreg.AnchorEquipment, Basis: semreg.AnchorOperatorSlot, Slot: &slot, Evidence: evidence},
-		}}
-		b.RelationUpserts = []semreg.RelationInstance{{
-			Definition: semreg.CoreElement("relation.storage_system_inverter", "1.0.0"),
-			From:       system, To: inverter, State: semreg.LinkQualified, BasisClass: semreg.RelationConfiguration,
-			Basis: evidence, Origin: origin, Revision: "1",
-		}}
-	})
+	batch, err := session.Prepare(func(b *semreg.PublicationBatch) { state(b, evidence, origin) })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -450,6 +441,23 @@ func stateInverter(t *testing.T, ctx context.Context, session semdriver.Session,
 	if err := errors.Join(tx.Stage(batch), tx.Commit(ctx)); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// stateInverter publishes an inverter and its relation from the storage system.
+func stateInverter(t *testing.T, ctx context.Context, session semdriver.Session, system, inverter semreg.ResourceID) {
+	t.Helper()
+	slot := "inverter"
+	stateIndependently(t, ctx, session, func(b *semreg.PublicationBatch, evidence []semreg.EvidenceRef, origin semreg.OriginRef) {
+		b.ResourceUpserts = []semreg.Resource{{
+			ResourceID: inverter, Kind: "resource.inverter", State: semreg.ResourceCurrent, Origin: origin, Revision: "1",
+			Anchor: semreg.ResourceAnchor{Class: semreg.AnchorEquipment, Basis: semreg.AnchorOperatorSlot, Slot: &slot, Evidence: evidence},
+		}}
+		b.RelationUpserts = []semreg.RelationInstance{{
+			Definition: semreg.CoreElement("relation.storage_system_inverter", "1.0.0"),
+			From:       system, To: inverter, State: semreg.LinkQualified, BasisClass: semreg.RelationConfiguration,
+			Basis: evidence, Origin: origin, Revision: "1",
+		}}
+	})
 }
 
 // TestRestartKeepsARelationOfAnotherPublisher: the storage system has an

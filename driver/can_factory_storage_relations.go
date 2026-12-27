@@ -55,16 +55,31 @@ func validateStorageOwners(o Options) error {
 	return nil
 }
 
+// validateOwnerIdentifiers checks the identifiers that the labels give with the
+// key of the instance. The host refuses an identifier that is too long, and
+// would refuse the declaration with every record.
+func validateOwnerIdentifiers(key semdriver.InstanceKey, o Options) error {
+	for _, resource := range declaredOwners(key, o).resources {
+		if err := resource.ResourceID.Validate(); err != nil {
+			return fmt.Errorf("options: the label %q gives an identifier of %d bytes for %s, which is not valid: %w",
+				*resource.Anchor.Slot, len(resource.ResourceID), resource.Kind, err)
+		}
+	}
+	return nil
+}
+
 // storageOwners is the part of a batch that states the declared storage system
-// and battery.
+// and battery. The absences are only read: the driver states none.
 type storageOwners struct {
-	resources   []semreg.Resource
-	relations   []semreg.RelationInstance
-	withdrawals []semreg.RelationKey
+	resources          []semreg.Resource
+	relations          []semreg.RelationInstance
+	absences           []semreg.RelationAbsence
+	withdrawals        []semreg.RelationKey
+	absenceWithdrawals []semreg.RelationAbsenceKey
 }
 
 func (o storageOwners) empty() bool {
-	return len(o.resources)+len(o.relations)+len(o.withdrawals) == 0
+	return len(o.resources)+len(o.relations)+len(o.withdrawals)+len(o.absenceWithdrawals) == 0
 }
 
 func ownerPrefix(key semdriver.InstanceKey, kind IdentityKind) string {
@@ -162,9 +177,9 @@ func (i *instance) dueOwners(ctx context.Context, session semdriver.Session) sto
 }
 
 // unstatedOwners is the withdrawal of each held owner that the options no longer
-// state, with every held relation that names it: the host keeps no relation to a
-// withdrawn resource. A relation between resources that stay is left alone,
-// because another publisher of the asset can have stated it.
+// state, with every held relation and absence statement that names it: the host
+// keeps neither for a withdrawn resource. One that names only resources that
+// stay is left alone, because another publisher of the asset can have stated it.
 func unstatedOwners(held, declared storageOwners) storageOwners {
 	var due storageOwners
 	for _, old := range held.resources {
@@ -180,6 +195,12 @@ func unstatedOwners(held, declared storageOwners) storageOwners {
 	for _, old := range held.relations {
 		if withdrawn(old.From) || withdrawn(old.To) {
 			due.withdrawals = append(due.withdrawals, relationKey(old))
+		}
+	}
+	for _, old := range held.absences {
+		if withdrawn(old.Resource) {
+			due.absenceWithdrawals = append(due.absenceWithdrawals,
+				semreg.RelationAbsenceKey{Definition: old.Definition, Resource: old.Resource, Side: old.Side})
 		}
 	}
 	return due
@@ -247,7 +268,8 @@ func (i *instance) commitOwnersAlone(ctx context.Context, session semdriver.Sess
 				publicationSource(string(i.key), i.config.Options.Profile, b.SourceID, b.SourceEpochID, b.ObservedAt),
 			}
 		}
-		b.ResourceUpserts, b.RelationUpserts, b.RelationWithdrawals = due.resources, due.relations, due.withdrawals
+		b.ResourceUpserts, b.RelationUpserts = due.resources, due.relations
+		b.RelationWithdrawals, b.AbsenceWithdrawals = due.withdrawals, due.absenceWithdrawals
 	})
 	if err != nil || !commitPublication(ctx, session, batch, nil) {
 		return false
@@ -265,7 +287,8 @@ func relationKey(relation semreg.RelationInstance) semreg.RelationKey {
 }
 
 // heldOwners is the storage systems and batteries of this instance that the host
-// holds, and the relations of the same asset that name one. The capture has the
+// holds, and the relations and absence statements of the same asset that name
+// one. The capture has the
 // assets of other instances too, and the key of one can continue the prefix of
 // this one. A label has no separator, so only the last segment is compared.
 func (i *instance) heldOwners(ctx context.Context, session semdriver.Session) (storageOwners, bool) {
@@ -292,11 +315,19 @@ func (i *instance) heldOwners(ctx context.Context, session semdriver.Session) (s
 				held.resources = append(held.resources, resource)
 			}
 		}
+		named := func(ids ...semreg.ResourceID) bool {
+			return slices.ContainsFunc(snapshot.Resources, func(one semreg.Resource) bool {
+				return owner(one) && slices.Contains(ids, one.ResourceID)
+			})
+		}
 		for _, relation := range snapshot.Relations {
-			if slices.ContainsFunc(snapshot.Resources, func(one semreg.Resource) bool {
-				return owner(one) && (one.ResourceID == relation.From || one.ResourceID == relation.To)
-			}) {
+			if named(relation.From, relation.To) {
 				held.relations = append(held.relations, relation)
+			}
+		}
+		for _, absence := range snapshot.RelationAbsences {
+			if named(absence.Resource) {
+				held.absences = append(held.absences, absence)
 			}
 		}
 	}
@@ -315,6 +346,7 @@ func (i *instance) commitOwners(ctx context.Context, session semdriver.Session, 
 	batch.ResourceUpserts = append(slices.Clone(batch.ResourceUpserts), due.resources...)
 	slices.SortFunc(batch.ResourceUpserts, func(a, b semreg.Resource) int { return cmp.Compare(a.ResourceID, b.ResourceID) })
 	batch.RelationUpserts, batch.RelationWithdrawals = due.relations, due.withdrawals
+	batch.AbsenceWithdrawals = due.absenceWithdrawals
 	digest, err := batch.ComputedDigest()
 	if err != nil {
 		return false

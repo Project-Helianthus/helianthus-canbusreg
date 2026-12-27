@@ -161,8 +161,10 @@ func (i *instance) dueOwners(ctx context.Context, session semdriver.Session) sto
 	return due
 }
 
-// unstatedOwners is the withdrawal of each held record that the options no
-// longer state.
+// unstatedOwners is the withdrawal of each held owner that the options no longer
+// state, with every held relation that names it: the host keeps no relation to a
+// withdrawn resource. A relation between resources that stay is left alone,
+// because another publisher of the asset can have stated it.
 func unstatedOwners(held, declared storageOwners) storageOwners {
 	var due storageOwners
 	for _, old := range held.resources {
@@ -172,8 +174,11 @@ func unstatedOwners(held, declared storageOwners) storageOwners {
 			due.resources = append(due.resources, old)
 		}
 	}
+	withdrawn := func(id semreg.ResourceID) bool {
+		return slices.ContainsFunc(due.resources, func(one semreg.Resource) bool { return one.ResourceID == id })
+	}
 	for _, old := range held.relations {
-		if !hasRelation(declared.relations, old) {
+		if withdrawn(old.From) || withdrawn(old.To) {
 			due.withdrawals = append(due.withdrawals, relationKey(old))
 		}
 	}
@@ -223,16 +228,26 @@ func (i *instance) withdrawUnstatedOwners(ctx context.Context, session semdriver
 		return false
 	}
 	due := unstatedOwners(held, declaredOwners(i.key, i.config.Options))
-	if due.empty() {
-		return true
+	return due.empty() || i.commitOwnersAlone(ctx, session, due)
+}
+
+// publishOwners publishes what is due of the declaration without an observation,
+// for a record whose values are all native members.
+func (i *instance) publishOwners(ctx context.Context, session semdriver.Session) {
+	if due := i.dueOwners(ctx, session); !due.empty() {
+		i.ownersPublished = i.commitOwnersAlone(ctx, session, due)
 	}
+}
+
+// commitOwnersAlone commits the owners in a batch of their own.
+func (i *instance) commitOwnersAlone(ctx context.Context, session semdriver.Session, due storageOwners) bool {
 	batch, err := session.Prepare(func(b *semreg.PublicationBatch) {
 		if !i.sourcePublished {
 			b.SourceUpserts = []semreg.SourceDescriptor{
 				publicationSource(string(i.key), i.config.Options.Profile, b.SourceID, b.SourceEpochID, b.ObservedAt),
 			}
 		}
-		b.ResourceUpserts, b.RelationWithdrawals = due.resources, due.withdrawals
+		b.ResourceUpserts, b.RelationUpserts, b.RelationWithdrawals = due.resources, due.relations, due.withdrawals
 	})
 	if err != nil || !commitPublication(ctx, session, batch, nil) {
 		return false
@@ -250,7 +265,7 @@ func relationKey(relation semreg.RelationInstance) semreg.RelationKey {
 }
 
 // heldOwners is the storage systems and batteries of this instance that the host
-// holds, and the relations that start at one of its systems. The capture has the
+// holds, and the relations of the same asset that name one. The capture has the
 // assets of other instances too, and the key of one can continue the prefix of
 // this one. A label has no separator, so only the last segment is compared.
 func (i *instance) heldOwners(ctx context.Context, session semdriver.Session) (storageOwners, bool) {
@@ -267,15 +282,20 @@ func (i *instance) heldOwners(ctx context.Context, session semdriver.Session) (s
 		label, found := strings.CutPrefix(string(id), ownerPrefix(i.key, kind))
 		return found && identityPart.MatchString(label)
 	}
+	owner := func(resource semreg.Resource) bool {
+		return (resource.Kind == kindStorageSystem && own(resource.ResourceID, IdentityStorageSystem)) ||
+			(resource.Kind == kindBattery && own(resource.ResourceID, IdentityStorageBattery))
+	}
 	for _, snapshot := range cut.Snapshots {
 		for _, resource := range snapshot.Resources {
-			if (resource.Kind == kindStorageSystem && own(resource.ResourceID, IdentityStorageSystem)) ||
-				(resource.Kind == kindBattery && own(resource.ResourceID, IdentityStorageBattery)) {
+			if owner(resource) {
 				held.resources = append(held.resources, resource)
 			}
 		}
 		for _, relation := range snapshot.Relations {
-			if own(relation.From, IdentityStorageSystem) {
+			if slices.ContainsFunc(snapshot.Resources, func(one semreg.Resource) bool {
+				return owner(one) && (one.ResourceID == relation.From || one.ResourceID == relation.To)
+			}) {
 				held.relations = append(held.relations, relation)
 			}
 		}

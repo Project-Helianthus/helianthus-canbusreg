@@ -397,6 +397,139 @@ func TestChangedStorageDeclarationWithdrawsTheEarlierRelation(t *testing.T) {
 	}
 }
 
+// sessionFactory runs the real factory and gives the test each session, so that
+// the test can be another publisher of the instance's asset.
+type sessionFactory struct {
+	*driver.Factory
+	sessions chan semdriver.Session
+}
+
+func (f sessionFactory) Construct(ctx context.Context, plan semdriver.InstancePlan) (semdriver.Instance, error) {
+	built, err := f.Factory.Construct(ctx, plan)
+	return sessionInstance{built, f.sessions}, err
+}
+
+type sessionInstance struct {
+	semdriver.Instance
+	sessions chan semdriver.Session
+}
+
+func (i sessionInstance) Start(ctx context.Context, session semdriver.Session) error {
+	i.sessions <- session
+	return i.Instance.Start(ctx, session)
+}
+
+// stateInverter publishes an inverter and its relation from the storage system,
+// which the options of a CAN instance cannot state.
+func stateInverter(t *testing.T, ctx context.Context, session semdriver.Session, system, inverter semreg.ResourceID) {
+	t.Helper()
+	slot := "inverter"
+	evidence := []semreg.EvidenceRef{{
+		Owner: "test.operator", Kind: "evidence.configuration", Digest: semreg.Digest("sha256:" + strings.Repeat("1", 64)),
+		Contract: "helianthus.configuration/v1", Access: semreg.EvidenceAccessPublic, Redaction: semreg.RedactionNone,
+	}}
+	origin := semreg.OriginRef{OriginID: "origin.operator.independent", Kind: semreg.OriginOperator, Evidence: evidence}
+	batch, err := session.Prepare(func(b *semreg.PublicationBatch) {
+		b.ResourceUpserts = []semreg.Resource{{
+			ResourceID: inverter, Kind: "resource.inverter", State: semreg.ResourceCurrent, Origin: origin, Revision: "1",
+			Anchor: semreg.ResourceAnchor{Class: semreg.AnchorEquipment, Basis: semreg.AnchorOperatorSlot, Slot: &slot, Evidence: evidence},
+		}}
+		b.RelationUpserts = []semreg.RelationInstance{{
+			Definition: semreg.CoreElement("relation.storage_system_inverter", "1.0.0"),
+			From:       system, To: inverter, State: semreg.LinkQualified, BasisClass: semreg.RelationConfiguration,
+			Basis: evidence, Origin: origin, Revision: "1",
+		}}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := session.Publisher().Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(tx.Stage(batch), tx.Commit(ctx)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestRestartKeepsARelationOfAnotherPublisher: the storage system has an
+// inverter that the CAN options do not state. That relation stays over a restart
+// for as long as the options state the system. It leaves the graph with the
+// system, because the host keeps no relation to a withdrawn resource.
+func TestRestartKeepsARelationOfAnotherPublisher(t *testing.T) {
+	const home, battery, inverter = "can/one/storage-system/@home", "can/one/storage-battery/@stack-a", "test/inverter"
+	for _, c := range storageCases(t) {
+		t.Run(c.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), storageTestLimit)
+			defer cancel()
+			state := t.TempDir()
+			for n, step := range []struct {
+				members string
+				edges   []string
+				owners  map[string]string
+			}{
+				{`"system":"home","battery":"stack-a"`, []string{battery, inverter}, map[string]string{home: "current 1", battery: "current 1"}},
+				{`"system":"home","battery":"stack-a"`, []string{battery, inverter}, map[string]string{home: "current 1", battery: "current 1"}},
+				{`"system":"home"`, []string{inverter}, map[string]string{home: "current 1", battery: "withdrawn 2"}},
+				{``, nil, map[string]string{home: "withdrawn 2", battery: "withdrawn 2"}},
+			} {
+				sessions := make(chan semdriver.Session, 1)
+				site := openStorageSiteWith(t, ctx, state, func(f *driver.Factory) semdriver.Factory { return sessionFactory{f, sessions} },
+					storageInstance{key: "one", options: withOwners(c.options, step.members)})
+				site.feed(t, ctx, "can0", [][]byte{c.record})
+				if n == 0 {
+					stateInverter(t, ctx, <-sessions, home, inverter)
+				}
+				g := captureStorageGraph(t, ctx, site, "one")
+				var edges []string
+				for _, relation := range g.relations {
+					if relation.From != home || relation.State != semreg.LinkQualified {
+						t.Errorf("relation %+v", relation)
+					}
+					edges = append(edges, string(relation.To))
+				}
+				slices.Sort(edges)
+				if !slices.Equal(edges, step.edges) {
+					t.Fatalf("step %d: relations from the system to %v, want %v", n, edges, step.edges)
+				}
+				g.requireOwners(t, step.owners)
+				g.requirePack(t, "can/one/"+c.pack)
+				if err := site.Close(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+// TestNativeOnlyRecordStatesTheDeclaration: a PCS gauge record gives native
+// values and no fact. It publishes the declaration, also after a refusal.
+func TestNativeOnlyRecordStatesTheDeclaration(t *testing.T) {
+	const home, battery = "can/one/storage-system/@home", "can/one/storage-battery/@stack-a"
+	gauge := socketRecord(0x316, 0x13, 0x88, 0, 0x2a, 0, 0x35, 0, 0x43)
+	ctx, cancel := context.WithTimeout(context.Background(), storageTestLimit)
+	defer cancel()
+	refusals := &atomic.Int32{}
+	refusals.Store(1)
+	site := openStorageSiteWith(t, ctx, t.TempDir(), func(f *driver.Factory) semdriver.Factory { return refusingFactory{f, refusals} },
+		storageInstance{key: "one", options: withOwners(string(recordedPCSOptions(t, 1)), `"system":"home","battery":"stack-a"`)})
+	input := <-site.opened["can0"]
+	awaitRecording(t, ctx, input.waiting)
+	for n, want := range []map[string]string{{}, {home: "current 1", battery: "current 1"}, {home: "current 1", battery: "current 1"}} {
+		offerRecording(t, ctx, input, syntheticRecord{gauge, uint64(n + 1), time.Duration(n+1) * time.Millisecond})
+		g := captureStorageGraph(t, ctx, site, "one")
+		if len(g.facts) != 0 {
+			t.Fatalf("the gauge record gave the facts %v", g.facts)
+		}
+		g.requireOwners(t, want)
+		if n == 0 {
+			g.requireRelations(t)
+			continue
+		}
+		requireSystemBattery(t, g, home, battery, "home", "stack-a")
+	}
+}
+
 // TestSilentRestartWithdrawsTheEarlierRelation reopens one state directory with
 // other options on an interface that gives no record. What the options no longer
 // state is withdrawn before the first record, also when the instance has another

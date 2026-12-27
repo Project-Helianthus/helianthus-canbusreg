@@ -63,6 +63,11 @@ func (i *instance) publishReceived(ctx context.Context, session semdriver.Sessio
 	unstated := i.publishedOf(bms.Unstated(i.template(evidence).CandidateID, evals))
 	unstated = append(unstated, i.publishedOf(unplaced)...)
 	if len(facts) == 0 && len(unstated) == 0 && !i.greeStructureReady() {
+		// A record can give native values only, such as a PCS gauge frame. It
+		// admits the instance's declaration as any other record does.
+		if givesNativeValue(evals) {
+			i.publishOwners(ctx, session)
+		}
 		return
 	}
 	project := i.config.Options.Profile == ProfileLINK || i.config.Options.Profile == ProfilePCS
@@ -140,6 +145,16 @@ func (i *instance) boundEvaluations(evidence canbusreg.Evidence) (map[string]row
 	default:
 		return i.profileFacts(evidence)
 	}
+}
+
+// givesNativeValue reports whether a row of the frame has a good native value.
+func givesNativeValue(evals map[string]roweval.Evaluation) bool {
+	for _, ev := range evals {
+		if ev.Native != nil && nativeValidity(ev.Native, ev.Native.Value != nil) == "good" {
+			return true
+		}
+	}
+	return false
 }
 
 func orderedFacts(evals map[string]roweval.Evaluation) []semreg.FactCandidate {
@@ -391,6 +406,7 @@ func (i *instance) stage(ctx context.Context, session semdriver.Session, evidenc
 			facts = append(facts, sample.Candidate)
 		}
 		if len(facts) == 0 && len(unstated) == 0 {
+			i.publishOwners(ctx, session)
 			return nil
 		}
 		sort.Slice(facts, func(a, b int) bool { return facts[a].CandidateID < facts[b].CandidateID })

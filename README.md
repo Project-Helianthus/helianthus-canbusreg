@@ -145,13 +145,15 @@ The relation has the `configuration` basis and an `operator` origin. Its
 definition is in the
 [storage mapping gate](driverdata/families/mapping-gates/growatt-bms-can-storage.md#system-battery-and-pack-membership).
 The driver publishes the resources and the relation with the first record that
-gives a value, so an instance that is disabled, not opened or silent states
-nothing. They stay when the instance stops. When the operator changes or removes
-a label, the next start withdraws what the options no longer state, before the
-first record and also on a silent interface. If the host refuses that
+gives a value, also when the value is only a native member, so an instance that
+is disabled, not opened or silent states nothing. They stay when the instance
+stops. When the operator changes or removes a label, the next start withdraws
+what the options no longer state, before the first record and also on a silent
+interface. A relation that another publisher states for the same system or
+battery stays as long as both of its resources stay. If the host refuses that
 withdrawal, the driver sends it again until the host takes it, with or without
-records. If the host refuses the declaration, the values of the record are still
-published and the declaration is sent again with the next record.
+records. If the host refuses the declaration, the values of the record are
+still published and the declaration is sent again with the next record.
 
 The labels do not say which packs the battery has. That relation,
 `storage.relation.battery_pack`, is not published: no profile gives a native

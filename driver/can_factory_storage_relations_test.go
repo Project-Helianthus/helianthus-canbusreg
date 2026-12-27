@@ -274,7 +274,7 @@ func TestDeclaredStorageSystemGroupsItsBattery(t *testing.T) {
 					t.Helper()
 					for key, label := range declared {
 						g := captureStorageGraph(t, ctx, site, key)
-						system, battery := "can/"+key+"/storage-system/home", "can/"+key+"/storage-battery/"+label
+						system, battery := "can/"+key+"/storage-system/@home", "can/"+key+"/storage-battery/@"+label
 						requireSystemBattery(t, g, system, battery, "home", label)
 						g.requireOwners(t, map[string]string{system: "current 1", battery: "current 1"})
 						g.requirePack(t, "can/"+key+"/"+c.pack)
@@ -284,7 +284,7 @@ func TestDeclaredStorageSystemGroupsItsBattery(t *testing.T) {
 				ref := life.Ref{Driver: driver.Kind, Instance: "one"}
 				changeRecordedDesired(t, ctx, site.Site, ref, life.MethodStop, life.ObservedStopped)
 				stopped := captureStorageGraph(t, ctx, site, "one")
-				stopped.requireRelations(t, [2]string{"can/one/storage-system/home", "can/one/storage-battery/stack-a"})
+				stopped.requireRelations(t, [2]string{"can/one/storage-system/@home", "can/one/storage-battery/@stack-a"})
 				if len(stopped.facts) != 0 {
 					t.Errorf("facts after the stop: %v", stopped.facts)
 				}
@@ -310,8 +310,8 @@ func TestPartialStorageDeclarationStatesNoRelation(t *testing.T) {
 		}{
 			"none":    {"", map[string]string{}},
 			"empty":   {`"system":"","battery":""`, map[string]string{}},
-			"battery": {`"battery":"stack-a"`, map[string]string{"can/one/storage-battery/stack-a": "current 1"}},
-			"system":  {`"system":"home"`, map[string]string{"can/one/storage-system/home": "current 1"}},
+			"battery": {`"battery":"stack-a"`, map[string]string{"can/one/storage-battery/@stack-a": "current 1"}},
+			"system":  {`"system":"home"`, map[string]string{"can/one/storage-system/@home": "current 1"}},
 		} {
 			t.Run(c.name+"/"+name, func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(context.Background(), storageTestLimit)
@@ -348,7 +348,7 @@ func TestInstanceWithoutAnAdmittedPackStatesNoRelation(t *testing.T) {
 				silent.requireRelations(t)
 				silent.requireOwners(t, map[string]string{})
 				peer := captureStorageGraph(t, ctx, site, "one")
-				peer.requireRelations(t, [2]string{"can/one/storage-system/home", "can/one/storage-battery/stack-a"})
+				peer.requireRelations(t, [2]string{"can/one/storage-system/@home", "can/one/storage-battery/@stack-a"})
 				peer.requirePack(t, "can/one/"+c.pack)
 			})
 		}
@@ -360,8 +360,8 @@ func TestInstanceWithoutAnAdmittedPackStatesNoRelation(t *testing.T) {
 // leaves the graph with its endpoints, also when the battery stays.
 func TestChangedStorageDeclarationWithdrawsTheEarlierRelation(t *testing.T) {
 	const (
-		home, cabin = "can/one/storage-system/home", "can/one/storage-system/cabin"
-		a, b        = "can/one/storage-battery/stack-a", "can/one/storage-battery/stack-b"
+		home, cabin = "can/one/storage-system/@home", "can/one/storage-system/@cabin"
+		a, b        = "can/one/storage-battery/@stack-a", "can/one/storage-battery/@stack-b"
 	)
 	for _, c := range storageCases(t) {
 		t.Run(c.name, func(t *testing.T) {
@@ -403,8 +403,8 @@ func TestChangedStorageDeclarationWithdrawsTheEarlierRelation(t *testing.T) {
 // profile now. A new label waits for a record, as on a first start.
 func TestSilentRestartWithdrawsTheEarlierRelation(t *testing.T) {
 	const (
-		home, cabin = "can/one/storage-system/home", "can/one/storage-system/cabin"
-		battery     = "can/one/storage-battery/stack-a"
+		home, cabin = "can/one/storage-system/@home", "can/one/storage-system/@cabin"
+		battery     = "can/one/storage-battery/@stack-a"
 		gree        = `{"profile":"gree-vrf-can","cache_age":1000000000,"units":[{"anchor":"terminal","unit":32}]}`
 	)
 	for _, c := range storageCases(t) {
@@ -456,7 +456,7 @@ func TestSilentRestartWithdrawsTheEarlierRelation(t *testing.T) {
 // the first instance start with the system prefix of the second one. Each asset
 // holds its own edge, and a later change of the second leaves the first alone.
 func TestInstanceKeyThatContinuesAnotherKeepsItsOwnRelation(t *testing.T) {
-	const longer = "one/storage-system/aux"
+	const longer = "one/storage-system/@aux"
 	for _, c := range storageCases(t) {
 		t.Run(c.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), storageTestLimit)
@@ -464,7 +464,7 @@ func TestInstanceKeyThatContinuesAnotherKeepsItsOwnRelation(t *testing.T) {
 			state, records := t.TempDir(), [][]byte{c.record}
 			both := withOwners(c.options, `"system":"home","battery":"stack-a"`)
 			edge := func(key string) [2]string {
-				return [2]string{"can/" + key + "/storage-system/home", "can/" + key + "/storage-battery/stack-a"}
+				return [2]string{"can/" + key + "/storage-system/@home", "can/" + key + "/storage-battery/@stack-a"}
 			}
 			site := openStorageSite(t, ctx, state, storageInstance{key: longer, options: both, records: records},
 				storageInstance{key: "one", options: both, records: records})
@@ -564,9 +564,102 @@ func TestRefusedStorageDeclarationKeepsThePackFacts(t *testing.T) {
 			refused.requirePack(t, "can/one/"+c.pack)
 			offerRecording(t, ctx, input, syntheticRecord{c.record, 2, 2 * time.Millisecond})
 			taken := captureStorageGraph(t, ctx, site, "one")
-			taken.requireRelations(t, [2]string{"can/one/storage-system/home", "can/one/storage-battery/stack-a"})
+			taken.requireRelations(t, [2]string{"can/one/storage-system/@home", "can/one/storage-battery/@stack-a"})
 			taken.requirePack(t, "can/one/"+c.pack)
 		})
+	}
+}
+
+// TestRefusedWithdrawalIsSentAgain refuses the withdrawal at the start of a
+// reopened host. The earlier relation leaves the graph on a silent interface, and
+// beside the records of an instance that is a Gree instance now.
+func TestRefusedWithdrawalIsSentAgain(t *testing.T) {
+	const home, battery = "can/one/storage-system/@home", "can/one/storage-battery/@stack-a"
+	gree := `{"profile":"gree-vrf-can","cache_age":30000000000,"units":[{"anchor":"terminal","unit":32,"zones":[{"zone":"room","basis":"synthetic","priority":1,"setting_owner":true}]}]}`
+	for _, c := range storageCases(t) {
+		for name, next := range map[string]struct {
+			options string
+			records [][]byte
+		}{
+			"silent":      {c.options, nil},
+			"gree silent": {gree, nil},
+			"gree records": {gree, [][]byte{
+				socketRecord(0x80000000|greeHostID(32, 0x10), 0, 1, 0, 1, 0, 0x40, 0x60), socketRecord(0x80000000|greeHostID(32, 0x1e), 0, 1),
+			}},
+		} {
+			t.Run(c.name+"/"+name, func(t *testing.T) {
+				t.Parallel()
+				ctx, cancel := context.WithTimeout(context.Background(), storageTestLimit)
+				defer cancel()
+				state := t.TempDir()
+				site := openStorageSite(t, ctx, state, storageInstance{key: "one",
+					options: withOwners(c.options, `"system":"home","battery":"stack-a"`), records: [][]byte{c.record}})
+				if err := site.Close(ctx); err != nil {
+					t.Fatal(err)
+				}
+				refusals := &atomic.Int32{}
+				refusals.Store(1)
+				site = openStorageSiteWith(t, ctx, state, func(f *driver.Factory) semdriver.Factory { return refusingFactory{f, refusals} },
+					storageInstance{key: "one", options: next.options})
+				site.feed(t, ctx, "can0", next.records)
+				if refusals.Load() > 0 {
+					t.Fatal("the first withdrawal was not refused")
+				}
+				g := captureStorageGraph(t, ctx, site, "one")
+				if _, ok := g.facts["thermal.status.terminal_unit_fault"]; len(next.records) != 0 && !ok {
+					t.Error("the records gave no fact beside the refused withdrawal")
+				}
+				grouped := func(relation semreg.RelationInstance) bool {
+					return relation.Definition.ID == "storage.relation.system_battery"
+				}
+				for slices.ContainsFunc(g.relations, grouped) {
+					time.Sleep(20 * time.Millisecond)
+					g = captureStorageGraph(t, ctx, site, "one")
+				}
+				g.requireOwners(t, map[string]string{home: "withdrawn 2", battery: "withdrawn 2"})
+			})
+		}
+	}
+}
+
+// TestOwnerLabelNeverNamesThePackOfAnotherInstance: the key of the second
+// instance continues the first one with the kind of an owner, and the label of
+// that owner is the last segment of the second one's pack. An unfiltered cut
+// leaves out an asset that shares a resource identifier, so it must have both.
+func TestOwnerLabelNeverNamesThePackOfAnotherInstance(t *testing.T) {
+	for _, c := range storageCases(t) {
+		for kind, members := range map[string]string{
+			"storage-system":  `"system":"` + c.pack + `","battery":"stack-a"`,
+			"storage-battery": `"system":"home","battery":"` + c.pack + `"`,
+		} {
+			t.Run(c.name+"/"+kind, func(t *testing.T) {
+				t.Parallel()
+				ctx, cancel := context.WithTimeout(context.Background(), storageTestLimit)
+				defer cancel()
+				longer, records := "one/"+kind, [][]byte{c.record}
+				site := openStorageSite(t, ctx, t.TempDir(), storageInstance{key: "one", options: withOwners(c.options, members), records: records},
+					storageInstance{key: longer, options: c.options, records: records})
+				cut, err := site.Tree().SemanticInput(semdriver.Filter{}).Capture(ctx, semdriver.Filter{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(cut.Ref.NotIncluded) != 0 {
+					t.Errorf("assets left out of the cut: %+v", cut.Ref.NotIncluded)
+				}
+				packs, relations := map[string]bool{}, 0
+				for _, snapshot := range cut.Snapshots {
+					relations += len(snapshot.Relations)
+					for _, resource := range snapshot.Resources {
+						if resource.Kind == "resource.battery_pack" {
+							packs[string(resource.ResourceID)] = true
+						}
+					}
+				}
+				if !packs["can/one/"+c.pack] || !packs["can/"+longer+"/"+c.pack] || relations != 1 {
+					t.Errorf("the cut has the packs %v and %d relations", packs, relations)
+				}
+			})
+		}
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
@@ -24,6 +25,16 @@ const (
 	ownerEvidenceContract  semreg.ContractVersion = "helianthus.configuration/v1"
 	ownerEvidenceKind      semreg.DefinitionID    = "evidence.configuration"
 	ownerEvidenceSeparator                        = "\x00"
+
+	// ownerLabelMark starts the last segment of an owner's identifier. The last
+	// segment of every other identifier starts with a letter or a digit, so an
+	// owner never has the identifier of a pack of another instance.
+	ownerLabelMark = "@"
+
+	// A refused withdrawal is sent again after these delays, which are those of
+	// a refused start.
+	withdrawalRetryDelay    = time.Second
+	withdrawalRetryMaxDelay = 30 * time.Second
 
 	kindStorageSystem semreg.DefinitionID = "resource.storage_system"
 	kindBattery       semreg.DefinitionID = "resource.battery"
@@ -57,7 +68,7 @@ func (o storageOwners) empty() bool {
 }
 
 func ownerPrefix(key semdriver.InstanceKey, kind IdentityKind) string {
-	return "can/" + string(key) + "/" + string(kind) + "/"
+	return "can/" + string(key) + "/" + string(kind) + "/" + ownerLabelMark
 }
 
 // declaredOwners is the graph that the options of one instance state: each named
@@ -169,31 +180,65 @@ func unstatedOwners(held, declared storageOwners) storageOwners {
 	return due
 }
 
-// withdrawUnstatedOwners withdraws, before the first record is received, what
-// the options no longer state. The host keeps an operator's record across
-// sessions, and a silent interface has no record to withdraw it with. The
-// profile can have changed too, so this applies to every profile.
-func (i *instance) withdrawUnstatedOwners(ctx context.Context, session semdriver.Session) {
+// startOwnerWithdrawal withdraws, before the first record is received, what the
+// options no longer state. A withdrawal that the host refuses is sent again
+// beside the receive loop, because a silent interface has no record to send it
+// with and a Gree record does not state owners. The result ends the attempts and
+// waits for the last one.
+func (i *instance) startOwnerWithdrawal(ctx context.Context, session semdriver.Session) (stop func()) {
+	if i.withdrawUnstatedOwners(ctx, session) {
+		return func() {}
+	}
+	wait := i.clock.Wait
+	if wait == nil {
+		wait = waitCadence
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		delay := withdrawalRetryDelay
+		for wait(ctx, delay) == nil && !i.withdrawUnstatedOwners(ctx, session) {
+			delay = min(2*delay, withdrawalRetryMaxDelay)
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
+}
+
+// withdrawUnstatedOwners withdraws what the options no longer state. It is true
+// when nothing is left to withdraw. The host keeps an operator's record across
+// sessions, and the profile can have changed too, so this applies to every
+// profile.
+func (i *instance) withdrawUnstatedOwners(ctx context.Context, session semdriver.Session) bool {
+	i.publishing.Lock()
+	defer i.publishing.Unlock()
 	if session == nil || session.Publisher() == nil || i.withdrawn() {
-		return
+		return true
 	}
 	held, ok := i.heldOwners(ctx, session)
 	if !ok {
-		return
+		return false
 	}
 	due := unstatedOwners(held, declaredOwners(i.key, i.config.Options))
 	if due.empty() {
-		return
+		return true
 	}
 	batch, err := session.Prepare(func(b *semreg.PublicationBatch) {
-		b.SourceUpserts = []semreg.SourceDescriptor{
-			publicationSource(string(i.key), i.config.Options.Profile, b.SourceID, b.SourceEpochID, b.ObservedAt),
+		if !i.sourcePublished {
+			b.SourceUpserts = []semreg.SourceDescriptor{
+				publicationSource(string(i.key), i.config.Options.Profile, b.SourceID, b.SourceEpochID, b.ObservedAt),
+			}
 		}
 		b.ResourceUpserts, b.RelationWithdrawals = due.resources, due.withdrawals
 	})
-	if err == nil && commitPublication(ctx, session, batch, nil) {
-		i.sourcePublished = true
+	if err != nil || !commitPublication(ctx, session, batch, nil) {
+		return false
 	}
+	i.sourcePublished = true
+	return true
 }
 
 func hasRelation(relations []semreg.RelationInstance, one semreg.RelationInstance) bool {

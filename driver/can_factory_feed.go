@@ -48,6 +48,8 @@ const (
 // Malformed records never reach this path. No frame carries an accuracy; a certification
 // reference is staged only when the held identity matches an entry.
 func (i *instance) publishReceived(ctx context.Context, session semdriver.Session, evidence canbusreg.Evidence) {
+	i.publishing.Lock()
+	defer i.publishing.Unlock()
 	if session == nil || session.Publisher() == nil || i.withdrawn() {
 		return
 	}

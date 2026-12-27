@@ -184,10 +184,13 @@ type instance struct {
 	clock         Clock
 	receiveOrigin time.Time
 
-	// Only the receive loop declares the source. A failed publication
-	// leaves the declaration for the next batch.
+	// publishing is held over one publication: the receive loop and a repeated
+	// owner withdrawal both publish. It guards sourcePublished and
+	// ownersPublished, and is taken before mu.
+	publishing sync.Mutex
+	// A failed publication leaves the source declaration for the next batch.
 	sourcePublished bool
-	// Also the receive loop's alone: the revision of each candidate published
+	// The receive loop's alone: the revision of each candidate published
 	// and not since withdrawn, and the V1.08 conditions the latest status
 	// frames state.
 	published map[semreg.CandidateID]semreg.Uint64
@@ -195,7 +198,7 @@ type instance struct {
 	// current; receive loop only.
 	declared map[semreg.ResourceID]bool
 	// ownersPublished is set once the host holds the storage system and battery
-	// the options declare; receive loop only.
+	// the options declare.
 	ownersPublished bool
 	conditions      bms.V108Conditions
 
@@ -475,7 +478,7 @@ func (i *instance) run(ctx context.Context, recv receiver.Receiver, decode decod
 	i.mu.Lock()
 	session := i.session
 	i.mu.Unlock()
-	i.withdrawUnstatedOwners(ctx, session)
+	defer i.startOwnerWithdrawal(ctx, session)()
 	for {
 		record, err := recv.Receive(ctx)
 		if err != nil {

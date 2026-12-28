@@ -120,6 +120,54 @@ A flag of a disabled family refuses that family. An interface claimed by more
 than one enabled family or declared entry refuses every claimant. A profile stays
 with its first accepted instance, family flags first.
 
+## Storage system and battery of a CAN instance
+
+No Growatt CAN profile says which storage system or battery it reports. The
+operator can name both in the options of any Growatt instance:
+
+```json
+{"profile": "growatt-bms-can-v108", "system": "home", "battery": "stack-a"}
+```
+
+Each label has 1 to 128 letters, digits, `.`, `_`, `:`, `@` or `-`, and starts
+with a letter or a digit. It names a resource in the asset of its own instance.
+Instances in the same asset share each named system or battery of the same kind
+and label. Different assets have separate resources, even when their labels
+match. In the identifiers below, `<asset-digest>` is the lowercase hexadecimal
+SHA-256 of the SemReg home asset ID. The parentless operator slot is
+`sha256:` followed by the lowercase hexadecimal SHA-256 of the resource ID.
+
+| Instance options | Resources | Relations |
+| --- | --- | --- |
+| `system` and `battery` | `can/asset/<asset-digest>/storage-system/@home`, `can/asset/<asset-digest>/storage-battery/@stack-a` | `storage.relation.system_battery` from the system to the battery |
+| only one of them | that resource | none |
+| none | none | none |
+
+The relation has the `configuration` basis and an `operator` origin. Its
+definition is in the
+[storage mapping gate](driverdata/families/mapping-gates/growatt-bms-can-storage.md#system-battery-and-pack-membership).
+The driver publishes the resources and the relation with the first record that
+gives a value, also when the value is only a native member or comes from the
+common projection without a `selection`, so an instance that is disabled, not
+opened or silent states nothing. They stay when the instance
+stops. When the operator changes or removes a label, the next start withdraws
+what the options no longer state, before the first record and also on a silent
+interface. Each resource or relation also declared by another CAN instance
+keeps that instance's evidence and stays in the graph. A relation that another
+publisher states for the same system or battery stays as long as both of its
+resources stay. A statement that one of them
+has no such relation stays as long as that resource stays. Only the source of a
+native relation or statement can withdraw it. A system or battery that one names
+stays until that record ends, and the relation from the system to the battery is
+withdrawn without that wait. If the host refuses a
+withdrawal, the driver sends it again until the host takes it, with or without
+records. If the host refuses the declaration, the values of the record are
+still published and the declaration is sent again with the next record.
+
+The labels do not say which packs the battery has. That relation,
+`storage.relation.battery_pack`, is not published: no profile gives a native
+ground for it, and the element catalog does not admit an operator's statement.
+
 ## Gree VRF units
 
 The `units` option of a `gree-vrf-can` instance lists the configured units. The

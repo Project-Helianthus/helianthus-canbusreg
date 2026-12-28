@@ -50,6 +50,7 @@ type writeFunc func(string) (periodic.Sender, error)
 // Factory is the SemReg driver factory of the CAN driver.
 type Factory struct {
 	mu            sync.Mutex
+	storageMu     sync.Mutex
 	planned       map[semdriver.InstanceKey]InstanceConfig
 	open          openFunc
 	write         writeFunc
@@ -170,7 +171,7 @@ func (f *Factory) Construct(_ context.Context, plan semdriver.InstancePlan) (sem
 	}
 	return &instance{
 		key: plan.Instance, config: config, open: f.open, write: f.write,
-		clock: f.clock, receiveOrigin: f.receiveOrigin,
+		clock: f.clock, receiveOrigin: f.receiveOrigin, storageMu: &f.storageMu,
 	}, nil
 }
 
@@ -184,17 +185,25 @@ type instance struct {
 	clock         Clock
 	receiveOrigin time.Time
 
-	// Only the receive loop declares the source. A failed publication
-	// leaves the declaration for the next batch.
+	// publishing is held over one publication: the receive loop and a repeated
+	// owner withdrawal both publish. It guards sourcePublished and
+	// ownersPublished, and is taken before mu.
+	publishing sync.Mutex
+	// Storage declarations on the same host can revise the same graph record.
+	storageMu *sync.Mutex
+	// A failed publication leaves the source declaration for the next batch.
 	sourcePublished bool
-	// Also the receive loop's alone: the revision of each candidate published
+	// The receive loop's alone: the revision of each candidate published
 	// and not since withdrawn, and the V1.08 conditions the latest status
 	// frames state.
 	published map[semreg.CandidateID]semreg.Uint64
 	// declared is each module and cell this session has declared or found
 	// current; receive loop only.
-	declared   map[semreg.ResourceID]bool
-	conditions bms.V108Conditions
+	declared map[semreg.ResourceID]bool
+	// ownersPublished is set once the host holds the storage system and battery
+	// the options declare.
+	ownersPublished bool
+	conditions      bms.V108Conditions
 
 	mu       sync.Mutex
 	started  bool
@@ -469,6 +478,10 @@ func (i *instance) run(ctx context.Context, recv receiver.Receiver, decode decod
 			<-heartbeatDone
 		}()
 	}
+	i.mu.Lock()
+	session := i.session
+	i.mu.Unlock()
+	defer i.startOwnerWithdrawal(ctx, session)()
 	for {
 		record, err := recv.Receive(ctx)
 		if err != nil {
@@ -491,13 +504,16 @@ func (i *instance) run(ctx context.Context, recv receiver.Receiver, decode decod
 			i.mu.Unlock()
 			continue
 		}
+		i.received++
+		if record.Interface != i.bound {
+			i.mu.Unlock()
+			continue
+		}
 		evidence := canbusreg.Evidence{Frame: frame, Interface: record.Interface, Sequence: record.Sequence, Monotonic: record.Monotonic}
 		copy(evidence.RawRecord[:], record.Raw)
-		i.received++
 		if out, ok := decode(evidence); ok {
 			i.latest = out
 		}
-		session := i.session
 		i.mu.Unlock()
 		if path != nil && i.config.Options.Profile == ProfileV108 && evidence.Interface == path.identity {
 			switch frame.ID().Value() {

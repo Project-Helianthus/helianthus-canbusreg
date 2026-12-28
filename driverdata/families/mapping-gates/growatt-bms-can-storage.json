@@ -113,9 +113,51 @@
           "slot:cell-<index>",
           "index:as_carried_by_the_frame"
         ]
+      },
+      {
+        "kind": "resource.storage_system",
+        "anchor_class": "function",
+        "anchor_basis": "operator_slot",
+        "anchor_source": "operator_label",
+        "identification_scheme": "none_listed",
+        "parent_kind": null,
+        "evidence": [
+          "catalog_subject:storage.dimension.system",
+          "native_contract:no_system_identifier_in_any_profile",
+          "operator_configuration:slot_declared_by_the_operator"
+        ]
+      },
+      {
+        "kind": "resource.battery",
+        "anchor_class": "equipment",
+        "anchor_basis": "operator_slot",
+        "anchor_source": "operator_label",
+        "identification_scheme": "none_listed",
+        "parent_kind": null,
+        "evidence": [
+          "catalog_subject:storage.dimension.battery",
+          "native_contract:no_persistent_battery_identifier_in_any_profile",
+          "operator_configuration:slot_declared_by_the_operator"
+        ]
       }
     ],
-    "relations": [],
+    "relations": [
+      {
+        "definition": "storage.relation.system_battery",
+        "basis_class": "configuration",
+        "from_kind": "resource.storage_system",
+        "to_kind": "resource.battery",
+        "evidence": [
+          "operator_configuration:explicit_system_battery_statement"
+        ],
+        "validity_scope": {
+          "profile": "independent_of_the_selected_native_profile",
+          "version": "helianthus.semantic.mapping.growatt-bms-can.storage/v1",
+          "rule_scope": "each_explicit_operator_statement_that_names_one_system_and_one_battery"
+        },
+        "absence_sides": []
+      }
+    ],
     "relayed": [],
     "joins": [
       {
@@ -154,7 +196,7 @@
       "from_kind": "resource.battery",
       "to_kind": "resource.battery_pack",
       "outcome": "unknown_not_absent",
-      "withheld_by": "unsupported:repeated_pack_identity"
+      "withheld_by": "membership:no_native_ground_and_configuration_not_admitted_by_the_catalog"
     },
     {
       "definition": "storage.relation.module_cell",
@@ -183,15 +225,1103 @@
       "to_kind": "resource.battery_string",
       "outcome": "unknown_not_absent",
       "withheld_by": "unsupported:pack_module_cell_string_topology"
-    },
-    {
-      "definition": "storage.relation.system_battery",
-      "from_kind": "resource.storage_system",
-      "to_kind": "resource.battery",
-      "outcome": "unknown_not_absent",
-      "withheld_by": "configuration:no_storage_system_declared_by_this_gate"
     }
   ],
+  "membership": {
+    "native_contract": "https://github.com/Project-Helianthus/helianthus-docs-canbus/blob/main/protocols/growatt/growatt-low-voltage-bms-can-common-projection-v1.md#pack-and-battery-membership",
+    "relations": [
+      {
+        "definition": "storage.relation.system_battery",
+        "basis_classes": [
+          "configuration"
+        ],
+        "outcome": "configured_if_declared",
+        "otherwise": "unknown_not_absent",
+        "ends": "explicit_withdrawal"
+      },
+      {
+        "definition": "storage.relation.battery_pack",
+        "basis_classes": [
+          "gate_rule"
+        ],
+        "outcome": "unknown_not_absent",
+        "otherwise": "unknown_not_absent",
+        "ends": null
+      }
+    ],
+    "scopes": [
+      {
+        "id": "v1_04:whole_profile",
+        "profile": "v1_04",
+        "scope": "whole_profile",
+        "native_report_names": "address_of_a_pack_with_a_reported_fault_or_update",
+        "battery_pack": "unknown_not_absent",
+        "missing_premise": "packs_of_the_parallel_connection_are_not_listed"
+      },
+      {
+        "id": "v1_08:whole_profile",
+        "profile": "v1_08",
+        "scope": "whole_profile",
+        "native_report_names": "serial_of_one_battery_id",
+        "battery_pack": "unknown_not_absent",
+        "missing_premise": "battery_id_is_not_mapped_to_a_pack"
+      },
+      {
+        "id": "common:whole_profile",
+        "profile": "common",
+        "scope": "whole_profile",
+        "native_report_names": "no_pack",
+        "battery_pack": "unknown_not_absent",
+        "missing_premise": "projection_carries_no_pack_identity"
+      },
+      {
+        "id": "pcs_standard:local",
+        "profile": "pcs_standard",
+        "scope": "local",
+        "native_report_names": "serial_of_one_slot_of_the_endpoint",
+        "battery_pack": "unknown_not_absent",
+        "missing_premise": "slots_are_not_stated_to_be_one_battery"
+      },
+      {
+        "id": "pcs_standard:aggregate",
+        "profile": "pcs_standard",
+        "scope": "aggregate",
+        "native_report_names": "no_pack",
+        "battery_pack": "unknown_not_absent",
+        "missing_premise": "contributing_packs_are_not_named"
+      },
+      {
+        "id": "pcs_extended:local_and_aggregate",
+        "profile": "pcs_extended",
+        "scope": "local_and_aggregate",
+        "native_report_names": "address_of_a_stack",
+        "battery_pack": "unknown_not_absent",
+        "missing_premise": "packs_in_each_stack_are_not_named"
+      },
+      {
+        "id": "pcs_gauge:local",
+        "profile": "pcs_gauge",
+        "scope": "local",
+        "native_report_names": "no_pack",
+        "battery_pack": "unknown_not_absent",
+        "missing_premise": "gauge_frames_carry_no_pack_identifier"
+      },
+      {
+        "id": "pcs_parallel:local",
+        "profile": "pcs_parallel",
+        "scope": "local",
+        "native_report_names": "serial_of_one_module_of_a_group_address",
+        "battery_pack": "unknown_not_absent",
+        "missing_premise": "group_address_is_not_stated_to_be_one_battery"
+      },
+      {
+        "id": "pcs_parallel:aggregate",
+        "profile": "pcs_parallel",
+        "scope": "aggregate",
+        "native_report_names": "no_pack",
+        "battery_pack": "unknown_not_absent",
+        "missing_premise": "contributing_groups_and_modules_are_not_named"
+      },
+      {
+        "id": "link:local",
+        "profile": "link",
+        "scope": "local",
+        "native_report_names": "serial_of_one_module_source",
+        "battery_pack": "unknown_not_absent",
+        "missing_premise": "stack_of_the_module_sources_is_not_identified"
+      },
+      {
+        "id": "link:aggregate",
+        "profile": "link",
+        "scope": "aggregate",
+        "native_report_names": "no_pack",
+        "battery_pack": "unknown_not_absent",
+        "missing_premise": "aggregated_sources_are_not_named"
+      },
+      {
+        "id": "monitor:whole_profile",
+        "profile": "monitor",
+        "scope": "whole_profile",
+        "native_report_names": "address_pair_of_one_bmu_and_one_bcu",
+        "battery_pack": "unknown_not_absent",
+        "missing_premise": "bcu_is_not_defined_as_a_battery"
+      }
+    ],
+    "upstream_change": {
+      "element": "storage.relation.battery_pack",
+      "member": "basis_classes",
+      "current": [
+        "gate_rule"
+      ],
+      "required": [
+        "configuration",
+        "gate_rule"
+      ]
+    },
+    "examples": [
+      {
+        "id": "one_system_and_one_battery",
+        "statement": {
+          "definition": "storage.relation.system_battery",
+          "basis_class": "configuration",
+          "origin": "operator",
+          "native_scope": null,
+          "evidence": [
+            "operator_configuration:explicit_system_battery_statement"
+          ],
+          "withdrawn": false,
+          "publisher": "asset-a",
+          "from": {
+            "kind": "resource.storage_system",
+            "slot": "system-a",
+            "home": "asset-a"
+          },
+          "to": {
+            "kind": "resource.battery",
+            "slot": "battery-a",
+            "home": "asset-a"
+          }
+        },
+        "resources": [
+          {
+            "kind": "resource.storage_system",
+            "slot": "system-a",
+            "anchor_basis": "operator_slot",
+            "home": "asset-a"
+          },
+          {
+            "kind": "resource.battery",
+            "slot": "battery-a",
+            "anchor_basis": "operator_slot",
+            "home": "asset-a"
+          }
+        ],
+        "outcome": "stated",
+        "reason": null
+      },
+      {
+        "id": "second_battery_of_the_system",
+        "statement": {
+          "definition": "storage.relation.system_battery",
+          "basis_class": "configuration",
+          "origin": "operator",
+          "native_scope": null,
+          "evidence": [
+            "operator_configuration:explicit_system_battery_statement"
+          ],
+          "withdrawn": false,
+          "publisher": "asset-a",
+          "from": {
+            "kind": "resource.storage_system",
+            "slot": "system-a",
+            "home": "asset-a"
+          },
+          "to": {
+            "kind": "resource.battery",
+            "slot": "battery-b",
+            "home": "asset-a"
+          }
+        },
+        "resources": [
+          {
+            "kind": "resource.storage_system",
+            "slot": "system-a",
+            "anchor_basis": "operator_slot",
+            "home": "asset-a"
+          },
+          {
+            "kind": "resource.battery",
+            "slot": "battery-a",
+            "anchor_basis": "operator_slot",
+            "home": "asset-a"
+          },
+          {
+            "kind": "resource.battery",
+            "slot": "battery-b",
+            "anchor_basis": "operator_slot",
+            "home": "asset-a"
+          }
+        ],
+        "outcome": "stated",
+        "reason": null
+      },
+      {
+        "id": "system_and_battery_with_equal_labels",
+        "statement": {
+          "definition": "storage.relation.system_battery",
+          "basis_class": "configuration",
+          "origin": "operator",
+          "native_scope": null,
+          "evidence": [
+            "operator_configuration:explicit_system_battery_statement"
+          ],
+          "withdrawn": false,
+          "publisher": "asset-a",
+          "from": {
+            "kind": "resource.storage_system",
+            "slot": "system-a",
+            "home": "asset-a"
+          },
+          "to": {
+            "kind": "resource.battery",
+            "slot": "system-a",
+            "home": "asset-a"
+          }
+        },
+        "resources": [
+          {
+            "kind": "resource.storage_system",
+            "slot": "system-a",
+            "anchor_basis": "operator_slot",
+            "home": "asset-a"
+          },
+          {
+            "kind": "resource.battery",
+            "slot": "system-a",
+            "anchor_basis": "operator_slot",
+            "home": "asset-a"
+          }
+        ],
+        "outcome": "stated",
+        "reason": null
+      },
+      {
+        "id": "battery_homed_in_another_asset",
+        "statement": {
+          "definition": "storage.relation.system_battery",
+          "basis_class": "configuration",
+          "origin": "operator",
+          "native_scope": null,
+          "evidence": [
+            "operator_configuration:explicit_system_battery_statement"
+          ],
+          "withdrawn": false,
+          "publisher": "asset-a",
+          "from": {
+            "kind": "resource.storage_system",
+            "slot": "system-a",
+            "home": "asset-a"
+          },
+          "to": {
+            "kind": "resource.battery",
+            "slot": "battery-a",
+            "home": "asset-b"
+          }
+        },
+        "resources": [
+          {
+            "kind": "resource.storage_system",
+            "slot": "system-a",
+            "anchor_basis": "operator_slot",
+            "home": "asset-a"
+          },
+          {
+            "kind": "resource.battery",
+            "slot": "battery-a",
+            "anchor_basis": "operator_slot",
+            "home": "asset-b"
+          }
+        ],
+        "outcome": "stated",
+        "reason": null
+      },
+      {
+        "id": "equal_label_in_an_asset_not_named",
+        "statement": {
+          "definition": "storage.relation.system_battery",
+          "basis_class": "configuration",
+          "origin": "operator",
+          "native_scope": null,
+          "evidence": [
+            "operator_configuration:explicit_system_battery_statement"
+          ],
+          "withdrawn": false,
+          "publisher": "asset-a",
+          "from": {
+            "kind": "resource.storage_system",
+            "slot": "system-a",
+            "home": "asset-a"
+          },
+          "to": {
+            "kind": "resource.battery",
+            "slot": "battery-a",
+            "home": "asset-a"
+          }
+        },
+        "resources": [
+          {
+            "kind": "resource.storage_system",
+            "slot": "system-a",
+            "anchor_basis": "operator_slot",
+            "home": "asset-a"
+          },
+          {
+            "kind": "resource.battery",
+            "slot": "battery-a",
+            "anchor_basis": "operator_slot",
+            "home": "asset-b"
+          }
+        ],
+        "outcome": "unknown_not_absent",
+        "reason": "endpoint_absent"
+      },
+      {
+        "id": "system_from_a_foreign_source",
+        "statement": {
+          "definition": "storage.relation.system_battery",
+          "basis_class": "configuration",
+          "origin": "operator",
+          "native_scope": null,
+          "evidence": [
+            "operator_configuration:explicit_system_battery_statement"
+          ],
+          "withdrawn": false,
+          "publisher": "asset-a",
+          "from": {
+            "kind": "resource.storage_system",
+            "slot": "system-a",
+            "home": "asset-b"
+          },
+          "to": {
+            "kind": "resource.battery",
+            "slot": "battery-a",
+            "home": "asset-a"
+          }
+        },
+        "resources": [
+          {
+            "kind": "resource.storage_system",
+            "slot": "system-a",
+            "anchor_basis": "operator_slot",
+            "home": "asset-b"
+          },
+          {
+            "kind": "resource.battery",
+            "slot": "battery-a",
+            "anchor_basis": "operator_slot",
+            "home": "asset-a"
+          }
+        ],
+        "outcome": "unknown_not_absent",
+        "reason": "system_homed_in_another_asset"
+      },
+      {
+        "id": "two_batteries_with_one_label",
+        "statement": {
+          "definition": "storage.relation.system_battery",
+          "basis_class": "configuration",
+          "origin": "operator",
+          "native_scope": null,
+          "evidence": [
+            "operator_configuration:explicit_system_battery_statement"
+          ],
+          "withdrawn": false,
+          "publisher": "asset-a",
+          "from": {
+            "kind": "resource.storage_system",
+            "slot": "system-a",
+            "home": "asset-a"
+          },
+          "to": {
+            "kind": "resource.battery",
+            "slot": "battery-a",
+            "home": "asset-a"
+          }
+        },
+        "resources": [
+          {
+            "kind": "resource.storage_system",
+            "slot": "system-a",
+            "anchor_basis": "operator_slot",
+            "home": "asset-a"
+          },
+          {
+            "kind": "resource.battery",
+            "slot": "battery-a",
+            "anchor_basis": "operator_slot",
+            "home": "asset-a"
+          },
+          {
+            "kind": "resource.battery",
+            "slot": "battery-a",
+            "anchor_basis": "operator_slot",
+            "home": "asset-a"
+          }
+        ],
+        "outcome": "unknown_not_absent",
+        "reason": "ambiguous_identity"
+      },
+      {
+        "id": "battery_not_declared",
+        "statement": {
+          "definition": "storage.relation.system_battery",
+          "basis_class": "configuration",
+          "origin": "operator",
+          "native_scope": null,
+          "evidence": [
+            "operator_configuration:explicit_system_battery_statement"
+          ],
+          "withdrawn": false,
+          "publisher": "asset-a",
+          "from": {
+            "kind": "resource.storage_system",
+            "slot": "system-a",
+            "home": "asset-a"
+          },
+          "to": {
+            "kind": "resource.battery",
+            "slot": "battery-a",
+            "home": "asset-a"
+          }
+        },
+        "resources": [
+          {
+            "kind": "resource.storage_system",
+            "slot": "system-a",
+            "anchor_basis": "operator_slot",
+            "home": "asset-a"
+          }
+        ],
+        "outcome": "unknown_not_absent",
+        "reason": "endpoint_absent"
+      },
+      {
+        "id": "system_not_declared",
+        "statement": {
+          "definition": "storage.relation.system_battery",
+          "basis_class": "configuration",
+          "origin": "operator",
+          "native_scope": null,
+          "evidence": [
+            "operator_configuration:explicit_system_battery_statement"
+          ],
+          "withdrawn": false,
+          "publisher": "asset-a",
+          "from": {
+            "kind": "resource.storage_system",
+            "slot": "system-a",
+            "home": "asset-a"
+          },
+          "to": {
+            "kind": "resource.battery",
+            "slot": "battery-a",
+            "home": "asset-a"
+          }
+        },
+        "resources": [
+          {
+            "kind": "resource.battery",
+            "slot": "battery-a",
+            "anchor_basis": "operator_slot",
+            "home": "asset-a"
+          }
+        ],
+        "outcome": "unknown_not_absent",
+        "reason": "endpoint_absent"
+      },
+      {
+        "id": "battery_named_by_a_native_position",
+        "statement": {
+          "definition": "storage.relation.system_battery",
+          "basis_class": "configuration",
+          "origin": "operator",
+          "native_scope": null,
+          "evidence": [
+            "operator_configuration:explicit_system_battery_statement"
+          ],
+          "withdrawn": false,
+          "publisher": "asset-a",
+          "from": {
+            "kind": "resource.storage_system",
+            "slot": "system-a",
+            "home": "asset-a"
+          },
+          "to": {
+            "kind": "resource.battery",
+            "slot": "battery-a",
+            "home": "asset-a"
+          }
+        },
+        "resources": [
+          {
+            "kind": "resource.storage_system",
+            "slot": "system-a",
+            "anchor_basis": "operator_slot",
+            "home": "asset-a"
+          },
+          {
+            "kind": "resource.battery",
+            "slot": "battery-a",
+            "anchor_basis": "native_slot",
+            "home": "asset-a"
+          }
+        ],
+        "outcome": "unknown_not_absent",
+        "reason": "identity_not_supported"
+      },
+      {
+        "id": "pack_in_place_of_the_battery",
+        "statement": {
+          "definition": "storage.relation.system_battery",
+          "basis_class": "configuration",
+          "origin": "operator",
+          "native_scope": null,
+          "evidence": [
+            "operator_configuration:explicit_system_battery_statement"
+          ],
+          "withdrawn": false,
+          "publisher": "asset-a",
+          "from": {
+            "kind": "resource.storage_system",
+            "slot": "system-a",
+            "home": "asset-a"
+          },
+          "to": {
+            "kind": "resource.battery_pack",
+            "slot": "pack-a",
+            "home": "asset-a"
+          }
+        },
+        "resources": [
+          {
+            "kind": "resource.storage_system",
+            "slot": "system-a",
+            "anchor_basis": "operator_slot",
+            "home": "asset-a"
+          },
+          {
+            "kind": "resource.battery_pack",
+            "slot": "pack-a",
+            "anchor_basis": "operator_slot",
+            "home": "asset-a"
+          }
+        ],
+        "outcome": "unknown_not_absent",
+        "reason": "endpoint_kind_mismatch"
+      },
+      {
+        "id": "parent_anchor_alone",
+        "statement": {
+          "definition": "storage.relation.system_battery",
+          "basis_class": "configuration",
+          "origin": "operator",
+          "native_scope": null,
+          "evidence": [
+            "anchor_parent:system-a"
+          ],
+          "withdrawn": false,
+          "publisher": "asset-a",
+          "from": {
+            "kind": "resource.storage_system",
+            "slot": "system-a",
+            "home": "asset-a"
+          },
+          "to": {
+            "kind": "resource.battery",
+            "slot": "battery-a",
+            "home": "asset-a"
+          }
+        },
+        "resources": [
+          {
+            "kind": "resource.storage_system",
+            "slot": "system-a",
+            "anchor_basis": "operator_slot",
+            "home": "asset-a"
+          },
+          {
+            "kind": "resource.battery",
+            "slot": "battery-a",
+            "anchor_basis": "operator_slot",
+            "home": "asset-a"
+          }
+        ],
+        "outcome": "unknown_not_absent",
+        "reason": "evidence_is_not_an_operator_statement"
+      },
+      {
+        "id": "equal_bus_and_count",
+        "statement": {
+          "definition": "storage.relation.system_battery",
+          "basis_class": "configuration",
+          "origin": "operator",
+          "native_scope": null,
+          "evidence": [
+            "native_contract:one_bus",
+            "native_contract:reported_count"
+          ],
+          "withdrawn": false,
+          "publisher": "asset-a",
+          "from": {
+            "kind": "resource.storage_system",
+            "slot": "system-a",
+            "home": "asset-a"
+          },
+          "to": {
+            "kind": "resource.battery",
+            "slot": "battery-a",
+            "home": "asset-a"
+          }
+        },
+        "resources": [
+          {
+            "kind": "resource.storage_system",
+            "slot": "system-a",
+            "anchor_basis": "operator_slot",
+            "home": "asset-a"
+          },
+          {
+            "kind": "resource.battery",
+            "slot": "battery-a",
+            "anchor_basis": "operator_slot",
+            "home": "asset-a"
+          }
+        ],
+        "outcome": "unknown_not_absent",
+        "reason": "evidence_is_not_an_operator_statement"
+      },
+      {
+        "id": "withdrawn_statement",
+        "statement": {
+          "definition": "storage.relation.system_battery",
+          "basis_class": "configuration",
+          "origin": "operator",
+          "native_scope": null,
+          "evidence": [
+            "operator_configuration:explicit_system_battery_statement"
+          ],
+          "withdrawn": true,
+          "publisher": "asset-a",
+          "from": {
+            "kind": "resource.storage_system",
+            "slot": "system-a",
+            "home": "asset-a"
+          },
+          "to": {
+            "kind": "resource.battery",
+            "slot": "battery-a",
+            "home": "asset-a"
+          }
+        },
+        "resources": [
+          {
+            "kind": "resource.storage_system",
+            "slot": "system-a",
+            "anchor_basis": "operator_slot",
+            "home": "asset-a"
+          },
+          {
+            "kind": "resource.battery",
+            "slot": "battery-a",
+            "anchor_basis": "operator_slot",
+            "home": "asset-a"
+          }
+        ],
+        "outcome": "unknown_not_absent",
+        "reason": "statement_withdrawn"
+      },
+      {
+        "id": "system_membership_as_a_gate_rule",
+        "statement": {
+          "definition": "storage.relation.system_battery",
+          "basis_class": "gate_rule",
+          "origin": "native_observation",
+          "native_scope": "link:local",
+          "evidence": [
+            "operator_configuration:explicit_system_battery_statement"
+          ],
+          "withdrawn": false,
+          "publisher": "asset-a",
+          "from": {
+            "kind": "resource.storage_system",
+            "slot": "system-a",
+            "home": "asset-a"
+          },
+          "to": {
+            "kind": "resource.battery",
+            "slot": "battery-a",
+            "home": "asset-a"
+          }
+        },
+        "resources": [
+          {
+            "kind": "resource.storage_system",
+            "slot": "system-a",
+            "anchor_basis": "operator_slot",
+            "home": "asset-a"
+          },
+          {
+            "kind": "resource.battery",
+            "slot": "battery-a",
+            "anchor_basis": "operator_slot",
+            "home": "asset-a"
+          }
+        ],
+        "outcome": "unknown_not_absent",
+        "reason": "basis_class_not_admitted"
+      },
+      {
+        "id": "configuration_with_a_native_origin",
+        "statement": {
+          "definition": "storage.relation.system_battery",
+          "basis_class": "configuration",
+          "origin": "native_observation",
+          "native_scope": null,
+          "evidence": [
+            "operator_configuration:explicit_system_battery_statement"
+          ],
+          "withdrawn": false,
+          "publisher": "asset-a",
+          "from": {
+            "kind": "resource.storage_system",
+            "slot": "system-a",
+            "home": "asset-a"
+          },
+          "to": {
+            "kind": "resource.battery",
+            "slot": "battery-a",
+            "home": "asset-a"
+          }
+        },
+        "resources": [
+          {
+            "kind": "resource.storage_system",
+            "slot": "system-a",
+            "anchor_basis": "operator_slot",
+            "home": "asset-a"
+          },
+          {
+            "kind": "resource.battery",
+            "slot": "battery-a",
+            "anchor_basis": "operator_slot",
+            "home": "asset-a"
+          }
+        ],
+        "outcome": "unknown_not_absent",
+        "reason": "origin_disagrees_with_basis"
+      },
+      {
+        "id": "invented_relation",
+        "statement": {
+          "definition": "storage.relation.system_pack",
+          "basis_class": "configuration",
+          "origin": "operator",
+          "native_scope": null,
+          "evidence": [
+            "operator_configuration:explicit_system_battery_statement"
+          ],
+          "withdrawn": false,
+          "publisher": "asset-a",
+          "from": {
+            "kind": "resource.storage_system",
+            "slot": "system-a",
+            "home": "asset-a"
+          },
+          "to": {
+            "kind": "resource.battery_pack",
+            "slot": "pack-a",
+            "home": "asset-a"
+          }
+        },
+        "resources": [
+          {
+            "kind": "resource.storage_system",
+            "slot": "system-a",
+            "anchor_basis": "operator_slot",
+            "home": "asset-a"
+          },
+          {
+            "kind": "resource.battery_pack",
+            "slot": "pack-a",
+            "anchor_basis": "operator_slot",
+            "home": "asset-a"
+          }
+        ],
+        "outcome": "unknown_not_absent",
+        "reason": "relation_not_member"
+      },
+      {
+        "id": "pack_membership_by_the_operator",
+        "statement": {
+          "definition": "storage.relation.battery_pack",
+          "basis_class": "configuration",
+          "origin": "operator",
+          "native_scope": null,
+          "evidence": [
+            "operator_configuration:explicit_battery_pack_statement"
+          ],
+          "withdrawn": false,
+          "publisher": "asset-a",
+          "from": {
+            "kind": "resource.battery",
+            "slot": "battery-a",
+            "home": "asset-a"
+          },
+          "to": {
+            "kind": "resource.battery_pack",
+            "slot": "pack-a",
+            "home": "asset-a"
+          }
+        },
+        "resources": [
+          {
+            "kind": "resource.battery",
+            "slot": "battery-a",
+            "anchor_basis": "operator_slot",
+            "home": "asset-a"
+          },
+          {
+            "kind": "resource.battery_pack",
+            "slot": "pack-a",
+            "anchor_basis": "operator_slot",
+            "home": "asset-a"
+          }
+        ],
+        "outcome": "unknown_not_absent",
+        "reason": "basis_class_not_admitted"
+      },
+      {
+        "id": "pack_membership_as_a_native_observation",
+        "statement": {
+          "definition": "storage.relation.battery_pack",
+          "basis_class": "native_observation",
+          "origin": "native_observation",
+          "native_scope": "link:local",
+          "evidence": [
+            "native_contract:reported_structure"
+          ],
+          "withdrawn": false,
+          "publisher": "asset-a",
+          "from": {
+            "kind": "resource.battery",
+            "slot": "battery-a",
+            "home": "asset-a"
+          },
+          "to": {
+            "kind": "resource.battery_pack",
+            "slot": "pack-a",
+            "home": "asset-a"
+          }
+        },
+        "resources": [
+          {
+            "kind": "resource.battery",
+            "slot": "battery-a",
+            "anchor_basis": "operator_slot",
+            "home": "asset-a"
+          },
+          {
+            "kind": "resource.battery_pack",
+            "slot": "pack-a",
+            "anchor_basis": "operator_slot",
+            "home": "asset-a"
+          }
+        ],
+        "outcome": "unknown_not_absent",
+        "reason": "basis_class_not_admitted"
+      },
+      {
+        "id": "packs_of_local_pcs_slots",
+        "statement": {
+          "definition": "storage.relation.battery_pack",
+          "basis_class": "gate_rule",
+          "origin": "native_observation",
+          "native_scope": "pcs_standard:local",
+          "evidence": [
+            "native_contract:reported_structure"
+          ],
+          "withdrawn": false,
+          "publisher": "asset-a",
+          "from": {
+            "kind": "resource.battery",
+            "slot": "battery-a",
+            "home": "asset-a"
+          },
+          "to": {
+            "kind": "resource.battery_pack",
+            "slot": "pack-a",
+            "home": "asset-a"
+          }
+        },
+        "resources": [
+          {
+            "kind": "resource.battery",
+            "slot": "battery-a",
+            "anchor_basis": "operator_slot",
+            "home": "asset-a"
+          },
+          {
+            "kind": "resource.battery_pack",
+            "slot": "pack-a",
+            "anchor_basis": "operator_slot",
+            "home": "asset-a"
+          }
+        ],
+        "outcome": "unknown_not_absent",
+        "reason": "slots_are_not_stated_to_be_one_battery"
+      },
+      {
+        "id": "packs_of_a_pcs_aggregate",
+        "statement": {
+          "definition": "storage.relation.battery_pack",
+          "basis_class": "gate_rule",
+          "origin": "native_observation",
+          "native_scope": "pcs_standard:aggregate",
+          "evidence": [
+            "native_contract:reported_structure"
+          ],
+          "withdrawn": false,
+          "publisher": "asset-a",
+          "from": {
+            "kind": "resource.battery",
+            "slot": "battery-a",
+            "home": "asset-a"
+          },
+          "to": {
+            "kind": "resource.battery_pack",
+            "slot": "pack-a",
+            "home": "asset-a"
+          }
+        },
+        "resources": [
+          {
+            "kind": "resource.battery",
+            "slot": "battery-a",
+            "anchor_basis": "operator_slot",
+            "home": "asset-a"
+          },
+          {
+            "kind": "resource.battery_pack",
+            "slot": "pack-a",
+            "anchor_basis": "operator_slot",
+            "home": "asset-a"
+          }
+        ],
+        "outcome": "unknown_not_absent",
+        "reason": "contributing_packs_are_not_named"
+      },
+      {
+        "id": "packs_of_link_module_sources",
+        "statement": {
+          "definition": "storage.relation.battery_pack",
+          "basis_class": "gate_rule",
+          "origin": "native_observation",
+          "native_scope": "link:local",
+          "evidence": [
+            "native_contract:reported_structure"
+          ],
+          "withdrawn": false,
+          "publisher": "asset-a",
+          "from": {
+            "kind": "resource.battery",
+            "slot": "battery-a",
+            "home": "asset-a"
+          },
+          "to": {
+            "kind": "resource.battery_pack",
+            "slot": "pack-a",
+            "home": "asset-a"
+          }
+        },
+        "resources": [
+          {
+            "kind": "resource.battery",
+            "slot": "battery-a",
+            "anchor_basis": "operator_slot",
+            "home": "asset-a"
+          },
+          {
+            "kind": "resource.battery_pack",
+            "slot": "pack-a",
+            "anchor_basis": "operator_slot",
+            "home": "asset-a"
+          }
+        ],
+        "outcome": "unknown_not_absent",
+        "reason": "stack_of_the_module_sources_is_not_identified"
+      },
+      {
+        "id": "packs_of_a_link_module_count",
+        "statement": {
+          "definition": "storage.relation.battery_pack",
+          "basis_class": "gate_rule",
+          "origin": "native_observation",
+          "native_scope": "link:aggregate",
+          "evidence": [
+            "native_contract:reported_structure"
+          ],
+          "withdrawn": false,
+          "publisher": "asset-a",
+          "from": {
+            "kind": "resource.battery",
+            "slot": "battery-a",
+            "home": "asset-a"
+          },
+          "to": {
+            "kind": "resource.battery_pack",
+            "slot": "pack-a",
+            "home": "asset-a"
+          }
+        },
+        "resources": [
+          {
+            "kind": "resource.battery",
+            "slot": "battery-a",
+            "anchor_basis": "operator_slot",
+            "home": "asset-a"
+          },
+          {
+            "kind": "resource.battery_pack",
+            "slot": "pack-a",
+            "anchor_basis": "operator_slot",
+            "home": "asset-a"
+          }
+        ],
+        "outcome": "unknown_not_absent",
+        "reason": "aggregated_sources_are_not_named"
+      },
+      {
+        "id": "rule_of_the_rs485_battery",
+        "statement": {
+          "definition": "storage.relation.battery_pack",
+          "basis_class": "gate_rule",
+          "origin": "native_observation",
+          "native_scope": "rs485:whole_profile",
+          "evidence": [
+            "native_contract:reported_structure"
+          ],
+          "withdrawn": false,
+          "publisher": "asset-a",
+          "from": {
+            "kind": "resource.battery",
+            "slot": "battery-a",
+            "home": "asset-a"
+          },
+          "to": {
+            "kind": "resource.battery_pack",
+            "slot": "pack-a",
+            "home": "asset-a"
+          }
+        },
+        "resources": [
+          {
+            "kind": "resource.battery",
+            "slot": "battery-a",
+            "anchor_basis": "operator_slot",
+            "home": "asset-a"
+          },
+          {
+            "kind": "resource.battery_pack",
+            "slot": "pack-a",
+            "anchor_basis": "operator_slot",
+            "home": "asset-a"
+          }
+        ],
+        "outcome": "unknown_not_absent",
+        "reason": "native_scope_not_of_this_contract"
+      }
+    ]
+  },
   "lifecycle": {
     "required_observation_evidence": [
       "observation_id",

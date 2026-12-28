@@ -24,6 +24,11 @@ const (
 	IdentityZone      IdentityKind = "thermal-system"
 	IdentitySystem    IdentityKind = "vrf-system"
 	IdentityCircuit   IdentityKind = "refrigerant-circuit"
+
+	// The storage system and battery that the operator declares. The key of
+	// IdentityBattery names the pack an instance reports.
+	IdentityStorageSystem  IdentityKind = "storage-system"
+	IdentityStorageBattery IdentityKind = "storage-battery"
 )
 
 var identityPart = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:@-]*$`)

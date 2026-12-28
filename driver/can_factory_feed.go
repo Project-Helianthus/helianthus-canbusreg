@@ -48,6 +48,8 @@ const (
 // Malformed records never reach this path. No frame carries an accuracy; a certification
 // reference is staged only when the held identity matches an entry.
 func (i *instance) publishReceived(ctx context.Context, session semdriver.Session, evidence canbusreg.Evidence) {
+	i.publishing.Lock()
+	defer i.publishing.Unlock()
 	if session == nil || session.Publisher() == nil || i.withdrawn() {
 		return
 	}
@@ -61,6 +63,12 @@ func (i *instance) publishReceived(ctx context.Context, session semdriver.Sessio
 	unstated := i.publishedOf(bms.Unstated(i.template(evidence).CandidateID, evals))
 	unstated = append(unstated, i.publishedOf(unplaced)...)
 	if len(facts) == 0 && len(unstated) == 0 && !i.greeStructureReady() {
+		// A record can give native values only, such as a PCS gauge frame, or
+		// values without a scope. It admits the instance's declaration as any
+		// other record does.
+		if givesNativeValue(evals) || i.givesUnscopedValue(evidence) {
+			i.publishOwners(ctx, session)
+		}
 		return
 	}
 	project := i.config.Options.Profile == ProfileLINK || i.config.Options.Profile == ProfilePCS
@@ -138,6 +146,27 @@ func (i *instance) boundEvaluations(evidence canbusreg.Evidence) (map[string]row
 	default:
 		return i.profileFacts(evidence)
 	}
+}
+
+// givesNativeValue reports whether a row of the frame has a good native value.
+func givesNativeValue(evals map[string]roweval.Evaluation) bool {
+	for _, ev := range evals {
+		if ev.Native != nil && nativeValidity(ev.Native, ev.Native.Value != nil) == "good" {
+			return true
+		}
+	}
+	return false
+}
+
+// givesUnscopedValue reports whether the common projection without a selection
+// decodes values from the record. Its scope is unknown, so no row evaluates them.
+// The projection rejects a record of another interface than the opened one.
+func (i *instance) givesUnscopedValue(evidence canbusreg.Evidence) bool {
+	i.mu.Lock()
+	bound := i.bound
+	i.mu.Unlock()
+	return evidence.Interface == bound && i.config.Options.Profile == ProfileCommon && i.commonScope() == "" &&
+		bms.CommonFrameDisposition(evidence.Frame) == ""
 }
 
 func orderedFacts(evals map[string]roweval.Evaluation) []semreg.FactCandidate {
@@ -389,6 +418,7 @@ func (i *instance) stage(ctx context.Context, session semdriver.Session, evidenc
 			facts = append(facts, sample.Candidate)
 		}
 		if len(facts) == 0 && len(unstated) == 0 {
+			i.publishOwners(ctx, session)
 			return nil
 		}
 		sort.Slice(facts, func(a, b int) bool { return facts[a].CandidateID < facts[b].CandidateID })
@@ -411,7 +441,7 @@ func (i *instance) stage(ctx context.Context, session semdriver.Session, evidenc
 	if batch.BatchDigest, err = batch.ComputedDigest(); err != nil {
 		return nil
 	}
-	if !commitPublication(ctx, session, batch, samples) {
+	if !i.commitOwners(ctx, session, batch, samples) && !commitPublication(ctx, session, batch, samples) {
 		if len(unstated) != 0 && len(facts) != 0 {
 			return i.stage(ctx, session, evidence, facts, nil, samples)
 		}
@@ -592,8 +622,8 @@ func (i *instance) publicationBatch(evidence canbusreg.Evidence, facts []semreg.
 	return batch, nil
 }
 
-// publicationSource declares the instance's native source at the receipt
-// time of its first committed batch.
+// publicationSource declares the instance's native source at the time of its
+// first committed batch.
 func publicationSource(key string, profile Profile, source semreg.SourceID, epoch semreg.SourceEpochID, started semreg.TimePoint) semreg.SourceDescriptor {
 	return semreg.SourceDescriptor{
 		SourceID: source, SourceEpochID: epoch,

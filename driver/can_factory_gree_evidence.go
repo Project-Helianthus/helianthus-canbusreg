@@ -139,6 +139,56 @@ func compareGreeReceipt(a, b greeTouch) int {
 	return cmp.Or(cmp.Compare(a.evidence.Monotonic, b.evidence.Monotonic), cmp.Compare(a.evidence.Sequence, b.evidence.Sequence))
 }
 
+// replayTouches returns one anchor's retained points in the order in which they
+// gave their state. Learning the class replays every family under one candidate,
+// so the point that remains has to be the one that a known class would have
+// left: the later observation, or an earlier one that a still later non-halt flag
+// or power bit evaluated again. Such a point follows that flag or bit.
+func (h *greeHold) replayTouches(anchor string) []greeTouch {
+	ordered := greeTouchesFor(h.seen, anchor)
+	replay := slices.Clone(ordered)
+	for _, item := range ordered {
+		if item.former {
+			continue
+		}
+		for _, again := range h.evaluatedAgain(item) {
+			if compareGreeReceipt(again, item) >= 0 {
+				continue
+			}
+			replay = slices.DeleteFunc(replay, func(other greeTouch) bool { return other.key == again.key })
+			after := slices.IndexFunc(replay, func(other greeTouch) bool { return other.key == item.key }) + 1
+			replay = slices.Insert(replay, after, again)
+		}
+	}
+	return replay
+}
+
+// evaluatedAgain returns the retained points whose state the given non-halt flag
+// or indoor power bit completes.
+func (h *greeHold) evaluatedAgain(item greeTouch) []greeTouch {
+	key, row := item.point.Key, item.point.Row
+	switch {
+	case key.Type == 0x1e:
+		return h.includeRetainedFaults([]greeTouch{item})[1:]
+	case key.Type == 0x1f && row.Kind == canbusreg.GreeVRFDictionaryBit && row.Coordinate == 0:
+		if mode, ok := retainedMode(h.seen, item.anchor, key.Family); ok {
+			return []greeTouch{mode}
+		}
+	}
+	return nil
+}
+
+// retainedMode is the retained indoor mode of one anchor and family.
+func retainedMode(seen map[string]greeTouch, anchor string, family canbusreg.GreeVRFIdentifierFamily) (greeTouch, bool) {
+	for _, item := range seen {
+		point := item.point
+		if item.anchor == anchor && point.Key.Family == family && point.Key.Type == 0x21 && point.Row.Coordinate == 0 && point.Row.Kind == canbusreg.GreeVRFDictionaryByte && point.Present {
+			return item, true
+		}
+	}
+	return greeTouch{}, false
+}
+
 func (h *greeHold) managedPoints(items []greeTouch, class canbusreg.GreeVRFDeviceClass) []typedPointNote {
 	notes := make([]typedPointNote, 0, len(items))
 	for _, item := range items {

@@ -199,7 +199,7 @@ func (i *instance) retainGree(evidence canbusreg.Evidence) {
 		previous := h.classes[anchor]
 		h.replaceDevice(anchor, identity.Identifier)
 		if changed || previous != class {
-			managed = greeTouchesFor(h.seen, anchor)
+			managed = h.replayTouches(anchor)
 		}
 		if class == 0 {
 			delete(h.classes, anchor)
@@ -235,8 +235,6 @@ func (h *greeHold) noteFragment(anchor string, evidence canbusreg.Evidence, imag
 }
 
 // greeTouchesFor returns one anchor's retained points, oldest receipt first.
-// Learning the class replays every family under one candidate, so the later
-// observation has to be the one that remains.
 func greeTouchesFor(seen map[string]greeTouch, anchor string) []greeTouch {
 	fresh := make([]greeTouch, 0, len(seen))
 	for _, item := range seen {
@@ -294,16 +292,7 @@ func (h *greeHold) includeRetainedMode(anchor string, family canbusreg.GreeVRFId
 	if !greeFragmentCovers(evidence, power, true) {
 		return fresh
 	}
-	var mode greeTouch
-	found := false
-	for _, item := range h.seen {
-		point := item.point
-		if item.anchor != anchor || point.Key.Family != family || point.Key.Type != 0x21 || point.Row.Coordinate != 0 || point.Row.Kind != canbusreg.GreeVRFDictionaryByte || !point.Present {
-			continue
-		}
-		mode, found = item, true
-		break
-	}
+	mode, found := retainedMode(h.seen, anchor, family)
 	if !found {
 		return fresh
 	}

@@ -772,14 +772,39 @@ func TestGreeValueThatNoLongerHoldsIsWithdrawn(t *testing.T) {
 	}
 }
 
-// TestGreeReplayKeepsNoCapacityThatALaterZeroEnded: the class arrives after a
-// running capacity of one family and a later zero of the other.
-func TestGreeReplayKeepsNoCapacityThatALaterZeroEnded(t *testing.T) {
+// TestGreeReplayGivesWhatAKnownClassGives: the class arrives after the records.
+// A running capacity of one family and a later zero of the other give no fact.
+// The power bit of one family gives the earlier mode of that family a state,
+// although the other family has observed the mode since without a power bit of
+// its own.
+func TestGreeReplayGivesWhatAKnownClassGives(t *testing.T) {
 	site := openQualitySite(t, hostInstance("one", "can0", qualityGree))
 	site.feed(t, site.input(t, "can0"),
 		extReplayFrame(greeAddressedID(8, 0x31), 0x85, 100, 0), extReplayFrame(greeDataID(8, 0x31), 0x85, 0, 0), greeClass(8, 0x30, 0x60))
 	if graph := site.graph(t); len(graph) != 0 {
 		t.Errorf("facts %v from a zero capacity", graph)
+	}
+
+	const mode = "can/one/gree-equipment/terminal thermal.mode.terminal_unit"
+	class := greeClass(32, 0x40, 0x60)
+	cool, heat := extReplayFrame(greeAddressedID(32, 0x21), 0, 1), extReplayFrame(greeDataID(32, 0x21), 0, 4)
+	power := extReplayFrame(greeAddressedID(32, 0x1f), 0, 1)
+	for name, frames := range map[string][]replay.Frame{
+		"class first": {class, cool, heat, power},
+		"class last":  {cool, heat, power, class},
+	} {
+		site := openQualitySite(t, hostInstance("one", "can0", qualityGree))
+		input := site.input(t, "can0")
+		for _, frame := range frames {
+			site.clock.elapsed.Add(int64(time.Millisecond))
+			site.feed(t, input, frame)
+		}
+		one, ok := site.graph(t)[mode]
+		if !ok {
+			t.Errorf("%s: the records give no mode", name)
+		} else if got := one.fact.Value.Symbol.Token; got != "thermal.mode.terminal_unit.cool" {
+			t.Errorf("%s: mode %q, want cool", name, got)
+		}
 	}
 }
 
@@ -788,7 +813,8 @@ func TestGreeReplayKeepsNoCapacityThatALaterZeroEnded(t *testing.T) {
 // state from a fault bit that the other family has since observed again, and it
 // does not give a later fault the receipt of an earlier observation, which can be
 // older than the cache age of 2 s. Each state is in current output and cites the
-// record with the given index.
+// record with the given index. The records give the same state whether the class
+// arrives before, between or after them.
 func TestGreeSupersededFaultStaysWithdrawn(t *testing.T) {
 	const fault = "can/one/gree-equipment/module thermal.status.heat_generator_fault"
 	addressed := func(span ...byte) replay.Frame { return extReplayFrame(greeAddressedID(8, 0x1e), span...) }
@@ -828,24 +854,33 @@ func TestGreeSupersededFaultStaysWithdrawn(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			site := openQualitySite(t, hostInstance("one", "can0", qualityGree))
-			input := site.input(t, "can0")
-			site.feed(t, input, greeClass(8, 0x30, 0x60))
-			for n, step := range tc.steps {
-				site.clock.elapsed.Add(int64(tc.wait))
-				site.feed(t, input, step.frame)
-				got := ""
-				if one, ok := site.graph(t)[fault]; ok {
-					got = one.fact.Value.Symbol.Token
-					if !one.eligible() {
-						t.Errorf("record %d: the fault %q is not in current output", n, got)
+			// The class arrives after the first known records.
+			for known := range len(tc.steps) + 1 {
+				site := openQualitySite(t, hostInstance("one", "can0", qualityGree))
+				input := site.input(t, "can0")
+				for n := range len(tc.steps) + 1 {
+					if n == known {
+						site.feed(t, input, greeClass(8, 0x30, 0x60))
 					}
-					if cited := tc.steps[step.cites].frame; !slices.Contains(one.fact.Evidence, frameEvidence(rawRecord(cited))) {
-						t.Errorf("record %d: evidence %+v leaves out record %d", n, one.fact.Evidence, step.cites)
+					if n > 0 && n >= known {
+						step, got := tc.steps[n-1], ""
+						if one, ok := site.graph(t)[fault]; ok {
+							got = one.fact.Value.Symbol.Token
+							if !one.eligible() {
+								t.Errorf("class after %d, record %d: the fault %q is not in current output", known, n-1, got)
+							}
+							if cited := tc.steps[step.cites].frame; !slices.Contains(one.fact.Evidence, frameEvidence(rawRecord(cited))) {
+								t.Errorf("class after %d, record %d: evidence %+v leaves out record %d", known, n-1, one.fact.Evidence, step.cites)
+							}
+						}
+						if got != step.want {
+							t.Fatalf("class after %d, record %d gives the fault %q, want %q", known, n-1, got, step.want)
+						}
 					}
-				}
-				if got != step.want {
-					t.Fatalf("record %d gives the fault %q, want %q", n, got, step.want)
+					if n < len(tc.steps) {
+						site.clock.elapsed.Add(int64(tc.wait))
+						site.feed(t, input, tc.steps[n].frame)
+					}
 				}
 			}
 		})

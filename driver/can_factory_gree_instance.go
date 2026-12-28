@@ -66,11 +66,19 @@ type greePlace struct {
 	point  gree.Coordinate
 }
 
+func greePlaceOf(item greeTouch) greePlace {
+	row := item.point.Row
+	return greePlace{item.anchor, gree.Coordinate{Type: row.Type, Start: row.Coordinate, Kind: row.Kind}}
+}
+
 // greeHold.places is the place of every candidate evaluated and not since
 // withdrawn. unstated are those that the latest evaluation left without a value.
 // devices is the last complete device identifier that the data family reported for
 // each anchor. raised is the last non-halt flag of each overall fault that gave a
 // fault with its own receipt, and window is the time for which a value is fresh.
+// stated is the key in seen of the observation that each place was last evaluated
+// from, chosen when its record arrived, whether or not the class was known. The
+// flags change later, so that choice cannot be made again from what is retained.
 //
 // classes give the read facts. targets are the classes for the setting path: that
 // of the last complete device identifier in either family, and none where it has
@@ -93,6 +101,7 @@ type greeHold struct {
 	unstated []semreg.CandidateID
 	devices  map[string]uint16
 	raised   map[string]greeTouch
+	stated   map[greePlace]string
 	window   time.Duration
 	due      map[semreg.CandidateID]bool
 
@@ -117,6 +126,7 @@ func greeHoldOf(i *instance) *greeHold {
 		places:     map[semreg.CandidateID]greePlace{},
 		devices:    map[string]uint16{},
 		raised:     map[string]greeTouch{},
+		stated:     map[greePlace]string{},
 		window:     i.config.Options.CacheAge,
 		due:        map[semreg.CandidateID]bool{},
 		identities: map[greeIdentityScope]*canbusreg.GreeVRFDeviceIdentity{},
@@ -205,6 +215,11 @@ func (i *instance) retainGree(evidence canbusreg.Evidence) {
 	case 0x1e:
 		fresh = h.includeRetainedFaults(fresh)
 	}
+	for _, item := range fresh {
+		if !item.former {
+			h.stated[greePlaceOf(item)] = item.key
+		}
+	}
 	managed := fresh
 	if identity, changed := h.observeIdentity(image, evidence); identity != nil {
 		class := identity.Class
@@ -223,7 +238,7 @@ func (i *instance) retainGree(evidence canbusreg.Evidence) {
 			class = previous
 		}
 		if changed || previous != class {
-			managed = h.replayTouches(anchor)
+			managed = greeTouchesFor(h.seen, anchor)
 		}
 		if class == 0 {
 			delete(h.classes, anchor)
@@ -436,6 +451,7 @@ func (i *instance) greeEvaluations() (map[string]roweval.Evaluation, error) {
 	touched := append([]greeTouch(nil), h.touched...)
 	bridge := h.bridge
 	classes := maps.Clone(h.classes)
+	stated := maps.Clone(h.stated)
 	h.mu.Unlock()
 	out := map[string]roweval.Evaluation{}
 	if bridge == "" {
@@ -445,24 +461,20 @@ func (i *instance) greeEvaluations() (map[string]roweval.Evaluation, error) {
 	for _, item := range touched {
 		anchor, ok := i.anchorOf(item.point.Key.Unit)
 		row, bound := greeReadBinding(item.point)
-		if !ok || !bound || item.former {
+		place := greePlaceOf(item)
+		// Another observation of this point, in the other family, does not hold.
+		if !ok || !bound || item.former || stated[place] != item.key {
 			continue
 		}
-		place := greePlace{anchor, row.Point}
 		observed[place] = true
-		// The touched points are in the order of their receipt. An earlier
-		// observation of this point, in the other family, no longer holds.
-		h.mu.Lock()
-		maps.DeleteFunc(out, func(id string, _ roweval.Evaluation) bool { return h.places[semreg.CandidateID(id)] == place })
-		h.mu.Unlock()
 		i.evaluateGreePoint(out, item, row, anchor, classes[anchor], bridge)
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	held := map[greePlace]bool{}
 	for _, item := range h.seen {
-		if row := item.point.Row; !item.former {
-			held[greePlace{item.anchor, gree.Coordinate{Type: row.Type, Start: row.Coordinate, Kind: row.Kind}}] = true
+		if !item.former {
+			held[greePlaceOf(item)] = true
 		}
 	}
 	h.unstated = nil

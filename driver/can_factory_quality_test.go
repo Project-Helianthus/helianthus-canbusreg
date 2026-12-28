@@ -778,7 +778,10 @@ func TestGreeValueThatNoLongerHoldsIsWithdrawn(t *testing.T) {
 // A running capacity of one family and a later zero of the other give no fact.
 // The power bit of one family gives the earlier mode of that family a state,
 // although the other family has observed the mode since without a power bit of
-// its own.
+// its own. Two modules report their fault bit and its non-halt flag in both
+// families: after each record the facts of a class that arrives before, between or
+// after the records have the value, receipt, evidence, origin, quality and
+// eligibility of a class known from the start.
 func TestGreeReplayGivesWhatAKnownClassGives(t *testing.T) {
 	site := openQualitySite(t, hostInstance("one", "can0", qualityGree))
 	site.feed(t, site.input(t, "can0"),
@@ -806,6 +809,80 @@ func TestGreeReplayGivesWhatAKnownClassGives(t *testing.T) {
 			t.Errorf("%s: the records give no mode", name)
 		} else if got := one.fact.Value.Symbol.Token; got != "thermal.mode.terminal_unit.cool" {
 			t.Errorf("%s: mode %q, want cool", name, got)
+		}
+	}
+
+	const (
+		field          = " thermal.status.heat_generator_fault"
+		module, other  = "can/one/gree-equipment/module" + field, "can/one/gree-equipment/other" + field
+		present, clear = "thermal.status.heat_generator_fault.present", "thermal.status.heat_generator_fault.clear"
+		soon, late     = time.Millisecond, 1200 * time.Millisecond
+	)
+	options := strings.Replace(qualityGree, `{"anchor":"module","unit":8}`, `{"anchor":"module","unit":8},{"anchor":"other","unit":9}`, 1)
+	data, addressed := greeDataID(8, 0x1e), greeAddressedID(8, 0x1e)
+	otherData, otherAddressed := greeDataID(9, 0x1e), greeAddressedID(9, 0x1e)
+	for _, tc := range []struct {
+		name    string
+		wait    time.Duration
+		records []replay.Frame
+		want    map[string]string
+	}{
+		{"set flag of one family, then clear flag of the other", soon, []replay.Frame{
+			extReplayFrame(data, 0x83, 0), extReplayFrame(addressed, 0x83, 0, 1), extReplayFrame(data, 0x8b, 1), extReplayFrame(addressed, 0x8b, 0),
+		}, map[string]string{module: clear}},
+		{"clear flag of one family, then set flag of the other", soon, []replay.Frame{
+			extReplayFrame(data, 0x83, 0), extReplayFrame(addressed, 0x83, 0, 1), extReplayFrame(addressed, 0x8b, 0), extReplayFrame(data, 0x8b, 1),
+		}, map[string]string{module: present}},
+		{"set and clear flags after the fault aged", late, []replay.Frame{
+			extReplayFrame(data, 0x83, 0), extReplayFrame(addressed, 0x83, 0, 1), extReplayFrame(data, 0, 0), extReplayFrame(data, 0x8b, 1), extReplayFrame(addressed, 0x8b, 0),
+		}, map[string]string{module: present}},
+		{"flag without a fault bit of its family", soon, []replay.Frame{
+			extReplayFrame(addressed, 0x83, 0, 1), extReplayFrame(data, 0x8b, 1), extReplayFrame(addressed, 0x8b, 0),
+		}, map[string]string{module: clear}},
+		{"two modules with the opposite order", soon, []replay.Frame{
+			extReplayFrame(data, 0x83, 0), extReplayFrame(otherData, 0x83, 0), extReplayFrame(addressed, 0x83, 0, 1), extReplayFrame(otherAddressed, 0x83, 0, 1),
+			extReplayFrame(data, 0x8b, 1), extReplayFrame(otherAddressed, 0x8b, 0), extReplayFrame(addressed, 0x8b, 0), extReplayFrame(otherData, 0x8b, 1),
+		}, map[string]string{module: clear, other: present}},
+	} {
+		var first []map[string]string // the facts after each record with a known class
+		for known := range len(tc.records) + 1 {
+			site := openQualitySite(t, hostInstance("one", "can0", options))
+			input := site.input(t, "can0")
+			for n := range len(tc.records) + 1 {
+				if n > 0 {
+					site.clock.elapsed.Add(int64(tc.wait))
+					site.feed(t, input, tc.records[n-1])
+				}
+				if n < known {
+					if graph := site.graph(t); len(graph) != 0 {
+						t.Errorf("%s: facts %v before the class", tc.name, graph)
+					}
+					continue
+				}
+				if n == known {
+					site.feed(t, input, greeClass(8, 0x30, 0x60), greeClass(9, 0x30, 0x60))
+				}
+				state, tokens := map[string]string{}, map[string]string{}
+				for name, one := range site.graph(t) {
+					// The identifiers name the session of the host, and the revision counts its commits.
+					raw, err := json.Marshal([]any{one.fact.Value, one.fact.Times, one.fact.Quality, one.fact.Evidence, one.fact.Origin.Kind, one.fact.Origin.Evidence})
+					if err != nil {
+						t.Fatal(err)
+					}
+					state[name] = fmt.Sprintf("%s eligible %t conflict %t source %s", raw, one.eligible(), one.conflict, one.source)
+					if one.eligible() {
+						tokens[name] = one.fact.Value.Symbol.Token
+					}
+				}
+				if known == 0 {
+					first = append(first, state)
+				} else if !maps.Equal(state, first[n]) {
+					t.Errorf("%s: class after %d, record %d gives\n%v\nwant the facts of a known class\n%v", tc.name, known, n, state, first[n])
+				}
+				if n == len(tc.records) && !maps.Equal(tokens, tc.want) {
+					t.Errorf("%s: class after %d gives %v, want %v", tc.name, known, tokens, tc.want)
+				}
+			}
 		}
 	}
 }

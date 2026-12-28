@@ -159,9 +159,13 @@ func givesNativeValue(evals map[string]roweval.Evaluation) bool {
 }
 
 // givesUnscopedValue reports whether the common projection without a selection
-// decodes values from the frame. Its scope is unknown, so no row evaluates them.
+// decodes values from the record. Its scope is unknown, so no row evaluates them.
+// The projection rejects a record of another interface than the opened one.
 func (i *instance) givesUnscopedValue(evidence canbusreg.Evidence) bool {
-	return i.config.Options.Profile == ProfileCommon && i.commonScope() == "" &&
+	i.mu.Lock()
+	bound := i.bound
+	i.mu.Unlock()
+	return evidence.Interface == bound && i.config.Options.Profile == ProfileCommon && i.commonScope() == "" &&
 		bms.CommonFrameDisposition(evidence.Frame) == ""
 }
 

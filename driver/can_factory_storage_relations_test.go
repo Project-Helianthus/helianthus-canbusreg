@@ -63,6 +63,7 @@ type storageInstance struct {
 	disabled     bool
 	unopened     bool
 	records      [][]byte
+	asset        semreg.AssetID
 }
 
 // storageSite is a host whose every open of an interface has its own recording.
@@ -113,6 +114,7 @@ func openStorageSiteWith(t *testing.T, ctx context.Context, stateDir string, wra
 		configs = append(configs, semhost.InstanceConfig{
 			Kind: driver.Kind, Instance: semdriver.InstanceKey(one.key), Enabled: !one.disabled,
 			Transport: json.RawMessage(`{"interface":"` + name + `"}`), Options: json.RawMessage(one.options),
+			AssetID: one.asset,
 		})
 	}
 	factory, err := driver.NewFactoryWithRecordedSource(origin, func(name string) (int, driver.RecordedReceive, func() error, error) {
@@ -159,26 +161,7 @@ func captureStorageGraph(t *testing.T, ctx context.Context, site storageSite, in
 	if err != nil {
 		t.Fatal(err)
 	}
-	cut, err := site.Tree().SemanticInput(semdriver.Filter{Assets: []semreg.AssetID{asset}}).Capture(ctx, semdriver.Filter{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	out := storageGraph{resources: map[string]semreg.Resource{}, facts: map[string]string{}}
-	for _, snapshot := range cut.Snapshots {
-		for _, resource := range snapshot.Resources {
-			out.resources[string(resource.ResourceID)] = resource
-		}
-		out.relations = append(out.relations, snapshot.Relations...)
-		out.absences = append(out.absences, snapshot.RelationAbsences...)
-		for _, envelope := range snapshot.Facts {
-			for _, candidate := range envelope.Candidates {
-				if len(candidate.Key.Dimensions) == 1 && candidate.Key.Dimensions[0].Value.Text != nil {
-					out.facts[string(candidate.Key.FactID)] = *candidate.Key.Dimensions[0].Value.Text
-				}
-			}
-		}
-	}
-	return out
+	return captureStorageAsset(t, ctx, site, asset)
 }
 
 // owners is "state revision" of each storage system and battery by identifier.

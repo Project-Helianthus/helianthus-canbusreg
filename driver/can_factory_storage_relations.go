@@ -76,6 +76,9 @@ type storageOwners struct {
 	absences           []semreg.RelationAbsence
 	withdrawals        []semreg.RelationKey
 	absenceWithdrawals []semreg.RelationAbsenceKey
+	// waiting is set while an owner that the options no longer state stays,
+	// because a native record names it.
+	waiting bool
 }
 
 func (o storageOwners) empty() bool {
@@ -135,12 +138,16 @@ func declaredOwners(key semdriver.InstanceKey, o Options) storageOwners {
 func ownerOrigin(key semdriver.InstanceKey, statement ...string) semreg.OriginRef {
 	sum := sha256.Sum256([]byte(strings.Join(statement, ownerEvidenceSeparator)))
 	return semreg.OriginRef{
-		OriginID: semreg.OriginID("origin.operator." + string(key)), Kind: semreg.OriginOperator,
+		OriginID: ownerOriginID(key), Kind: semreg.OriginOperator,
 		Evidence: []semreg.EvidenceRef{{
 			Owner: "driver.canbusreg", Kind: ownerEvidenceKind, Digest: semreg.Digest(fmt.Sprintf("sha256:%x", sum)),
 			Contract: ownerEvidenceContract, Access: semreg.EvidenceAccessPublic, Redaction: semreg.RedactionNone,
 		}},
 	}
+}
+
+func ownerOriginID(key semdriver.InstanceKey) semreg.OriginID {
+	return semreg.OriginID("origin.operator." + string(key))
 }
 
 // dueOwners is what this session still has to publish of the declaration. The
@@ -156,7 +163,7 @@ func (i *instance) dueOwners(ctx context.Context, session semdriver.Session) sto
 		return storageOwners{}
 	}
 	declared := declaredOwners(i.key, i.config.Options)
-	due := unstatedOwners(held, declared)
+	due := unstatedOwners(i.key, held, declared)
 	for _, resource := range declared.resources {
 		at := slices.IndexFunc(held.resources, func(old semreg.Resource) bool { return old.ResourceID == resource.ResourceID })
 		if at >= 0 {
@@ -180,11 +187,19 @@ func (i *instance) dueOwners(ctx context.Context, session semdriver.Session) sto
 // state, with every held relation and absence statement that names it: the host
 // keeps neither for a withdrawn resource. One that names only resources that
 // stay is left alone, because another publisher of the asset can have stated it.
-func unstatedOwners(held, declared storageOwners) storageOwners {
+// The host takes the withdrawal of a native record only from its own source, and
+// this driver states none. An owner that a native record names therefore waits
+// until that record has ended, and only this instance's own relation leaves it.
+func unstatedOwners(key semdriver.InstanceKey, held, declared storageOwners) storageOwners {
 	var due storageOwners
+	waiting := map[semreg.ResourceID]bool{}
 	for _, old := range held.resources {
 		stated := slices.ContainsFunc(declared.resources, func(one semreg.Resource) bool { return one.ResourceID == old.ResourceID })
-		if !stated && old.State == semreg.ResourceCurrent {
+		switch {
+		case stated || old.State != semreg.ResourceCurrent:
+		case held.nativelyNamed(old.ResourceID):
+			waiting[old.ResourceID], due.waiting = true, true
+		default:
 			old.State, old.Revision = semreg.ResourceWithdrawn, nextGreeRevision(old.Revision)
 			due.resources = append(due.resources, old)
 		}
@@ -193,7 +208,8 @@ func unstatedOwners(held, declared storageOwners) storageOwners {
 		return slices.ContainsFunc(due.resources, func(one semreg.Resource) bool { return one.ResourceID == id })
 	}
 	for _, old := range held.relations {
-		if withdrawn(old.From) || withdrawn(old.To) {
+		own := old.Origin.OriginID == ownerOriginID(key) && (waiting[old.From] || waiting[old.To])
+		if own || withdrawn(old.From) || withdrawn(old.To) {
 			due.withdrawals = append(due.withdrawals, relationKey(old))
 		}
 	}
@@ -206,9 +222,19 @@ func unstatedOwners(held, declared storageOwners) storageOwners {
 	return due
 }
 
+// nativelyNamed reports whether a relation or an absence statement with a native
+// basis names the resource.
+func (o storageOwners) nativelyNamed(id semreg.ResourceID) bool {
+	return slices.ContainsFunc(o.relations, func(one semreg.RelationInstance) bool {
+		return one.BasisClass != semreg.RelationConfiguration && (one.From == id || one.To == id)
+	}) || slices.ContainsFunc(o.absences, func(one semreg.RelationAbsence) bool {
+		return one.BasisClass != semreg.RelationConfiguration && one.Resource == id
+	})
+}
+
 // startOwnerWithdrawal withdraws, before the first record is received, what the
-// options no longer state. A withdrawal that the host refuses is sent again
-// beside the receive loop, because a silent interface has no record to send it
+// options no longer state. A withdrawal that the host refuses, or that waits for
+// a native record of another source to end, is sent again beside the receive loop, because a silent interface has no record to send it
 // with and a Gree record does not state owners. The result ends the attempts and
 // waits for the last one.
 func (i *instance) startOwnerWithdrawal(ctx context.Context, session semdriver.Session) (stop func()) {
@@ -248,8 +274,8 @@ func (i *instance) withdrawUnstatedOwners(ctx context.Context, session semdriver
 	if !ok {
 		return false
 	}
-	due := unstatedOwners(held, declaredOwners(i.key, i.config.Options))
-	return due.empty() || i.commitOwnersAlone(ctx, session, due)
+	due := unstatedOwners(i.key, held, declaredOwners(i.key, i.config.Options))
+	return (due.empty() || i.commitOwnersAlone(ctx, session, due)) && !due.waiting
 }
 
 // publishOwners publishes what is due of the declaration without an observation,

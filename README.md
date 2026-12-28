@@ -153,7 +153,10 @@ stops. When the operator changes or removes a label, the next start withdraws
 what the options no longer state, before the first record and also on a silent
 interface. A relation that another publisher states for the same system or
 battery stays as long as both of its resources stay. A statement that one of them
-has no such relation stays as long as that resource stays. If the host refuses that
+has no such relation stays as long as that resource stays. Only the source of a
+native relation or statement can withdraw it. A system or battery that one names
+stays until that record ends, and the relation from the system to the battery is
+withdrawn without that wait. If the host refuses a
 withdrawal, the driver sends it again until the host takes it, with or without
 records. If the host refuses the declaration, the values of the record are
 still published and the declaration is sent again with the next record.

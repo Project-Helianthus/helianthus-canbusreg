@@ -4,10 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/Project-Helianthus/helianthus-canbus"
+	"github.com/Project-Helianthus/helianthus-canbus/receiver"
+	semhost "github.com/Project-Helianthus/helianthus-semreg/semreg/host"
+	"github.com/Project-Helianthus/helianthus-semreg/semreg/runtime/life"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 
@@ -80,6 +85,86 @@ func TestUnscopedCommonRecordStatesTheDeclaration(t *testing.T) {
 	}
 }
 
+// handedReceiver gives each record that the test hands over. A handover returns
+// when the instance has processed the record before it.
+type handedReceiver struct {
+	identity canbus.InterfaceIdentity
+	records  chan receiver.Record
+}
+
+func (r handedReceiver) Identity() canbus.InterfaceIdentity { return r.identity }
+
+func (r handedReceiver) Receive(ctx context.Context) (receiver.Record, error) {
+	select {
+	case record := <-r.records:
+		return record, nil
+	case <-ctx.Done():
+		return receiver.Record{}, ctx.Err()
+	}
+}
+
+func (handedReceiver) Close() error { return nil }
+
+// TestUnscopedRecordOfAnotherInterfaceStatesNothing: the common projection
+// rejects a record that has the identity of another interface, so the record does
+// not publish the declaration. The same record of the opened interface does.
+func TestUnscopedRecordOfAnotherInterfaceStatesNothing(t *testing.T) {
+	const home, battery = "can/one/storage-system/@home", "can/one/storage-battery/@stack-a"
+	ctx, cancel := context.WithTimeout(context.Background(), storageTestLimit)
+	defer cancel()
+	identity := func(name string, index int) canbus.InterfaceIdentity {
+		id, err := canbus.NewInterfaceIdentity(name, index)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	opened := identity("can0", 1)
+	input := handedReceiver{opened, make(chan receiver.Record)}
+	factory, err := driver.NewFactoryWithSource(func(string) (receiver.Receiver, error) { return input, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	calendar := "UTC"
+	host, err := semhost.Open(ctx, semhost.Config{
+		InstallationKey: "installation.synthetic", BridgeID: "bridge.synthetic", StateDir: t.TempDir(),
+		Clock: projectClock{at: time.Now().Add(time.Second)}, Calendar: &calendar,
+		Instances: []semhost.InstanceConfig{{Kind: driver.Kind, Instance: "one", Enabled: true,
+			Transport: json.RawMessage(`{"interface":"can0"}`),
+			Options:   json.RawMessage(`{"profile":"growatt-bms-can-common","system":"home","battery":"stack-a"}`)}},
+	}, factory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = host.Close(context.Background()) })
+	if err := errors.Join(host.Start(ctx), host.WaitInitial(ctx)); err != nil {
+		t.Fatal(err)
+	}
+	sequence := uint64(0)
+	hand := func(from canbus.InterfaceIdentity, raw []byte) {
+		sequence++
+		select {
+		case input.records <- receiver.Record{Interface: from, Raw: raw, Sequence: sequence, Monotonic: time.Duration(sequence) * time.Millisecond}:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	for _, step := range []struct {
+		from  canbus.InterfaceIdentity
+		wants bool
+	}{{identity("can1", 1), false}, {identity("can0", 2), false}, {opened, true}} {
+		hand(step.from, socketRecord(0x313, 0x14, 0xbe, 0xff, 0xf6, 0xff, 0xf6, 85, 99))
+		hand(opened, socketRecord(0x7FF, 1, 2, 3, 4, 5, 6, 7, 8))
+		g := captureStorageGraph(t, ctx, storageSite{Site: host}, "one")
+		if step.wants {
+			requireSystemBattery(t, g, home, battery, "home", "stack-a")
+			continue
+		}
+		g.requireRelations(t)
+		g.requireOwners(t, map[string]string{})
+	}
+}
+
 // TestRestartWithdrawsAnAbsenceWithItsStorageSystem: another publisher states
 // that the storage system has no inverter. The statement stays over a restart
 // for as long as the options state the system. It leaves the graph with the
@@ -129,5 +214,187 @@ func TestRestartWithdrawsAnAbsenceWithItsStorageSystem(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// captureStorageAsset is the graph of an asset that the host does not name after
+// one instance.
+func captureStorageAsset(t *testing.T, ctx context.Context, site storageSite, asset semreg.AssetID) storageGraph {
+	t.Helper()
+	cut, err := site.Tree().SemanticInput(semdriver.Filter{Assets: []semreg.AssetID{asset}}).Capture(ctx, semdriver.Filter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := storageGraph{resources: map[string]semreg.Resource{}, facts: map[string]string{}}
+	for _, snapshot := range cut.Snapshots {
+		for _, resource := range snapshot.Resources {
+			out.resources[string(resource.ResourceID)] = resource
+		}
+		out.relations = append(out.relations, snapshot.Relations...)
+		out.absences = append(out.absences, snapshot.RelationAbsences...)
+		for _, envelope := range snapshot.Facts {
+			for _, candidate := range envelope.Candidates {
+				if len(candidate.Key.Dimensions) == 1 && candidate.Key.Dimensions[0].Value.Text != nil {
+					out.facts[string(candidate.Key.FactID)] = *candidate.Key.Dimensions[0].Value.Text
+				}
+			}
+		}
+	}
+	return out
+}
+
+// meteredFactory runs the real factory. The instance "meter" publishes a native
+// meter relation to the storage system before the other instance starts.
+type meteredFactory struct {
+	*driver.Factory
+	metered chan error
+}
+
+func (f meteredFactory) Construct(ctx context.Context, plan semdriver.InstancePlan) (semdriver.Instance, error) {
+	built, err := f.Factory.Construct(ctx, plan)
+	return meteredInstance{built, plan.Instance == "meter", f.metered}, err
+}
+
+type meteredInstance struct {
+	semdriver.Instance
+	meter   bool
+	metered chan error
+}
+
+func (i meteredInstance) Start(ctx context.Context, session semdriver.Session) error {
+	if i.meter {
+		i.metered <- stateMeter(ctx, session)
+		return i.Instance.Start(ctx, session)
+	}
+	select {
+	case err := <-i.metered:
+		if err != nil {
+			return err
+		}
+		return i.Instance.Start(ctx, session)
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// stateMeter publishes a meter that measures the storage system of the instance
+// "one", on a binding of the session's own source.
+func stateMeter(ctx context.Context, session semdriver.Session) error {
+	evidence := []semreg.EvidenceRef{{
+		Owner: "test.meter", Kind: "evidence.can.frame", Digest: semreg.Digest("sha256:" + strings.Repeat("2", 64)),
+		Contract: "native.can/v1", Access: semreg.EvidenceAccessPublic, Redaction: semreg.RedactionNone,
+	}}
+	meter, slot, binding := semreg.ResourceID("test/meter"), "meter", semreg.NativeBindingID("binding.meter.test")
+	batch, err := session.Prepare(func(b *semreg.PublicationBatch) {
+		source, epoch := b.SourceID, b.SourceEpochID
+		b.SourceUpserts = []semreg.SourceDescriptor{{
+			SourceID: source, SourceEpochID: epoch, ProtocolID: "protocol.can", ProfileID: "profile.meter",
+			ProfileVersion: "1.0.0", RegistryEvidence: evidence[0], StartedAt: b.ObservedAt, State: semreg.SourceCurrent, Revision: "1",
+		}}
+		b.BindingUpserts = []semreg.NativeBinding{{
+			BindingID: binding, AssetID: b.AssetID, SourceID: source, SourceEpochID: epoch,
+			DriverGeneration: b.DriverGeneration, NativeResource: evidence[0], State: semreg.BindingCurrent, Revision: "1",
+		}}
+		b.IdentityLinkUpserts = []semreg.IdentityLink{{
+			AssetID: b.AssetID, BindingID: binding, State: semreg.LinkQualified, Basis: evidence, Revision: "1", Resource: &meter,
+		}}
+		b.ResourceUpserts = []semreg.Resource{{
+			ResourceID: meter, Kind: "resource.meter", State: semreg.ResourceCurrent, Revision: "1",
+			Origin: semreg.OriginRef{OriginID: "origin.operator.meter", Kind: semreg.OriginOperator, Evidence: evidence},
+			Anchor: semreg.ResourceAnchor{Class: semreg.AnchorEquipment, Basis: semreg.AnchorOperatorSlot, Slot: &slot, Evidence: evidence},
+		}}
+		b.RelationUpserts = []semreg.RelationInstance{{
+			Definition: semreg.CoreElement("relation.meter_measures", "1.0.0"), From: meter, To: "can/one/storage-system/@home",
+			State: semreg.LinkQualified, BasisClass: semreg.RelationGateRule, Basis: evidence, Revision: "1",
+			Origin: semreg.OriginRef{OriginID: "origin.meter", Kind: semreg.OriginNativeObservation,
+				SourceID: &source, SourceEpochID: &epoch, BindingID: &binding, Evidence: evidence},
+		}}
+	})
+	if err != nil {
+		return err
+	}
+	tx, err := session.Publisher().Begin(ctx)
+	if err != nil {
+		return err
+	}
+	if err := tx.Stage(batch); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// TestNativeRelationOfAnotherSourceDoesNotKeepTheEarlierRelation: a second
+// source of the asset measures the storage system. Only that source can withdraw
+// its relation, so the system stays with it when the options no longer state the
+// system. The relation to the battery leaves the graph before the first record,
+// and the system leaves it after the other source has stopped.
+func TestNativeRelationOfAnotherSourceDoesNotKeepTheEarlierRelation(t *testing.T) {
+	const (
+		home, cabin = "can/one/storage-system/@home", "can/one/storage-system/@cabin"
+		battery     = "can/one/storage-battery/@stack-a"
+		measured    = "test/meter " + home
+		asset       = semreg.AssetID("asset:synthetic:shared")
+	)
+	requireEdges := func(t *testing.T, g storageGraph, want ...string) {
+		t.Helper()
+		var got []string
+		for _, relation := range g.relations {
+			got = append(got, string(relation.From)+" "+string(relation.To))
+		}
+		slices.Sort(got)
+		slices.Sort(want)
+		if !slices.Equal(got, want) {
+			t.Fatalf("relations %v, want %v", got, want)
+		}
+	}
+	for _, c := range storageCases(t) {
+		for name, next := range map[string]struct {
+			members        string
+			silent, spoken map[string]string
+			grouped        []string
+		}{
+			"no system": {`"battery":"stack-a"`, map[string]string{home: "current 1", battery: "current 1"},
+				map[string]string{home: "current 1", battery: "current 1"}, nil},
+			"no labels": {``, map[string]string{home: "current 1", battery: "withdrawn 2"},
+				map[string]string{home: "current 1", battery: "withdrawn 2"}, nil},
+			"other system": {`"system":"cabin","battery":"stack-a"`, map[string]string{home: "current 1", battery: "current 1"},
+				map[string]string{home: "current 1", cabin: "current 1", battery: "current 1"}, []string{cabin + " " + battery}},
+		} {
+			t.Run(c.name+"/"+name, func(t *testing.T) {
+				t.Parallel()
+				ctx, cancel := context.WithTimeout(context.Background(), storageTestLimit)
+				defer cancel()
+				state := t.TempDir()
+				other := storageInstance{key: "meter", options: `{"profile":"growatt-bms-can-common"}`, asset: asset}
+				site := openStorageSite(t, ctx, state, other, storageInstance{key: "one", asset: asset,
+					options: withOwners(c.options, `"system":"home","battery":"stack-a"`), records: [][]byte{c.record}})
+				requireEdges(t, captureStorageAsset(t, ctx, site, asset), home+" "+battery)
+				if err := site.Close(ctx); err != nil {
+					t.Fatal(err)
+				}
+				metered := make(chan error, 1)
+				site = openStorageSiteWith(t, ctx, state, func(f *driver.Factory) semdriver.Factory { return meteredFactory{f, metered} },
+					other, storageInstance{key: "one", asset: asset, options: withOwners(c.options, next.members)})
+				input := <-site.opened["can1"]
+				awaitRecording(t, ctx, input.waiting)
+				silent := captureStorageAsset(t, ctx, site, asset)
+				requireEdges(t, silent, measured)
+				silent.requireOwners(t, next.silent)
+				offerRecording(t, ctx, input, syntheticRecord{c.record, 1, time.Millisecond})
+				spoken := captureStorageAsset(t, ctx, site, asset)
+				requireEdges(t, spoken, append([]string{measured}, next.grouped...)...)
+				spoken.requireOwners(t, next.spoken)
+				spoken.requirePack(t, "can/one/"+c.pack)
+				changeRecordedDesired(t, ctx, site.Site, life.Ref{Driver: driver.Kind, Instance: "meter"}, life.MethodStop, life.ObservedStopped)
+				ended := captureStorageAsset(t, ctx, site, asset)
+				for ended.owners()[home] == "current 1" {
+					time.Sleep(20 * time.Millisecond)
+					ended = captureStorageAsset(t, ctx, site, asset)
+				}
+				requireEdges(t, ended, next.grouped...)
+				next.spoken[home] = "withdrawn 2"
+				ended.requireOwners(t, next.spoken)
+			})
+		}
 	}
 }

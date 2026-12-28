@@ -17,8 +17,8 @@ import (
 
 // The storage mapping gate states one relation, from a storage system to a
 // battery, on the operator's statement alone. Both ends exist only where the
-// operator names them in the options of an instance, and their home is the asset
-// of that instance: an equal label in another instance names another resource.
+// operator names them in the options of an instance. A kind and label identify
+// one resource in the home asset, shared by every declaration of that tuple.
 // No pack is an end of the relation, and no anchor has an owner as its parent.
 const (
 	ownerLabelBytes                               = 128
@@ -55,19 +55,6 @@ func validateStorageOwners(o Options) error {
 	return nil
 }
 
-// validateOwnerIdentifiers checks the identifiers that the labels give with the
-// key of the instance. The host refuses an identifier that is too long, and
-// would refuse the declaration with every record.
-func validateOwnerIdentifiers(key semdriver.InstanceKey, o Options) error {
-	for _, resource := range declaredOwners(key, o).resources {
-		if err := resource.ResourceID.Validate(); err != nil {
-			return fmt.Errorf("options: the label %q gives an identifier of %d bytes for %s, which is not valid: %w",
-				*resource.Anchor.Slot, len(resource.ResourceID), resource.Kind, err)
-		}
-	}
-	return nil
-}
-
 // storageOwners is the part of a batch that states the declared storage system
 // and battery. The absences are only read: the driver states none.
 type storageOwners struct {
@@ -85,13 +72,15 @@ func (o storageOwners) empty() bool {
 	return len(o.resources)+len(o.relations)+len(o.withdrawals)+len(o.absenceWithdrawals) == 0
 }
 
-func ownerPrefix(key semdriver.InstanceKey, kind IdentityKind) string {
-	return "can/" + string(key) + "/" + string(kind) + "/" + ownerLabelMark
+func ownerPrefix(asset semreg.AssetID, kind IdentityKind) string {
+	// The digest keeps the resource identifier within SemReg's wire limit even
+	// for a maximum-length asset ID and label.
+	return fmt.Sprintf("can/asset/%x/%s/%s", sha256.Sum256([]byte(asset)), kind, ownerLabelMark)
 }
 
 // declaredOwners is the graph that the options of one instance state: each named
 // owner, and the relation of every stated row whose two ends are both named.
-func declaredOwners(key semdriver.InstanceKey, o Options) storageOwners {
+func declaredOwners(asset semreg.AssetID, key semdriver.InstanceKey, o Options) storageOwners {
 	var out storageOwners
 	named := map[semreg.DefinitionID]semreg.ResourceID{}
 	for _, owner := range []struct {
@@ -100,8 +89,8 @@ func declaredOwners(key semdriver.InstanceKey, o Options) storageOwners {
 		prefix string
 		label  string
 	}{
-		{kindBattery, semreg.AnchorEquipment, ownerPrefix(key, IdentityStorageBattery), o.Battery},
-		{kindStorageSystem, semreg.AnchorFunction, ownerPrefix(key, IdentityStorageSystem), o.System},
+		{kindBattery, semreg.AnchorEquipment, ownerPrefix(asset, IdentityStorageBattery), o.Battery},
+		{kindStorageSystem, semreg.AnchorFunction, ownerPrefix(asset, IdentityStorageSystem), o.System},
 	} {
 		if owner.label == "" {
 			continue
@@ -113,7 +102,8 @@ func declaredOwners(key semdriver.InstanceKey, o Options) storageOwners {
 			ResourceID: id, Kind: owner.kind,
 			Anchor: semreg.ResourceAnchor{
 				Class: owner.class, Basis: semreg.AnchorOperatorSlot,
-				Slot: textPtr(owner.label), Evidence: origin.Evidence,
+				// Parentless slots must distinguish assets in a multi-asset cut.
+				Slot: textPtr(fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(id)))), Evidence: origin.Evidence,
 			},
 			State: semreg.ResourceCurrent, Origin: origin, Revision: "1",
 		})
@@ -136,18 +126,40 @@ func declaredOwners(key semdriver.InstanceKey, o Options) storageOwners {
 // ownerOrigin is the operator's statement of one record. Its evidence is the
 // digest of what the statement names, so it is the same on every start.
 func ownerOrigin(key semdriver.InstanceKey, statement ...string) semreg.OriginRef {
-	sum := sha256.Sum256([]byte(strings.Join(statement, ownerEvidenceSeparator)))
 	return semreg.OriginRef{
-		OriginID: ownerOriginID(key), Kind: semreg.OriginOperator,
-		Evidence: []semreg.EvidenceRef{{
-			Owner: "driver.canbusreg", Kind: ownerEvidenceKind, Digest: semreg.Digest(fmt.Sprintf("sha256:%x", sum)),
-			Contract: ownerEvidenceContract, Access: semreg.EvidenceAccessPublic, Redaction: semreg.RedactionNone,
-		}},
+		OriginID: "origin.operator.canbusreg", Kind: semreg.OriginOperator,
+		Evidence: []semreg.EvidenceRef{ownerEvidence(key, statement...)},
 	}
 }
 
-func ownerOriginID(key semdriver.InstanceKey) semreg.OriginID {
-	return semreg.OriginID("origin.operator." + string(key))
+// A configuration origin has no session source. Each instance contributes its
+// own evidence to the shared SemReg record, across receive generations.
+func ownerEvidence(key semdriver.InstanceKey, statement ...string) semreg.EvidenceRef {
+	sum := sha256.Sum256([]byte(string(key) + ownerEvidenceSeparator + strings.Join(statement, ownerEvidenceSeparator)))
+	return semreg.EvidenceRef{
+		Owner: "driver.canbusreg", Kind: ownerEvidenceKind, Digest: semreg.Digest(fmt.Sprintf("sha256:%x", sum)),
+		Contract: ownerEvidenceContract, Access: semreg.EvidenceAccessPublic, Redaction: semreg.RedactionNone,
+	}
+}
+
+func addOwnerEvidence(held []semreg.EvidenceRef, claim semreg.EvidenceRef) []semreg.EvidenceRef {
+	// SemReg orders evidence by owner, kind, contract and digest.
+	key := func(e semreg.EvidenceRef) string {
+		return strings.Join([]string{string(e.Owner), string(e.Kind), string(e.Contract), string(e.Digest)}, ownerEvidenceSeparator)
+	}
+	at, found := slices.BinarySearchFunc(held, claim, func(a, b semreg.EvidenceRef) int { return cmp.Compare(key(a), key(b)) })
+	if found {
+		return nil
+	}
+	return slices.Insert(slices.Clone(held), at, claim)
+}
+
+func removeOwnerEvidence(held []semreg.EvidenceRef, claim semreg.EvidenceRef) ([]semreg.EvidenceRef, bool) {
+	at := slices.Index(held, claim)
+	if at < 0 {
+		return nil, false
+	}
+	return slices.Delete(slices.Clone(held), at, at+1), true
 }
 
 // dueOwners is what this session still has to publish of the declaration. The
@@ -155,66 +167,97 @@ func ownerOriginID(key semdriver.InstanceKey) semreg.OriginID {
 // record it holds is left alone and one the options no longer state is
 // withdrawn. A capture that fails leaves the declaration for the next batch.
 func (i *instance) dueOwners(ctx context.Context, session semdriver.Session) storageOwners {
-	if i.ownersPublished || i.config.Options.Profile == ProfileGree {
-		return storageOwners{}
-	}
-	held, ok := i.heldOwners(ctx, session)
+	asset, held, ok := heldOwners(ctx, session)
 	if !ok {
 		return storageOwners{}
 	}
-	declared := declaredOwners(i.key, i.config.Options)
+	declared := declaredOwners(asset, i.key, i.config.Options)
 	due := unstatedOwners(i.key, held, declared)
 	for _, resource := range declared.resources {
 		at := slices.IndexFunc(held.resources, func(old semreg.Resource) bool { return old.ResourceID == resource.ResourceID })
 		if at >= 0 {
-			if held.resources[at].State == semreg.ResourceCurrent {
-				continue
+			old := held.resources[at]
+			if old.State == semreg.ResourceCurrent {
+				evidence := addOwnerEvidence(old.Origin.Evidence, resource.Origin.Evidence[0])
+				if evidence == nil {
+					continue
+				}
+				resource = old
+				resource.Origin.Evidence, resource.Anchor.Evidence = evidence, evidence
 			}
-			resource.Revision = nextGreeRevision(held.resources[at].Revision)
+			resource.Revision = nextGreeRevision(old.Revision)
 		}
 		due.resources = append(due.resources, resource)
 	}
 	for _, relation := range declared.relations {
-		if !hasRelation(held.relations, relation) {
-			due.relations = append(due.relations, relation)
+		at := slices.IndexFunc(held.relations, func(old semreg.RelationInstance) bool { return relationKey(old) == relationKey(relation) })
+		if at >= 0 {
+			old := held.relations[at]
+			if old.BasisClass != semreg.RelationConfiguration {
+				continue
+			}
+			evidence := addOwnerEvidence(old.Origin.Evidence, relation.Origin.Evidence[0])
+			if evidence == nil {
+				continue
+			}
+			relation = old
+			relation.Origin.Evidence, relation.Basis = evidence, evidence
+			relation.State, relation.Revision = semreg.LinkQualified, nextGreeRevision(old.Revision)
 		}
+		due.relations = append(due.relations, relation)
 	}
+	slices.SortFunc(due.relations, compareStorageRelations)
 	i.ownersPublished = due.empty()
 	return due
 }
 
-// unstatedOwners is the withdrawal of each held owner that the options no longer
-// state, with every held relation and absence statement that names it: the host
-// keeps neither for a withdrawn resource. One that names only resources that
-// stay is left alone, because another publisher of the asset can have stated it.
-// The host takes the withdrawal of a native record only from its own source, and
-// this driver states none. An owner that a native record names therefore waits
-// until that record has ended, and only this instance's own relation leaves it.
+// unstatedOwners removes this instance's claims. Withdrawing the last claim to
+// a resource also removes its dependent configuration records. SemReg leaves a
+// native record with its source, so a resource it names waits for that source.
 func unstatedOwners(key semdriver.InstanceKey, held, declared storageOwners) storageOwners {
 	var due storageOwners
-	waiting := map[semreg.ResourceID]bool{}
+	withdrawn := map[semreg.ResourceID]bool{}
 	for _, old := range held.resources {
 		stated := slices.ContainsFunc(declared.resources, func(one semreg.Resource) bool { return one.ResourceID == old.ResourceID })
+		claim := ownerEvidence(key, string(old.Kind), string(old.ResourceID))
+		evidence, own := removeOwnerEvidence(old.Origin.Evidence, claim)
 		switch {
-		case stated || old.State != semreg.ResourceCurrent:
+		case stated || !own || old.State != semreg.ResourceCurrent:
+			continue
+		case len(evidence) != 0:
+			old.Origin.Evidence, old.Anchor.Evidence = evidence, evidence
 		case held.nativelyNamed(old.ResourceID):
-			waiting[old.ResourceID], due.waiting = true, true
+			due.waiting = true
+			continue
 		default:
-			old.State, old.Revision = semreg.ResourceWithdrawn, nextGreeRevision(old.Revision)
-			due.resources = append(due.resources, old)
+			old.State, withdrawn[old.ResourceID] = semreg.ResourceWithdrawn, true
 		}
-	}
-	withdrawn := func(id semreg.ResourceID) bool {
-		return slices.ContainsFunc(due.resources, func(one semreg.Resource) bool { return one.ResourceID == id })
+		old.Revision = nextGreeRevision(old.Revision)
+		due.resources = append(due.resources, old)
 	}
 	for _, old := range held.relations {
-		own := old.Origin.OriginID == ownerOriginID(key) && (waiting[old.From] || waiting[old.To])
-		if own || withdrawn(old.From) || withdrawn(old.To) {
+		if withdrawn[old.From] || withdrawn[old.To] {
 			due.withdrawals = append(due.withdrawals, relationKey(old))
+			continue
+		}
+		if slices.ContainsFunc(declared.relations, func(one semreg.RelationInstance) bool { return relationKey(one) == relationKey(old) }) {
+			continue
+		}
+		claim := ownerEvidence(key, string(old.Definition.ID), string(old.From), string(old.To))
+		evidence, own := removeOwnerEvidence(old.Origin.Evidence, claim)
+		if !own || old.BasisClass != semreg.RelationConfiguration {
+			continue
+		}
+		if len(evidence) == 0 {
+			due.withdrawals = append(due.withdrawals, relationKey(old))
+		} else {
+			old.Origin.Evidence, old.Basis = evidence, evidence
+			old.State, old.Revision = semreg.LinkQualified, nextGreeRevision(old.Revision)
+			due.relations = append(due.relations, old)
 		}
 	}
 	for _, old := range held.absences {
-		if withdrawn(old.Resource) {
+		if withdrawn[old.Resource] {
 			due.absenceWithdrawals = append(due.absenceWithdrawals,
 				semreg.RelationAbsenceKey{Definition: old.Definition, Resource: old.Resource, Side: old.Side})
 		}
@@ -267,20 +310,27 @@ func (i *instance) startOwnerWithdrawal(ctx context.Context, session semdriver.S
 func (i *instance) withdrawUnstatedOwners(ctx context.Context, session semdriver.Session) bool {
 	i.publishing.Lock()
 	defer i.publishing.Unlock()
-	if session == nil || session.Publisher() == nil || i.withdrawn() {
+	if session == nil || session.Publisher() == nil || session.SemanticInput() == nil || i.withdrawn() {
 		return true
 	}
-	held, ok := i.heldOwners(ctx, session)
+	unlock := i.lockStoragePublication()
+	defer unlock()
+	asset, held, ok := heldOwners(ctx, session)
 	if !ok {
 		return false
 	}
-	due := unstatedOwners(i.key, held, declaredOwners(i.key, i.config.Options))
+	due := unstatedOwners(i.key, held, declaredOwners(asset, i.key, i.config.Options))
 	return (due.empty() || i.commitOwnersAlone(ctx, session, due)) && !due.waiting
 }
 
 // publishOwners publishes what is due of the declaration without an observation,
 // for a record whose values are all native members.
 func (i *instance) publishOwners(ctx context.Context, session semdriver.Session) {
+	if i.ownersPublished || i.config.Options.Profile == ProfileGree {
+		return
+	}
+	unlock := i.lockStoragePublication()
+	defer unlock()
 	if due := i.dueOwners(ctx, session); !due.empty() {
 		i.ownersPublished = i.commitOwnersAlone(ctx, session, due)
 	}
@@ -288,6 +338,7 @@ func (i *instance) publishOwners(ctx context.Context, session semdriver.Session)
 
 // commitOwnersAlone commits the owners in a batch of their own.
 func (i *instance) commitOwnersAlone(ctx context.Context, session semdriver.Session, due storageOwners) bool {
+	slices.SortFunc(due.relations, compareStorageRelations)
 	batch, err := session.Prepare(func(b *semreg.PublicationBatch) {
 		if !i.sourcePublished {
 			b.SourceUpserts = []semreg.SourceDescriptor{
@@ -312,38 +363,42 @@ func inResourceOrder(resources []semreg.Resource, more ...semreg.Resource) []sem
 	return all
 }
 
-func hasRelation(relations []semreg.RelationInstance, one semreg.RelationInstance) bool {
-	return slices.ContainsFunc(relations, func(other semreg.RelationInstance) bool { return relationKey(other) == relationKey(one) })
+func compareStorageRelations(a, b semreg.RelationInstance) int {
+	// All staged storage declarations have the same definition.
+	return cmp.Or(cmp.Compare(a.From, b.From), cmp.Compare(a.To, b.To))
 }
 
 func relationKey(relation semreg.RelationInstance) semreg.RelationKey {
 	return semreg.RelationKey{Definition: relation.Definition, From: relation.From, To: relation.To}
 }
 
-// heldOwners is the storage systems and batteries of this instance that the host
-// holds, and the relations and absence statements of the same asset that name
-// one. The capture has the
-// assets of other instances too, and the key of one can continue the prefix of
-// this one. A label has no separator, so only the last segment is compared.
-func (i *instance) heldOwners(ctx context.Context, session semdriver.Session) (storageOwners, bool) {
+// heldOwners reads the configured resources and the records that name them in
+// the home asset stamped by SemReg.
+func heldOwners(ctx context.Context, session semdriver.Session) (semreg.AssetID, storageOwners, bool) {
 	var held storageOwners
 	input := session.SemanticInput()
 	if input == nil {
-		return held, true
+		return "", held, false
 	}
-	cut, err := input.Capture(ctx, semdriver.Filter{})
+	stamp, err := session.Prepare(nil)
 	if err != nil {
-		return held, false
+		return "", held, false
 	}
-	own := func(id semreg.ResourceID, kind IdentityKind) bool {
-		label, found := strings.CutPrefix(string(id), ownerPrefix(i.key, kind))
-		return found && identityPart.MatchString(label)
+	asset := stamp.AssetID
+	cut, err := input.Capture(ctx, semdriver.Filter{Assets: []semreg.AssetID{asset}})
+	if err != nil {
+		return "", held, false
 	}
+	battery, system := ownerPrefix(asset, IdentityStorageBattery), ownerPrefix(asset, IdentityStorageSystem)
 	owner := func(resource semreg.Resource) bool {
-		return (resource.Kind == kindStorageSystem && own(resource.ResourceID, IdentityStorageSystem)) ||
-			(resource.Kind == kindBattery && own(resource.ResourceID, IdentityStorageBattery))
+		id := string(resource.ResourceID)
+		return resource.Kind == kindStorageSystem && strings.HasPrefix(id, system) ||
+			resource.Kind == kindBattery && strings.HasPrefix(id, battery)
 	}
 	for _, snapshot := range cut.Snapshots {
+		if snapshot.AssetID != asset {
+			continue
+		}
 		for _, resource := range snapshot.Resources {
 			if owner(resource) {
 				held.resources = append(held.resources, resource)
@@ -365,7 +420,17 @@ func (i *instance) heldOwners(ctx context.Context, session semdriver.Session) (s
 			}
 		}
 	}
-	return held, true
+	return asset, held, true
+}
+
+// Capture and commit are serialized across this factory's declarations because
+// SemReg accepts changes to shared graph records at their next revision.
+func (i *instance) lockStoragePublication() func() {
+	if i.storageMu == nil {
+		return func() {}
+	}
+	i.storageMu.Lock()
+	return i.storageMu.Unlock
 }
 
 // commitOwners commits the batch together with what is due of the declaration.
@@ -373,6 +438,11 @@ func (i *instance) heldOwners(ctx context.Context, session semdriver.Session) (s
 // commits the batch alone, so the observations of the frame are not lost with
 // the declaration, which stays due.
 func (i *instance) commitOwners(ctx context.Context, session semdriver.Session, batch semreg.PublicationBatch, samples []semdriver.Sample) bool {
+	if i.ownersPublished || i.config.Options.Profile == ProfileGree {
+		return false
+	}
+	unlock := i.lockStoragePublication()
+	defer unlock()
 	due := i.dueOwners(ctx, session)
 	if due.empty() {
 		return false

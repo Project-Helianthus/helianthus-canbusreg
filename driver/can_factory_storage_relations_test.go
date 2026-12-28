@@ -2,6 +2,7 @@ package driver_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,6 +24,24 @@ import (
 
 // storageTestLimit bounds the hosts that one test step opens.
 const storageTestLimit = time.Minute
+
+const (
+	oneStorageAssetPath    = "can/asset/470f9665aa84413eca8ce34305a8c539e021077492a837f2045f301d22f4f808"
+	sharedStorageAssetPath = "can/asset/578c4eca3b0ca7d72388718e7f8cb97ce418d87b24484fa6d316c838821a28ab"
+)
+
+func storageAssetPath(asset semreg.AssetID) string {
+	return fmt.Sprintf("can/asset/%x", sha256.Sum256([]byte(asset)))
+}
+
+func instanceStorageAssetPath(t *testing.T, instance string) string {
+	t.Helper()
+	asset, err := hostAsset(instance)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return storageAssetPath(asset)
+}
 
 // storageCase is one profile with the synthetic record that admits its pack.
 type storageCase struct {
@@ -230,9 +249,11 @@ func requireSystemBattery(t *testing.T, g storageGraph, system, battery, systemL
 		{battery, batteryLabel, "resource.battery", semreg.AnchorEquipment},
 	} {
 		got := g.resources[end.id]
+		wantSlot := fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(end.id)))
 		if got.Kind != end.kind || got.State != semreg.ResourceCurrent || got.Anchor.Class != end.class ||
 			got.Anchor.Basis != semreg.AnchorOperatorSlot || got.Anchor.Parent != nil ||
-			got.Anchor.Slot == nil || *got.Anchor.Slot != end.label || got.Origin.Kind != semreg.OriginOperator {
+			got.Anchor.Slot == nil || *got.Anchor.Slot != wantSlot || !strings.HasSuffix(end.id, "/@"+end.label) ||
+			got.Origin.Kind != semreg.OriginOperator {
 			t.Errorf("endpoint %s = %+v", end.id, got)
 		}
 	}
@@ -259,7 +280,8 @@ func TestDeclaredStorageSystemGroupsItsBattery(t *testing.T) {
 					t.Helper()
 					for key, label := range declared {
 						g := captureStorageGraph(t, ctx, site, key)
-						system, battery := "can/"+key+"/storage-system/@home", "can/"+key+"/storage-battery/@"+label
+						path := instanceStorageAssetPath(t, key)
+						system, battery := path+"/storage-system/@home", path+"/storage-battery/@"+label
 						requireSystemBattery(t, g, system, battery, "home", label)
 						g.requireOwners(t, map[string]string{system: "current 1", battery: "current 1"})
 						g.requirePack(t, "can/"+key+"/"+c.pack)
@@ -269,7 +291,7 @@ func TestDeclaredStorageSystemGroupsItsBattery(t *testing.T) {
 				ref := life.Ref{Driver: driver.Kind, Instance: "one"}
 				changeRecordedDesired(t, ctx, site.Site, ref, life.MethodStop, life.ObservedStopped)
 				stopped := captureStorageGraph(t, ctx, site, "one")
-				stopped.requireRelations(t, [2]string{"can/one/storage-system/@home", "can/one/storage-battery/@stack-a"})
+				stopped.requireRelations(t, [2]string{oneStorageAssetPath + "/storage-system/@home", oneStorageAssetPath + "/storage-battery/@stack-a"})
 				if len(stopped.facts) != 0 {
 					t.Errorf("facts after the stop: %v", stopped.facts)
 				}
@@ -285,6 +307,118 @@ func TestDeclaredStorageSystemGroupsItsBattery(t *testing.T) {
 	}
 }
 
+func TestSharedStorageSystemKeepsEachBatteryDeclaration(t *testing.T) {
+	const (
+		shared = semreg.AssetID("asset:synthetic:shared")
+		other  = semreg.AssetID("asset:synthetic:other")
+		system = sharedStorageAssetPath + "/storage-system/@home"
+		a      = sharedStorageAssetPath + "/storage-battery/@stack-a"
+		b      = sharedStorageAssetPath + "/storage-battery/@stack-b"
+	)
+	for _, c := range storageCases(t) {
+		t.Run(c.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), storageTestLimit)
+			defer cancel()
+			state := t.TempDir()
+			one := storageInstance{key: "one", asset: shared, options: withOwners(c.options, `"system":"home","battery":"stack-a"`), records: [][]byte{c.record}}
+			two := storageInstance{key: "two", asset: shared, options: withOwners(c.options, `"system":"home","battery":"stack-b"`), records: [][]byte{c.record}}
+			three := storageInstance{key: "three", asset: other, options: one.options, records: one.records}
+			site := openStorageSite(t, ctx, state, one, two, three)
+			full := captureStorageAsset(t, ctx, site, shared)
+			if len(full.relations) != 2 {
+				t.Fatalf("shared asset has %d relations, want both battery declarations", len(full.relations))
+			}
+			full.requireRelations(t, [2]string{system, a}, [2]string{system, b})
+			full.requireOwners(t, map[string]string{system: "current 2", a: "current 1", b: "current 1"})
+			ref := life.Ref{Driver: driver.Kind, Instance: "one"}
+			changeRecordedDesired(t, ctx, site.Site, ref, life.MethodStop, life.ObservedStopped)
+			captureStorageAsset(t, ctx, site, shared).requireRelations(t, [2]string{system, a}, [2]string{system, b})
+			changeRecordedDesired(t, ctx, site.Site, ref, life.MethodStart, life.ObservedRunning)
+			site.feed(t, ctx, "can0", one.records)
+			captureStorageAsset(t, ctx, site, shared).requireRelations(t, [2]string{system, a}, [2]string{system, b})
+			isolated := captureStorageAsset(t, ctx, site, other)
+			otherPath := storageAssetPath(other)
+			otherSystem, otherBattery := otherPath+"/storage-system/@home", otherPath+"/storage-battery/@stack-a"
+			requireSystemBattery(t, isolated, otherSystem, otherBattery, "home", "stack-a")
+			for _, pair := range [][2]string{{system, otherSystem}, {a, otherBattery}} {
+				left, right := full.resources[pair[0]].Anchor.Slot, isolated.resources[pair[1]].Anchor.Slot
+				if left == nil || right == nil || *left == *right {
+					t.Errorf("the parentless slots for %q and %q must be distinct", pair[0], pair[1])
+				}
+			}
+			if err := site.Close(ctx); err != nil {
+				t.Fatal(err)
+			}
+			one.options, one.records = c.options, nil
+			two.records, three.records = nil, nil
+			site = openStorageSite(t, ctx, state, one, two, three)
+			remaining := captureStorageAsset(t, ctx, site, shared)
+			remaining.requireRelations(t, [2]string{system, b})
+			if remaining.resources[system].State != semreg.ResourceCurrent ||
+				remaining.resources[a].State != semreg.ResourceWithdrawn || remaining.resources[b].State != semreg.ResourceCurrent {
+				t.Errorf("shared asset owners after withdrawal: %v", remaining.owners())
+			}
+			captureStorageAsset(t, ctx, site, other).requireRelations(t, [2]string{otherSystem, otherBattery})
+		})
+	}
+}
+
+func TestSharedStorageRelationSurvivesWithdrawalOfOneDeclaration(t *testing.T) {
+	const (
+		asset   = semreg.AssetID("asset:synthetic:shared")
+		system  = sharedStorageAssetPath + "/storage-system/@home"
+		battery = sharedStorageAssetPath + "/storage-battery/@stack-a"
+	)
+	ctx, cancel := context.WithTimeout(context.Background(), storageTestLimit)
+	defer cancel()
+	state := t.TempDir()
+	options := `{"profile":"growatt-bms-can-v108","system":"home","battery":"stack-a"}`
+	record := socketRecord(0x313, 0x14, 0xbe, 0xff, 0xf6, 0xff, 0xf6, 85, 99)
+	one := storageInstance{key: "one", asset: asset, options: options}
+	two := storageInstance{key: "two", asset: asset, options: options}
+	check := func(site storageSite, revision semreg.Uint64, claims int) {
+		t.Helper()
+		g := captureStorageAsset(t, ctx, site, asset)
+		g.requireRelations(t, [2]string{system, battery})
+		if len(g.relations) != 1 || g.relations[0].Revision != revision || len(g.relations[0].Basis) != claims {
+			t.Errorf("relation at revision %s with %d claims: %+v", revision, claims, g.relations)
+		}
+		g.requireOwners(t, map[string]string{system: "current " + string(revision), battery: "current " + string(revision)})
+	}
+	site := openStorageSiteWith(t, ctx, state, func(f *driver.Factory) semdriver.Factory { return f }, one, two)
+	var inputs []*controlledRecording
+	for _, name := range []string{"can0", "can1"} {
+		select {
+		case input := <-site.opened[name]:
+			awaitRecording(t, ctx, input.waiting)
+			inputs = append(inputs, input)
+		case <-ctx.Done():
+			t.Fatalf("%s was not opened: %v", name, ctx.Err())
+		}
+	}
+	for _, input := range inputs {
+		input.records <- syntheticRecord{record, 1, time.Millisecond}
+	}
+	for _, input := range inputs {
+		awaitRecording(t, ctx, input.waiting)
+	}
+	check(site, "2", 2)
+	if err := site.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	one.options = `{"profile":"growatt-bms-can-v108"}`
+	site = openStorageSite(t, ctx, state, one, two)
+	check(site, "3", 1)
+	if err := site.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	two.options = one.options
+	site = openStorageSite(t, ctx, state, one, two)
+	g := captureStorageAsset(t, ctx, site, asset)
+	g.requireRelations(t)
+	g.requireOwners(t, map[string]string{system: "withdrawn 4", battery: "withdrawn 4"})
+}
+
 // TestPartialStorageDeclarationStatesNoRelation: an owner that is named alone
 // is declared and has no edge. The pack and its facts do not depend on it.
 func TestPartialStorageDeclarationStatesNoRelation(t *testing.T) {
@@ -295,8 +429,8 @@ func TestPartialStorageDeclarationStatesNoRelation(t *testing.T) {
 		}{
 			"none":    {"", map[string]string{}},
 			"empty":   {`"system":"","battery":""`, map[string]string{}},
-			"battery": {`"battery":"stack-a"`, map[string]string{"can/one/storage-battery/@stack-a": "current 1"}},
-			"system":  {`"system":"home"`, map[string]string{"can/one/storage-system/@home": "current 1"}},
+			"battery": {`"battery":"stack-a"`, map[string]string{oneStorageAssetPath + "/storage-battery/@stack-a": "current 1"}},
+			"system":  {`"system":"home"`, map[string]string{oneStorageAssetPath + "/storage-system/@home": "current 1"}},
 		} {
 			t.Run(c.name+"/"+name, func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(context.Background(), storageTestLimit)
@@ -333,7 +467,7 @@ func TestInstanceWithoutAnAdmittedPackStatesNoRelation(t *testing.T) {
 				silent.requireRelations(t)
 				silent.requireOwners(t, map[string]string{})
 				peer := captureStorageGraph(t, ctx, site, "one")
-				peer.requireRelations(t, [2]string{"can/one/storage-system/@home", "can/one/storage-battery/@stack-a"})
+				peer.requireRelations(t, [2]string{oneStorageAssetPath + "/storage-system/@home", oneStorageAssetPath + "/storage-battery/@stack-a"})
 				peer.requirePack(t, "can/one/"+c.pack)
 			})
 		}
@@ -345,8 +479,8 @@ func TestInstanceWithoutAnAdmittedPackStatesNoRelation(t *testing.T) {
 // leaves the graph with its endpoints, also when the battery stays.
 func TestChangedStorageDeclarationWithdrawsTheEarlierRelation(t *testing.T) {
 	const (
-		home, cabin = "can/one/storage-system/@home", "can/one/storage-system/@cabin"
-		a, b        = "can/one/storage-battery/@stack-a", "can/one/storage-battery/@stack-b"
+		home, cabin = oneStorageAssetPath + "/storage-system/@home", oneStorageAssetPath + "/storage-system/@cabin"
+		a, b        = oneStorageAssetPath + "/storage-battery/@stack-a", oneStorageAssetPath + "/storage-battery/@stack-b"
 	)
 	for _, c := range storageCases(t) {
 		t.Run(c.name, func(t *testing.T) {
@@ -448,7 +582,7 @@ func stateInverter(t *testing.T, ctx context.Context, session semdriver.Session,
 // for as long as the options state the system. It leaves the graph with the
 // system, because the host keeps no relation to a withdrawn resource.
 func TestRestartKeepsARelationOfAnotherPublisher(t *testing.T) {
-	const home, battery, inverter = "can/one/storage-system/@home", "can/one/storage-battery/@stack-a", "test/inverter"
+	const home, battery, inverter = oneStorageAssetPath + "/storage-system/@home", oneStorageAssetPath + "/storage-battery/@stack-a", "test/inverter"
 	for _, c := range storageCases(t) {
 		t.Run(c.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), storageTestLimit)
@@ -496,7 +630,7 @@ func TestRestartKeepsARelationOfAnotherPublisher(t *testing.T) {
 // TestNativeOnlyRecordStatesTheDeclaration: a PCS gauge record gives native
 // values and no fact. It publishes the declaration, also after a refusal.
 func TestNativeOnlyRecordStatesTheDeclaration(t *testing.T) {
-	const home, battery = "can/one/storage-system/@home", "can/one/storage-battery/@stack-a"
+	const home, battery = oneStorageAssetPath + "/storage-system/@home", oneStorageAssetPath + "/storage-battery/@stack-a"
 	gauge := socketRecord(0x316, 0x13, 0x88, 0, 0x2a, 0, 0x35, 0, 0x43)
 	ctx, cancel := context.WithTimeout(context.Background(), storageTestLimit)
 	defer cancel()
@@ -527,8 +661,8 @@ func TestNativeOnlyRecordStatesTheDeclaration(t *testing.T) {
 // new label sorts before the earlier one, and the host takes only sorted batches.
 func TestNativeOnlyRecordStatesARenamedSystemAfterARefusedWithdrawal(t *testing.T) {
 	const (
-		home, cabin = "can/one/storage-system/@home", "can/one/storage-system/@cabin"
-		battery     = "can/one/storage-battery/@stack-a"
+		home, cabin = oneStorageAssetPath + "/storage-system/@home", oneStorageAssetPath + "/storage-system/@cabin"
+		battery     = oneStorageAssetPath + "/storage-battery/@stack-a"
 	)
 	ctx, cancel := context.WithTimeout(context.Background(), storageTestLimit)
 	defer cancel()
@@ -558,8 +692,8 @@ func TestNativeOnlyRecordStatesARenamedSystemAfterARefusedWithdrawal(t *testing.
 // profile now. A new label waits for a record, as on a first start.
 func TestSilentRestartWithdrawsTheEarlierRelation(t *testing.T) {
 	const (
-		home, cabin = "can/one/storage-system/@home", "can/one/storage-system/@cabin"
-		battery     = "can/one/storage-battery/@stack-a"
+		home, cabin = oneStorageAssetPath + "/storage-system/@home", oneStorageAssetPath + "/storage-system/@cabin"
+		battery     = oneStorageAssetPath + "/storage-battery/@stack-a"
 		gree        = `{"profile":"gree-vrf-can","cache_age":1000000000,"units":[{"anchor":"terminal","unit":32}]}`
 	)
 	for _, c := range storageCases(t) {
@@ -607,9 +741,8 @@ func TestSilentRestartWithdrawsTheEarlierRelation(t *testing.T) {
 	}
 }
 
-// TestInstanceKeyThatContinuesAnotherKeepsItsOwnRelation: the identifiers of
-// the first instance start with the system prefix of the second one. Each asset
-// holds its own edge, and a later change of the second leaves the first alone.
+// TestInstanceKeyThatContinuesAnotherKeepsItsOwnRelation exercises two instance
+// keys with a common prefix. A withdrawal in one asset leaves the other alone.
 func TestInstanceKeyThatContinuesAnotherKeepsItsOwnRelation(t *testing.T) {
 	const longer = "one/storage-system/@aux"
 	for _, c := range storageCases(t) {
@@ -619,7 +752,8 @@ func TestInstanceKeyThatContinuesAnotherKeepsItsOwnRelation(t *testing.T) {
 			state, records := t.TempDir(), [][]byte{c.record}
 			both := withOwners(c.options, `"system":"home","battery":"stack-a"`)
 			edge := func(key string) [2]string {
-				return [2]string{"can/" + key + "/storage-system/@home", "can/" + key + "/storage-battery/@stack-a"}
+				path := instanceStorageAssetPath(t, key)
+				return [2]string{path + "/storage-system/@home", path + "/storage-battery/@stack-a"}
 			}
 			site := openStorageSite(t, ctx, state, storageInstance{key: longer, options: both, records: records},
 				storageInstance{key: "one", options: both, records: records})
@@ -719,7 +853,7 @@ func TestRefusedStorageDeclarationKeepsThePackFacts(t *testing.T) {
 			refused.requirePack(t, "can/one/"+c.pack)
 			offerRecording(t, ctx, input, syntheticRecord{c.record, 2, 2 * time.Millisecond})
 			taken := captureStorageGraph(t, ctx, site, "one")
-			taken.requireRelations(t, [2]string{"can/one/storage-system/@home", "can/one/storage-battery/@stack-a"})
+			taken.requireRelations(t, [2]string{oneStorageAssetPath + "/storage-system/@home", oneStorageAssetPath + "/storage-battery/@stack-a"})
 			taken.requirePack(t, "can/one/"+c.pack)
 		})
 	}
@@ -729,7 +863,7 @@ func TestRefusedStorageDeclarationKeepsThePackFacts(t *testing.T) {
 // reopened host. The earlier relation leaves the graph on a silent interface, and
 // beside the records of an instance that is a Gree instance now.
 func TestRefusedWithdrawalIsSentAgain(t *testing.T) {
-	const home, battery = "can/one/storage-system/@home", "can/one/storage-battery/@stack-a"
+	const home, battery = oneStorageAssetPath + "/storage-system/@home", oneStorageAssetPath + "/storage-battery/@stack-a"
 	gree := `{"profile":"gree-vrf-can","cache_age":30000000000,"units":[{"anchor":"terminal","unit":32,"zones":[{"zone":"room","basis":"synthetic","priority":1,"setting_owner":true}]}]}`
 	for _, c := range storageCases(t) {
 		for name, next := range map[string]struct {
@@ -777,10 +911,8 @@ func TestRefusedWithdrawalIsSentAgain(t *testing.T) {
 	}
 }
 
-// TestOwnerLabelNeverNamesThePackOfAnotherInstance: the key of the second
-// instance continues the first one with the kind of an owner, and the label of
-// that owner is the last segment of the second one's pack. An unfiltered cut
-// leaves out an asset that shares a resource identifier, so it must have both.
+// TestOwnerLabelNeverNamesThePackOfAnotherInstance uses a pack name as an owner
+// label and checks the reserved owner segment in an unfiltered cut.
 func TestOwnerLabelNeverNamesThePackOfAnotherInstance(t *testing.T) {
 	for _, c := range storageCases(t) {
 		for kind, members := range map[string]string{
@@ -801,17 +933,19 @@ func TestOwnerLabelNeverNamesThePackOfAnotherInstance(t *testing.T) {
 				if len(cut.Ref.NotIncluded) != 0 {
 					t.Errorf("assets left out of the cut: %+v", cut.Ref.NotIncluded)
 				}
-				packs, relations := map[string]bool{}, 0
+				wantOwner := oneStorageAssetPath + "/" + kind + "/@" + c.pack
+				packs, ownerFound, relations := map[string]bool{}, false, 0
 				for _, snapshot := range cut.Snapshots {
 					relations += len(snapshot.Relations)
 					for _, resource := range snapshot.Resources {
+						ownerFound = ownerFound || string(resource.ResourceID) == wantOwner
 						if resource.Kind == "resource.battery_pack" {
 							packs[string(resource.ResourceID)] = true
 						}
 					}
 				}
-				if !packs["can/one/"+c.pack] || !packs["can/"+longer+"/"+c.pack] || relations != 1 {
-					t.Errorf("the cut has the packs %v and %d relations", packs, relations)
+				if !ownerFound || !packs["can/one/"+c.pack] || !packs["can/"+longer+"/"+c.pack] || relations != 1 {
+					t.Errorf("the cut has the packs %v and %d relations, owner %q found: %t", packs, relations, wantOwner, ownerFound)
 				}
 			})
 		}

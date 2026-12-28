@@ -50,6 +50,7 @@ type writeFunc func(string) (periodic.Sender, error)
 // Factory is the SemReg driver factory of the CAN driver.
 type Factory struct {
 	mu            sync.Mutex
+	storageMu     sync.Mutex
 	planned       map[semdriver.InstanceKey]InstanceConfig
 	open          openFunc
 	write         writeFunc
@@ -126,9 +127,6 @@ func (f *Factory) Plan(c semdriver.Config) ([]semdriver.InstancePlan, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := validateOwnerIdentifiers(semdriver.InstanceKey(c.Instance), config.Options); err != nil {
-		return nil, err
-	}
 	plan := semdriver.InstancePlan{
 		Driver:   Kind,
 		Instance: semdriver.InstanceKey(c.Instance),
@@ -173,7 +171,7 @@ func (f *Factory) Construct(_ context.Context, plan semdriver.InstancePlan) (sem
 	}
 	return &instance{
 		key: plan.Instance, config: config, open: f.open, write: f.write,
-		clock: f.clock, receiveOrigin: f.receiveOrigin,
+		clock: f.clock, receiveOrigin: f.receiveOrigin, storageMu: &f.storageMu,
 	}, nil
 }
 
@@ -191,6 +189,8 @@ type instance struct {
 	// owner withdrawal both publish. It guards sourcePublished and
 	// ownersPublished, and is taken before mu.
 	publishing sync.Mutex
+	// Storage declarations on the same host can revise the same graph record.
+	storageMu *sync.Mutex
 	// A failed publication leaves the source declaration for the next batch.
 	sourcePublished bool
 	// The receive loop's alone: the revision of each candidate published
@@ -504,9 +504,13 @@ func (i *instance) run(ctx context.Context, recv receiver.Receiver, decode decod
 			i.mu.Unlock()
 			continue
 		}
+		i.received++
+		if record.Interface != i.bound {
+			i.mu.Unlock()
+			continue
+		}
 		evidence := canbusreg.Evidence{Frame: frame, Interface: record.Interface, Sequence: record.Sequence, Monotonic: record.Monotonic}
 		copy(evidence.RawRecord[:], record.Raw)
-		i.received++
 		if out, ok := decode(evidence); ok {
 			i.latest = out
 		}

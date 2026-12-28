@@ -19,35 +19,24 @@ import (
 	"github.com/Project-Helianthus/helianthus-canbusreg/driver"
 )
 
-// TestStorageDeclarationIsRefusedWhenItsIdentifierIsTooLong: the instance key is
-// a part of the identifier. The longest identifier that the host takes is
-// published, and one more byte in the key is refused with the configuration.
-// The common projection is the profile that runs with a key of this length.
-func TestStorageDeclarationIsRefusedWhenItsIdentifierIsTooLong(t *testing.T) {
-	const most, common = 256, `{"profile":"growatt-bms-can-common"}`
+// TestStorageIdentifierFitsWithMaximumAssetAndLabel exercises the owner ID
+// limit at the host boundary, including the longest asset ID SemReg takes.
+func TestStorageIdentifierFitsWithMaximumAssetAndLabel(t *testing.T) {
+	const common = `{"profile":"growatt-bms-can-common"}`
+	asset := semreg.AssetID(strings.Repeat("a", 256))
 	label := strings.Repeat("b", 128)
-	plan := func(key, options string) error {
-		_, err := driver.NewFactory().Plan(semdriver.Config{Instance: key, Enabled: true,
-			Transport: json.RawMessage(`{"interface":"can0"}`), Options: json.RawMessage(options)})
-		return err
-	}
 	for member, kind := range map[string]string{"system": "storage-system", "battery": "storage-battery"} {
 		t.Run(member, func(t *testing.T) {
 			members := `"` + member + `":"` + label + `"`
-			key := strings.Repeat("k", most-len("can//"+kind+"/@"+label))
-			for _, c := range append(storageCases(t), storageCase{name: "common", options: common}) {
-				if err := errors.Join(plan(key, withOwners(c.options, members)), plan(key+"k", c.options)); err != nil {
-					t.Errorf("%s: %v", c.name, err)
-				}
-				if err := plan(key+"k", withOwners(c.options, members)); err == nil || !strings.Contains(err.Error(), label) {
-					t.Errorf("%s: an identifier of %d bytes: %v", c.name, most+1, err)
-				}
-			}
 			ctx, cancel := context.WithTimeout(context.Background(), storageTestLimit)
 			defer cancel()
-			site := openStorageSite(t, ctx, t.TempDir(), storageInstance{key: key, options: withOwners(common, members),
+			site := openStorageSite(t, ctx, t.TempDir(), storageInstance{key: "one", asset: asset, options: withOwners(common, members),
 				records: [][]byte{socketRecord(0x313, 0x14, 0xbe, 0xff, 0xf6, 0xff, 0xf6, 85, 99)}})
-			captureStorageGraph(t, ctx, site, key).requireOwners(t, map[string]string{"can/" + key + "/" + kind + "/@" + label: "current 1"})
+			id := storageAssetPath(asset) + "/" + kind + "/@" + label
+			if err := semreg.ResourceID(id).Validate(); err != nil {
+				t.Fatal(err)
+			}
+			captureStorageAsset(t, ctx, site, asset).requireOwners(t, map[string]string{id: "current 1"})
 		})
 	}
 }
@@ -57,7 +46,7 @@ func TestStorageDeclarationIsRefusedWhenItsIdentifierIsTooLong(t *testing.T) {
 // unknown. The record still publishes the declaration. A record that the
 // projection does not decode does not.
 func TestUnscopedCommonRecordStatesTheDeclaration(t *testing.T) {
-	const home, battery = "can/one/storage-system/@home", "can/one/storage-battery/@stack-a"
+	const home, battery = oneStorageAssetPath + "/storage-system/@home", oneStorageAssetPath + "/storage-battery/@stack-a"
 	ctx, cancel := context.WithTimeout(context.Background(), storageTestLimit)
 	defer cancel()
 	keep := func(f *driver.Factory) semdriver.Factory { return f }
@@ -105,11 +94,20 @@ func (r handedReceiver) Receive(ctx context.Context) (receiver.Record, error) {
 
 func (handedReceiver) Close() error { return nil }
 
-// TestUnscopedRecordOfAnotherInterfaceStatesNothing: the common projection
-// rejects a record that has the identity of another interface, so the record does
-// not publish the declaration. The same record of the opened interface does.
-func TestUnscopedRecordOfAnotherInterfaceStatesNothing(t *testing.T) {
-	const home, battery = "can/one/storage-system/@home", "can/one/storage-battery/@stack-a"
+// TestRecordOfAnotherInterfaceStatesNothing delivers a foreign frame first, then
+// the same record on the opened interface, through the managed receive loop.
+func TestRecordOfAnotherInterfaceStatesNothing(t *testing.T) {
+	for _, c := range append(storageCases(t), storageCase{
+		name: "common", options: `{"profile":"growatt-bms-can-common"}`,
+		record: socketRecord(0x313, 0x14, 0xbe, 0xff, 0xf6, 0xff, 0xf6, 85, 99),
+	}) {
+		t.Run(c.name, func(t *testing.T) { checkStorageRecordInterface(t, c) })
+	}
+}
+
+func checkStorageRecordInterface(t *testing.T, c storageCase) {
+	t.Helper()
+	const home, battery = oneStorageAssetPath + "/storage-system/@home", oneStorageAssetPath + "/storage-battery/@stack-a"
 	ctx, cancel := context.WithTimeout(context.Background(), storageTestLimit)
 	defer cancel()
 	identity := func(name string, index int) canbus.InterfaceIdentity {
@@ -131,7 +129,7 @@ func TestUnscopedRecordOfAnotherInterfaceStatesNothing(t *testing.T) {
 		Clock: projectClock{at: time.Now().Add(time.Second)}, Calendar: &calendar,
 		Instances: []semhost.InstanceConfig{{Kind: driver.Kind, Instance: "one", Enabled: true,
 			Transport: json.RawMessage(`{"interface":"can0"}`),
-			Options:   json.RawMessage(`{"profile":"growatt-bms-can-common","system":"home","battery":"stack-a"}`)}},
+			Options:   json.RawMessage(withOwners(c.options, `"system":"home","battery":"stack-a"`))}},
 	}, factory)
 	if err != nil {
 		t.Fatal(err)
@@ -152,16 +150,22 @@ func TestUnscopedRecordOfAnotherInterfaceStatesNothing(t *testing.T) {
 	for _, step := range []struct {
 		from  canbus.InterfaceIdentity
 		wants bool
-	}{{identity("can1", 1), false}, {identity("can0", 2), false}, {opened, true}} {
-		hand(step.from, socketRecord(0x313, 0x14, 0xbe, 0xff, 0xf6, 0xff, 0xf6, 85, 99))
+	}{{identity("can0", 2), false}, {identity("can1", 1), false}, {opened, true}} {
+		hand(step.from, c.record)
 		hand(opened, socketRecord(0x7FF, 1, 2, 3, 4, 5, 6, 7, 8))
 		g := captureStorageGraph(t, ctx, storageSite{Site: host}, "one")
 		if step.wants {
 			requireSystemBattery(t, g, home, battery, "home", "stack-a")
+			if c.pack != "" {
+				g.requirePack(t, "can/one/"+c.pack)
+			}
 			continue
 		}
 		g.requireRelations(t)
 		g.requireOwners(t, map[string]string{})
+		if len(g.resources) != 0 || len(g.facts) != 0 {
+			t.Errorf("foreign record published resources %v or facts %v", g.resources, g.facts)
+		}
 	}
 }
 
@@ -170,7 +174,7 @@ func TestUnscopedRecordOfAnotherInterfaceStatesNothing(t *testing.T) {
 // for as long as the options state the system. It leaves the graph with the
 // system, also on a silent interface, and does not hold up the withdrawal.
 func TestRestartWithdrawsAnAbsenceWithItsStorageSystem(t *testing.T) {
-	const home, battery = "can/one/storage-system/@home", "can/one/storage-battery/@stack-a"
+	const home, battery = oneStorageAssetPath + "/storage-system/@home", oneStorageAssetPath + "/storage-battery/@stack-a"
 	for _, c := range storageCases(t) {
 		t.Run(c.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), storageTestLimit)
@@ -304,7 +308,7 @@ func stateMeter(ctx context.Context, session semdriver.Session) error {
 			Anchor: semreg.ResourceAnchor{Class: semreg.AnchorEquipment, Basis: semreg.AnchorOperatorSlot, Slot: &slot, Evidence: evidence},
 		}}
 		b.RelationUpserts = []semreg.RelationInstance{{
-			Definition: semreg.CoreElement("relation.meter_measures", "1.0.0"), From: meter, To: "can/one/storage-system/@home",
+			Definition: semreg.CoreElement("relation.meter_measures", "1.0.0"), From: meter, To: sharedStorageAssetPath + "/storage-system/@home",
 			State: semreg.LinkQualified, BasisClass: semreg.RelationGateRule, Basis: evidence, Revision: "1",
 			Origin: semreg.OriginRef{OriginID: "origin.meter", Kind: semreg.OriginNativeObservation,
 				SourceID: &source, SourceEpochID: &epoch, BindingID: &binding, Evidence: evidence},
@@ -330,8 +334,8 @@ func stateMeter(ctx context.Context, session semdriver.Session) error {
 // and the system leaves it after the other source has stopped.
 func TestNativeRelationOfAnotherSourceDoesNotKeepTheEarlierRelation(t *testing.T) {
 	const (
-		home, cabin = "can/one/storage-system/@home", "can/one/storage-system/@cabin"
-		battery     = "can/one/storage-battery/@stack-a"
+		home, cabin = sharedStorageAssetPath + "/storage-system/@home", sharedStorageAssetPath + "/storage-system/@cabin"
+		battery     = sharedStorageAssetPath + "/storage-battery/@stack-a"
 		measured    = "test/meter " + home
 		asset       = semreg.AssetID("asset:synthetic:shared")
 	)

@@ -131,14 +131,15 @@ operator can name both in the options of any Growatt instance:
 
 Each label has 1 to 128 letters, digits, `.`, `_`, `:`, `@` or `-`, and starts
 with a letter or a digit. It names a resource in the asset of its own instance.
-An equal label in another instance is another resource. The `@` before the label
-keeps the identifier apart from every pack, also when the key of another instance
-continues this one. The identifier has at most 256 bytes, with the instance key in
-it. A label that gives a longer one is refused with the configuration.
+Instances in the same asset share each named system or battery of the same kind
+and label. Different assets have separate resources, even when their labels
+match. In the identifiers below, `<asset-digest>` is the lowercase hexadecimal
+SHA-256 of the SemReg home asset ID. The parentless operator slot is
+`sha256:` followed by the lowercase hexadecimal SHA-256 of the resource ID.
 
-| Options of instance `one` | Resources | Relations |
+| Instance options | Resources | Relations |
 | --- | --- | --- |
-| `system` and `battery` | `can/one/storage-system/@home`, `can/one/storage-battery/@stack-a` | `storage.relation.system_battery` from the system to the battery |
+| `system` and `battery` | `can/asset/<asset-digest>/storage-system/@home`, `can/asset/<asset-digest>/storage-battery/@stack-a` | `storage.relation.system_battery` from the system to the battery |
 | only one of them | that resource | none |
 | none | none | none |
 
@@ -151,8 +152,10 @@ common projection without a `selection`, so an instance that is disabled, not
 opened or silent states nothing. They stay when the instance
 stops. When the operator changes or removes a label, the next start withdraws
 what the options no longer state, before the first record and also on a silent
-interface. A relation that another publisher states for the same system or
-battery stays as long as both of its resources stay. A statement that one of them
+interface. Each resource or relation also declared by another CAN instance
+keeps that instance's evidence and stays in the graph. A relation that another
+publisher states for the same system or battery stays as long as both of its
+resources stay. A statement that one of them
 has no such relation stays as long as that resource stays. Only the source of a
 native relation or statement can withdraw it. A system or battery that one names
 stays until that record ends, and the relation from the system to the battery is

@@ -489,6 +489,18 @@ func TestDeclaredQualityFollowsItsInstance(t *testing.T) {
 		t.Errorf("standby leaves the direction %+v", one)
 	}
 
+	// Soft start has a direction and no operating status, so the status ends
+	// inside its fresh time.
+	site.feed(t, storage, status(2))
+	requireEligible(t, site.graph(t), room, operating, charge, discharge)
+	site.feed(t, storage, status(0))
+	starting := site.graph(t)
+	requireEligible(t, starting, room, charge, discharge)
+	requireHeldDirection(starting, "starting")
+	if one, ok := starting[operating]; ok {
+		t.Errorf("soft start leaves the operating status %+v", one)
+	}
+
 	site.change(t, "storage", life.MethodStop, life.ObservedStopped)
 	stopped := site.graph(t)
 	requireEligible(t, stopped, room)
@@ -764,5 +776,102 @@ func TestGreeReplayKeepsNoCapacityThatALaterZeroEnded(t *testing.T) {
 		extReplayFrame(greeAddressedID(8, 0x31), 0x85, 100, 0), extReplayFrame(greeDataID(8, 0x31), 0x85, 0, 0), greeClass(8, 0x30, 0x60))
 	if graph := site.graph(t); len(graph) != 0 {
 		t.Errorf("facts %v from a zero capacity", graph)
+	}
+}
+
+// TestGreeSupersededFaultStaysWithdrawn: the two identifier families observe the
+// overall fault bit of one module. A later non-halt flag of one family gives no
+// state from a fault bit that the other family has since observed again.
+func TestGreeSupersededFaultStaysWithdrawn(t *testing.T) {
+	const fault = "can/one/gree-equipment/module thermal.status.heat_generator_fault"
+	addressed := func(start, bits byte) replay.Frame { return extReplayFrame(greeAddressedID(8, 0x1e), start, bits) }
+	broadcast := func(start, bits byte) replay.Frame { return extReplayFrame(greeDataID(8, 0x1e), start, bits) }
+	const present, clear = "thermal.status.heat_generator_fault.present", "thermal.status.heat_generator_fault.clear"
+	type step struct {
+		frame replay.Frame
+		want  string
+	}
+	for _, tc := range []struct {
+		name  string
+		steps []step
+	}{
+		{"earlier fault", []step{
+			{addressed(0x83, 0x80), present}, {broadcast(0x83, 0), ""}, {addressed(0x8b, 0), ""},
+		}},
+		{"earlier clear state", []step{
+			{addressed(0x83, 0), ""}, {broadcast(0x83, 0x80), present}, {addressed(0x8b, 0), present},
+		}},
+		{"non-halt fault and its end", []step{
+			{addressed(0x83, 0x80), present}, {broadcast(0x83, 0), ""}, {addressed(0x8b, 1), present}, {addressed(0x8b, 0), ""},
+		}},
+		{"one family", []step{
+			{addressed(0x83, 0), ""}, {addressed(0x8b, 0), clear}, {addressed(0x8b, 1), present},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			site := openQualitySite(t, hostInstance("one", "can0", qualityGree))
+			input := site.input(t, "can0")
+			site.feed(t, input, greeClass(8, 0x30, 0x60))
+			for n, step := range tc.steps {
+				site.clock.elapsed.Add(int64(time.Millisecond))
+				site.feed(t, input, step.frame)
+				got := ""
+				if one, ok := site.graph(t)[fault]; ok {
+					got = one.fact.Value.Symbol.Token
+					if n > 0 && step.frame.Data[0] == 0x8b && step.frame.Data[1] != 0 && !slices.Contains(one.fact.Evidence, frameEvidence(rawRecord(step.frame))) {
+						t.Errorf("record %d: evidence %+v leaves out the non-halt flag", n, one.fact.Evidence)
+					}
+				}
+				if got != step.want {
+					t.Fatalf("record %d gives the fault %q, want %q", n, got, step.want)
+				}
+			}
+		})
+	}
+}
+
+// TestGreeReplacementSuppliesItsOwnReadings: another device takes the address of
+// an indoor unit. The readings of the earlier device are not its readings, in
+// either identifier family and with or without a time without a class.
+func TestGreeReplacementSuppliesItsOwnReadings(t *testing.T) {
+	const room = "can/one/thermal-system/room thermal.measurement.air_temperature"
+	indoor, unknown, other := greeClass(32, 0x40, 0x60), greeClass(32, 0x93, 0x60), greeClass(32, 0x41, 0x60)
+	addressedOther := extReplayFrame(greeAddressedID(32, 0x10), 4, 0x41, 0x60)
+	air := func(raw byte) replay.Frame { return extReplayFrame(greeDataID(32, 0x20), 0, raw) }
+	addressedAir := extReplayFrame(greeAddressedID(32, 0x20), 0, 123)
+	for _, tc := range []struct {
+		name    string
+		reading replay.Frame
+		change  []replay.Frame
+	}{
+		{"after a time without a class", air(123), []replay.Frame{unknown, other}},
+		{"a reading of the other family", addressedAir, []replay.Frame{unknown, other}},
+		{"an identity of the other family", air(123), []replay.Frame{unknown, addressedOther}},
+		{"a reading in the time without a class", air(123), []replay.Frame{unknown, air(124), other}},
+		{"the first identifier again", air(123), []replay.Frame{unknown, indoor}},
+		{"without a time without a class", air(123), []replay.Frame{other}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			site := openQualitySite(t, hostInstance("one", "can0", qualityGree))
+			input := site.input(t, "can0")
+			site.feed(t, input, indoor, tc.reading)
+			requireEligible(t, site.graph(t), room)
+			for n, frame := range tc.change {
+				site.clock.elapsed.Add(int64(time.Millisecond))
+				site.feed(t, input, frame)
+				if one, ok := site.graph(t)[room]; ok {
+					t.Fatalf("record %d of the change leaves the temperature %+v", n, one.fact)
+				}
+			}
+			site.feed(t, input, air(130))
+			graph := site.graph(t)
+			requireEligible(t, graph, room)
+			if text := storageText(t, graph[room].fact.Value); text != "303.15 unit.kelvin" {
+				t.Errorf("the replacement measures %s", text)
+			}
+			// The same identifier again is the same device.
+			site.feed(t, input, tc.change[len(tc.change)-1])
+			requireEligible(t, site.graph(t), room)
+		})
 	}
 }

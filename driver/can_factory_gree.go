@@ -324,15 +324,32 @@ var greeOverallFaults = []uint16{0x51, 0x8a}
 func faultTouch(seen map[string]greeTouch, anchor string, family canbusreg.GreeVRFIdentifierFamily, coordinate uint16) (greeTouch, bool) {
 	for _, item := range seen {
 		point := item.point
-		if item.anchor == anchor && point.Key.Family == family && point.Key.Type == 0x1e && point.Row.Kind == canbusreg.GreeVRFDictionaryBit && point.Row.Coordinate == coordinate && point.Present {
+		if !item.former && item.anchor == anchor && point.Key.Family == family && point.Key.Type == 0x1e && point.Row.Kind == canbusreg.GreeVRFDictionaryBit && point.Row.Coordinate == coordinate && point.Present {
 			return item, true
 		}
 	}
 	return greeTouch{}, false
 }
 
+// latestFaultTouch is the last observation of an overall fault bit in either
+// identifier family.
+func latestFaultTouch(seen map[string]greeTouch, anchor string, coordinate uint16) (greeTouch, bool) {
+	var latest greeTouch
+	found := false
+	for _, family := range []canbusreg.GreeVRFIdentifierFamily{canbusreg.GreeVRFData, canbusreg.GreeVRFAddressedData} {
+		item, ok := faultTouch(seen, anchor, family, coordinate)
+		if ok && (!found || compareGreeReceipt(latest, item) < 0) {
+			latest, found = item, true
+		}
+	}
+	return latest, found
+}
+
 // includeRetainedFaults adds a retained overall fault when this fragment
 // covers its non-halt flag and not the fault bit itself.
+// A set flag gives a fault with the fault bit of its own family. A clear flag
+// leaves the state to the fault bit, so the last observation of that bit counts,
+// whichever family gave it: an earlier one no longer holds.
 func (h *greeHold) includeRetainedFaults(fresh []greeTouch) []greeTouch {
 	covered := len(fresh)
 	for _, item := range fresh[:covered] {
@@ -345,6 +362,9 @@ func (h *greeHold) includeRetainedFaults(fresh []greeTouch) []greeTouch {
 				continue
 			}
 			retained, ok := faultTouch(h.seen, item.anchor, point.Key.Family, overall)
+			if ok && !point.Value.Bits[0] {
+				retained, ok = latestFaultTouch(h.seen, item.anchor, overall)
+			}
 			if ok && !slices.ContainsFunc(fresh, func(other greeTouch) bool { return other.key == retained.key }) {
 				fresh = append(fresh, retained)
 			}
@@ -354,8 +374,9 @@ func (h *greeHold) includeRetainedFaults(fresh []greeTouch) []greeTouch {
 }
 
 // greeNonHaltFault returns the retained non-halt flag of an overall fault bit.
-// A clear overall bit takes its state from that flag, so the candidate also
-// cites the frame that observed it.
+// A clear overall bit takes its state from that flag, and so does a set bit that
+// the other family observed again later, so the candidate also cites the frame
+// that observed the flag.
 func (i *instance) greeNonHaltFault(item *greeTouch) *canbusreg.GreeVRFTypedPoint {
 	point := item.point
 	if point.Key.Type != 0x1e || !slices.Contains(greeOverallFaults, point.Row.Coordinate) {
@@ -364,11 +385,12 @@ func (i *instance) greeNonHaltFault(item *greeTouch) *canbusreg.GreeVRFTypedPoin
 	h := greeHoldOf(i)
 	h.mu.Lock()
 	other, ok := faultTouch(h.seen, item.anchor, point.Key.Family, point.Row.Coordinate+1)
+	latest, _ := latestFaultTouch(h.seen, item.anchor, point.Row.Coordinate)
 	h.mu.Unlock()
 	if !ok {
 		return nil
 	}
-	if !point.Value.Bits[0] && other.evidence.RawRecord != item.evidence.RawRecord {
+	if (!point.Value.Bits[0] || latest.key != item.key) && other.evidence.RawRecord != item.evidence.RawRecord {
 		item.hasCause, item.cause = true, other.evidence
 	}
 	return &other.point

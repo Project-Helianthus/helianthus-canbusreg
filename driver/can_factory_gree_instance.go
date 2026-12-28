@@ -54,6 +54,9 @@ type greeTouch struct {
 	// the power frame is part of the mode's evidence.
 	cause    canbusreg.Evidence
 	hasCause bool
+	// former is set when another device has since taken the address. The native
+	// point stays readable, and no fact is evaluated from it.
+	former bool
 }
 
 // greePlace is the configured unit and the point that give one candidate.
@@ -64,7 +67,8 @@ type greePlace struct {
 
 // greeHold.places is the place of every candidate evaluated and not since
 // withdrawn. unstated are those that the latest evaluation leaves without a
-// value.
+// value. devices is the last complete device identifier of each anchor, in
+// either identifier family.
 type greeHold struct {
 	mu       sync.Mutex
 	images   map[string]*canbusreg.GreeVRFRegisterImage
@@ -77,6 +81,7 @@ type greeHold struct {
 	samples  []semdriver.Sample
 	places   map[semreg.CandidateID]greePlace
 	unstated []semreg.CandidateID
+	devices  map[string]uint16
 
 	lifetime   *greeReceiveLifetime
 	identities map[greeIdentityScope]*canbusreg.GreeVRFDeviceIdentity
@@ -96,6 +101,7 @@ func greeHoldOf(i *instance) *greeHold {
 		bindings:   map[semreg.NativeBindingID]semreg.ResourceID{},
 		issued:     map[semreg.CandidateID]semreg.FactCandidate{},
 		places:     map[semreg.CandidateID]greePlace{},
+		devices:    map[string]uint16{},
 		identities: map[greeIdentityScope]*canbusreg.GreeVRFDeviceIdentity{},
 	}
 	actual, _ := greeHolds.LoadOrStore(i, h)
@@ -186,6 +192,7 @@ func (i *instance) retainGree(evidence canbusreg.Evidence) {
 	if identity, changed := h.observeIdentity(image, evidence); identity != nil {
 		class := identity.Class
 		previous := h.classes[anchor]
+		h.replaceDevice(anchor, identity.Identifier)
 		if changed || previous != class {
 			managed = greeTouchesFor(h.seen, anchor)
 		}
@@ -233,11 +240,8 @@ func greeTouchesFor(seen map[string]greeTouch, anchor string) []greeTouch {
 		}
 	}
 	sort.Slice(fresh, func(a, b int) bool {
-		if fresh[a].evidence.Monotonic != fresh[b].evidence.Monotonic {
-			return fresh[a].evidence.Monotonic < fresh[b].evidence.Monotonic
-		}
-		if fresh[a].evidence.Sequence != fresh[b].evidence.Sequence {
-			return fresh[a].evidence.Sequence < fresh[b].evidence.Sequence
+		if order := compareGreeReceipt(fresh[a], fresh[b]); order != 0 {
+			return order < 0
 		}
 		return fresh[a].key < fresh[b].key
 	})
@@ -423,7 +427,7 @@ func (i *instance) greeEvaluations() (map[string]roweval.Evaluation, error) {
 	for _, item := range touched {
 		anchor, ok := i.anchorOf(item.point.Key.Unit)
 		row, bound := greeReadBinding(item.point)
-		if !ok || !bound {
+		if !ok || !bound || item.former {
 			continue
 		}
 		place := greePlace{anchor, row.Point}
@@ -437,8 +441,14 @@ func (i *instance) greeEvaluations() (map[string]roweval.Evaluation, error) {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	held := map[greePlace]bool{}
+	for _, item := range h.seen {
+		if row := item.point.Row; !item.former {
+			held[greePlace{item.anchor, gree.Coordinate{Type: row.Type, Start: row.Coordinate, Kind: row.Kind}}] = true
+		}
+	}
 	for id, place := range h.places {
-		if _, stated := out[string(id)]; !stated && (observed[place] || !greeClassGives(classes[place.anchor], place.point)) {
+		if _, stated := out[string(id)]; !stated && (observed[place] || !held[place] || !greeClassGives(classes[place.anchor], place.point)) {
 			h.unstated = append(h.unstated, id)
 		}
 	}

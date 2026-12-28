@@ -1,6 +1,7 @@
 package driver
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"strconv"
@@ -117,6 +118,27 @@ func (h *greeHold) observeIdentity(image *canbusreg.GreeVRFRegisterImage, eviden
 	return &identity, true
 }
 
+// replaceDevice ends the readings retained from an earlier device when the
+// anchor's address reports another identifier. The replacement supplies its own.
+func (h *greeHold) replaceDevice(anchor string, identifier uint16) {
+	before, known := h.devices[anchor]
+	h.devices[anchor] = identifier
+	if !known || before == identifier {
+		return
+	}
+	for key, item := range h.seen {
+		if item.anchor == anchor {
+			item.former = true
+			h.seen[key] = item
+		}
+	}
+}
+
+// compareGreeReceipt orders two observations by their receipt.
+func compareGreeReceipt(a, b greeTouch) int {
+	return cmp.Or(cmp.Compare(a.evidence.Monotonic, b.evidence.Monotonic), cmp.Compare(a.evidence.Sequence, b.evidence.Sequence))
+}
+
 func (h *greeHold) managedPoints(items []greeTouch, class canbusreg.GreeVRFDeviceClass) []typedPointNote {
 	notes := make([]typedPointNote, 0, len(items))
 	for _, item := range items {
@@ -147,8 +169,8 @@ func greeClassGives(class canbusreg.GreeVRFDeviceClass, point gree.Coordinate) b
 }
 
 // greeUnstated returns the candidates that the latest evaluation leaves without
-// a value: the frame covers their point and the point gives none, or the unit no
-// longer has the class that supplies them.
+// a value: the frame covers their point and the point gives none, another device
+// has taken the address, or the unit no longer has the class that supplies them.
 func (i *instance) greeUnstated() []semreg.CandidateID {
 	if i.config.Options.Profile != ProfileGree {
 		return nil

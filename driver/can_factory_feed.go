@@ -63,6 +63,7 @@ func (i *instance) publishReceived(ctx context.Context, session semdriver.Sessio
 	facts := orderedFacts(evals)
 	unstated := i.publishedOf(bms.Unstated(i.template(evidence).CandidateID, evals))
 	unstated = append(unstated, i.publishedOf(unplaced)...)
+	unstated = append(unstated, i.publishedOf(i.greeUnstated())...)
 	if len(facts) == 0 && len(unstated) == 0 && !i.greeStructureReady() {
 		// A record can give native values only, such as a PCS gauge frame, or
 		// values without a scope. It admits the instance's declaration as any
@@ -452,6 +453,7 @@ func (i *instance) stage(ctx context.Context, session semdriver.Session, evidenc
 	for _, id := range unstated {
 		delete(i.published, id)
 	}
+	i.forgetGree(unstated)
 	for _, fact := range facts {
 		if i.published == nil {
 			i.published = map[semreg.CandidateID]semreg.Uint64{}

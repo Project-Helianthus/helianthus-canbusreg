@@ -2,9 +2,11 @@ package driver
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 
 	canbusreg "github.com/Project-Helianthus/helianthus-canbusreg"
+	"github.com/Project-Helianthus/helianthus-canbusreg/driver/rows/gree"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 )
@@ -134,4 +136,42 @@ func (h *greeHold) managedPoints(items []greeTouch, class canbusreg.GreeVRFDevic
 		notes = append(notes, note)
 	}
 	return notes
+}
+
+// greeClassGives reports whether a unit of the decoded class supplies the point.
+// A unit without a decoded class supplies none.
+func greeClassGives(class canbusreg.GreeVRFDeviceClass, point gree.Coordinate) bool {
+	return class != 0 && slices.ContainsFunc(gree.ReadRows(), func(row gree.ReadBinding) bool {
+		return row.Point == point && (row.Class == 0 || row.Class == class)
+	})
+}
+
+// greeUnstated returns the candidates that the latest evaluation leaves without
+// a value: the frame covers their point and the point gives none, or the unit no
+// longer has the class that supplies them.
+func (i *instance) greeUnstated() []semreg.CandidateID {
+	if i.config.Options.Profile != ProfileGree {
+		return nil
+	}
+	h := greeHoldOf(i)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	unstated := slices.Clone(h.unstated)
+	slices.Sort(unstated)
+	return unstated
+}
+
+// forgetGree drops the withdrawn candidates. The host holds none of them, so a
+// later observation starts again at the first revision.
+func (i *instance) forgetGree(withdrawn []semreg.CandidateID) {
+	if i.config.Options.Profile != ProfileGree || len(withdrawn) == 0 {
+		return
+	}
+	h := greeHoldOf(i)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, id := range withdrawn {
+		delete(h.issued, id)
+		delete(h.places, id)
+	}
 }

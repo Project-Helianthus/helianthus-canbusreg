@@ -82,9 +82,12 @@ func declaredPoints() map[gree.Coordinate]bool {
 // The elements the bound rows also give and this list leaves out are
 // storage.capacity.remaining, storage.capacity.full_charge,
 // storage.cell.voltage_maximum, storage.cell.voltage_minimum,
-// thermal.mode.terminal_unit, thermal.status.terminal_unit_fault and
-// thermal.status.terminal_unit_operation: the table contradicts itself on the
-// first four and has no row for the last three. Their facts stay unpromoted.
+// storage.status.charge_direction, thermal.mode.terminal_unit,
+// thermal.status.terminal_unit_fault and
+// thermal.status.terminal_unit_operation. The table contradicts itself on the
+// first four. For the charge direction it establishes only the coarse operating
+// state, and neither published target maps the exact direction. It has no row
+// for the last three. Their facts stay unpromoted.
 var promotedElements = map[semreg.DefinitionID]bool{
 	"storage.state.soc":                                       true,
 	"storage.state.soh":                                       true,
@@ -96,7 +99,6 @@ var promotedElements = map[semreg.DefinitionID]bool{
 	"storage.limit.charge_current":                            true,
 	"storage.limit.discharge_current":                         true,
 	"storage.status.operating":                                true,
-	"storage.status.charge_direction":                         true,
 	"storage.status.protection":                               true,
 	"storage.status.warning":                                  true,
 	"storage.status.faults":                                   true,

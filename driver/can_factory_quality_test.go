@@ -472,10 +472,22 @@ func TestDeclaredQualityFollowsItsInstance(t *testing.T) {
 	storage := site.input(t, "can1")
 	site.feed(t, storage, status(2))
 	before := site.graph(t)
-	requireEligible(t, before, room, direction, operating, charge, discharge)
+	requireEligible(t, before, room, operating, charge, discharge)
+	requireHeldDirection := func(graph map[string]committed, want string) {
+		t.Helper()
+		one, ok := graph[direction]
+		if !ok || one.quality() != "qualified/unpromoted" || storageText(t, one.fact.Value) != want {
+			t.Errorf("direction %+v, want %s without promotion", one, want)
+		}
+	}
+	requireHeldDirection(before, "charging")
 
 	site.feed(t, storage, status(1))
-	requireEligible(t, site.graph(t), room, operating, charge, discharge)
+	standby := site.graph(t)
+	requireEligible(t, standby, room, operating, charge, discharge)
+	if one, ok := standby[direction]; ok {
+		t.Errorf("standby leaves the direction %+v", one)
+	}
 
 	site.change(t, "storage", life.MethodStop, life.ObservedStopped)
 	stopped := site.graph(t)
@@ -486,10 +498,8 @@ func TestDeclaredQualityFollowsItsInstance(t *testing.T) {
 	requireEligible(t, site.graph(t), room)
 	site.feed(t, replacement, status(3))
 	after := site.graph(t)
-	requireEligible(t, after, room, direction, operating, charge, discharge)
-	if got := storageText(t, after[direction].fact.Value); got != "discharging" {
-		t.Errorf("direction %s after the replacement", got)
-	}
+	requireEligible(t, after, room, operating, charge, discharge)
+	requireHeldDirection(after, "discharging")
 	if *after[direction].fact.DriverGeneration == *before[direction].fact.DriverGeneration && *after[direction].fact.SourceEpochID == *before[direction].fact.SourceEpochID {
 		t.Error("the replacement publishes under the earlier generation")
 	}
@@ -643,7 +653,7 @@ func TestPromotedElementsAreBoundAndTheOthersAreNamed(t *testing.T) {
 	slices.Sort(held)
 	want := []string{
 		"storage.capacity.full_charge", "storage.capacity.remaining", "storage.cell.voltage_maximum", "storage.cell.voltage_minimum",
-		"thermal.mode.terminal_unit", "thermal.status.terminal_unit_fault", "thermal.status.terminal_unit_operation",
+		"storage.status.charge_direction", "thermal.mode.terminal_unit", "thermal.status.terminal_unit_fault", "thermal.status.terminal_unit_operation",
 	}
 	if !slices.Equal(held, want) {
 		t.Errorf("elements without promotion %v, want %v", held, want)
@@ -671,5 +681,88 @@ func TestDisagreeingUnitsOfOneZoneGiveNoConsumerValue(t *testing.T) {
 	requireEligible(t, graph)
 	if one := graph[room]; one.alone || !one.conflict || one.quality() != "qualified/promoted" {
 		t.Errorf("zone temperature %+v, want two declared candidates in conflict", one)
+	}
+}
+
+// TestGreeValueThatNoLongerHoldsIsWithdrawn: a later record of the same point
+// that gives no value, or an identity without a class, takes the earlier value
+// at once and not at the end of its age. The other values stay, and a later
+// observation is published again.
+func TestGreeValueThatNoLongerHoldsIsWithdrawn(t *testing.T) {
+	const (
+		options = `{"profile":"gree-vrf-can","cache_age":2000000000,"units":[` +
+			`{"anchor":"terminal","unit":32,"zones":[{"zone":"room","basis":"supply","priority":1}]},` +
+			`{"anchor":"module","unit":8},{"anchor":"other","unit":9}]}`
+		room      = "can/one/thermal-system/room thermal.measurement.air_temperature"
+		setpoint  = "can/one/thermal-system/room thermal.setpoint.temperature_setpoint"
+		operation = "can/one/gree-equipment/module thermal.status.heat_generator_operation"
+		peer      = "can/one/gree-equipment/other thermal.status.heat_generator_operation"
+		fault     = "can/one/gree-equipment/module thermal.status.heat_generator_fault"
+	)
+	indoor, module, other := greeClass(32, 0x40, 0x60), greeClass(8, 0x30, 0x60), greeClass(9, 0x30, 0x60)
+	air := extReplayFrame(greeDataID(32, 0x20), 0, 123)
+	target := extReplayFrame(greeDataID(32, 0x73), 0, 230, 0)
+	running := func(unit uint32, low byte) replay.Frame { return extReplayFrame(greeDataID(unit, 0x31), 0x85, low, 0) }
+	for _, tc := range []struct {
+		name          string
+		first         []replay.Frame
+		before        []string
+		last          replay.Frame
+		after         []string
+		again         []replay.Frame
+		withdrawnName string
+	}{
+		{
+			name: "zero running capacity", first: []replay.Frame{module, other, running(8, 100), running(9, 100)},
+			before: []string{operation, peer}, last: running(8, 0), after: []string{peer},
+			again: []replay.Frame{running(8, 50)}, withdrawnName: operation,
+		},
+		{
+			name: "zero running capacity in the other family", first: []replay.Frame{module, other, extReplayFrame(greeAddressedID(8, 0x31), 0x85, 100, 0), running(9, 100)},
+			before: []string{operation, peer}, last: running(8, 0), after: []string{peer},
+			again: []replay.Frame{running(8, 50)}, withdrawnName: operation,
+		},
+		{
+			// The byte from 83 ends at 8a. Its clear state needs the flag at 8b.
+			name: "clear fault without its non-halt flag", first: []replay.Frame{module, running(8, 100), extReplayFrame(greeDataID(8, 0x1e), 0x83, 0x80)},
+			before: []string{operation, fault}, last: extReplayFrame(greeDataID(8, 0x1e), 0x83, 0), after: []string{operation},
+			again: []replay.Frame{extReplayFrame(greeDataID(8, 0x1e), 0x83, 0x80)}, withdrawnName: fault,
+		},
+		{
+			name: "only indoor unit without a class", first: []replay.Frame{indoor, air},
+			before: []string{room}, last: greeClass(32, 0x93, 0x60), after: nil,
+			again: []replay.Frame{greeClass(32, 0x41, 0x60), air}, withdrawnName: room,
+		},
+		{
+			name: "indoor unit without a class beside a module", first: []replay.Frame{indoor, module, air, target, running(8, 100)},
+			before: []string{room, setpoint, operation}, last: greeClass(32, 0x93, 0x60), after: []string{operation},
+			again: []replay.Frame{greeClass(32, 0x41, 0x60), air, target}, withdrawnName: room,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			site := openQualitySite(t, hostInstance("one", "can0", options))
+			input := site.input(t, "can0")
+			site.feed(t, input, tc.first...)
+			requireEligible(t, site.graph(t), tc.before...)
+			site.feed(t, input, tc.last)
+			graph := site.graph(t)
+			requireEligible(t, graph, tc.after...)
+			if one, ok := graph[tc.withdrawnName]; ok {
+				t.Errorf("%s stays in the graph as %+v", tc.withdrawnName, one)
+			}
+			site.feed(t, input, tc.again...)
+			requireEligible(t, site.graph(t), tc.before...)
+		})
+	}
+}
+
+// TestGreeReplayKeepsNoCapacityThatALaterZeroEnded: the class arrives after a
+// running capacity of one family and a later zero of the other.
+func TestGreeReplayKeepsNoCapacityThatALaterZeroEnded(t *testing.T) {
+	site := openQualitySite(t, hostInstance("one", "can0", qualityGree))
+	site.feed(t, site.input(t, "can0"),
+		extReplayFrame(greeAddressedID(8, 0x31), 0x85, 100, 0), extReplayFrame(greeDataID(8, 0x31), 0x85, 0, 0), greeClass(8, 0x30, 0x60))
+	if graph := site.graph(t); len(graph) != 0 {
+		t.Errorf("facts %v from a zero capacity", graph)
 	}
 }

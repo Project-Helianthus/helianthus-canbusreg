@@ -56,6 +56,15 @@ type greeTouch struct {
 	hasCause bool
 }
 
+// greePlace is the configured unit and the point that give one candidate.
+type greePlace struct {
+	anchor string
+	point  gree.Coordinate
+}
+
+// greeHold.places is the place of every candidate evaluated and not since
+// withdrawn. unstated are those that the latest evaluation leaves without a
+// value.
 type greeHold struct {
 	mu       sync.Mutex
 	images   map[string]*canbusreg.GreeVRFRegisterImage
@@ -66,6 +75,8 @@ type greeHold struct {
 	bindings map[semreg.NativeBindingID]semreg.ResourceID
 	issued   map[semreg.CandidateID]semreg.FactCandidate
 	samples  []semdriver.Sample
+	places   map[semreg.CandidateID]greePlace
+	unstated []semreg.CandidateID
 
 	lifetime   *greeReceiveLifetime
 	identities map[greeIdentityScope]*canbusreg.GreeVRFDeviceIdentity
@@ -84,6 +95,7 @@ func greeHoldOf(i *instance) *greeHold {
 		seen:       map[string]greeTouch{},
 		bindings:   map[semreg.NativeBindingID]semreg.ResourceID{},
 		issued:     map[semreg.CandidateID]semreg.FactCandidate{},
+		places:     map[semreg.CandidateID]greePlace{},
 		identities: map[greeIdentityScope]*canbusreg.GreeVRFDeviceIdentity{},
 	}
 	actual, _ := greeHolds.LoadOrStore(i, h)
@@ -398,6 +410,7 @@ func (i *instance) greeEvaluations() (map[string]roweval.Evaluation, error) {
 	h.mu.Lock()
 	h.bindings = map[semreg.NativeBindingID]semreg.ResourceID{}
 	h.samples = nil
+	h.unstated = nil
 	touched := append([]greeTouch(nil), h.touched...)
 	bridge := h.bridge
 	classes := maps.Clone(h.classes)
@@ -406,13 +419,28 @@ func (i *instance) greeEvaluations() (map[string]roweval.Evaluation, error) {
 	if bridge == "" {
 		return out, nil
 	}
+	observed := map[greePlace]bool{}
 	for _, item := range touched {
 		anchor, ok := i.anchorOf(item.point.Key.Unit)
 		row, bound := greeReadBinding(item.point)
 		if !ok || !bound {
 			continue
 		}
+		place := greePlace{anchor, row.Point}
+		observed[place] = true
+		// The touched points are in the order of their receipt. An earlier
+		// observation of this point, in the other family, no longer holds.
+		h.mu.Lock()
+		maps.DeleteFunc(out, func(id string, _ roweval.Evaluation) bool { return h.places[semreg.CandidateID(id)] == place })
+		h.mu.Unlock()
 		i.evaluateGreePoint(out, item, row, anchor, classes[anchor], bridge)
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for id, place := range h.places {
+		if _, stated := out[string(id)]; !stated && (observed[place] || !greeClassGives(classes[place.anchor], place.point)) {
+			h.unstated = append(h.unstated, id)
+		}
 	}
 	return out, nil
 }
@@ -514,6 +542,7 @@ func (i *instance) admitGree(out map[string]roweval.Evaluation, item greeTouch, 
 	issued := h.issue(declareGreeQuality(at, *result.Evaluation.Candidate))
 	result.Evaluation.Candidate = &issued
 	h.bindings[binding] = resource
+	h.places[issued.CandidateID] = greePlace{in.Equipment.Anchor.Slot, at}
 	if result.Source != nil {
 		h.samples = append(h.samples, semdriver.Sample{
 			From: *result.Source, Candidate: issued,

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Project-Helianthus/helianthus-canbus"
+	"github.com/Project-Helianthus/helianthus-canbus/periodic"
 	"github.com/Project-Helianthus/helianthus-canbus/receiver"
 	semhost "github.com/Project-Helianthus/helianthus-semreg/semreg/host"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/runtime/life"
@@ -813,7 +814,8 @@ func TestGreeReplayGivesWhatAKnownClassGives(t *testing.T) {
 // overall fault bit of one module. A later non-halt flag of one family gives no
 // state from a fault bit that the other family has since observed again, and it
 // does not give a later fault the receipt of an earlier observation, which can be
-// older than the cache age of 2 s. Each state is in current output and cites the
+// older than the cache age of 2 s. A set flag after the fault bits have reached that
+// age gives a fault with its own receipt. Each state is in current output and cites the
 // record with the given index. Its receipt is not older than that of a state before
 // it, withdrawn or not: the source table of the host drops an older one. The records give the same state whether the class
 // arrives before, between or after them.
@@ -822,7 +824,8 @@ func TestGreeSupersededFaultStaysWithdrawn(t *testing.T) {
 	addressed := func(span ...byte) replay.Frame { return extReplayFrame(greeAddressedID(8, 0x1e), span...) }
 	broadcast := func(span ...byte) replay.Frame { return extReplayFrame(greeDataID(8, 0x1e), span...) }
 	const present, clear = "thermal.status.heat_generator_fault.present", "thermal.status.heat_generator_fault.clear"
-	const soon, late = time.Millisecond, 1200 * time.Millisecond
+	const soon, late, second = time.Millisecond, 1200 * time.Millisecond, time.Second
+	other := broadcast(0, 0) // covers neither the fault bit nor its flag
 	type step struct {
 		frame replay.Frame
 		want  string
@@ -864,6 +867,22 @@ func TestGreeSupersededFaultStaysWithdrawn(t *testing.T) {
 		{"non-halt faults of both families after a clear state", soon, []step{
 			{addressed(0x83, 0), "", 0}, {broadcast(0x83, 0, 0), clear, 1}, {addressed(0x8b, 1), present, 2},
 			{broadcast(0x8b, 1), present, 3}, {addressed(0x8b, 0), present, 3}, {broadcast(0x8b, 0), "", 0}, {broadcast(0x83, 0x80), present, 6},
+		}},
+		{"non-halt fault after the faults of both families aged", 2 * second, []step{
+			{addressed(0x83, 0x80), present, 0}, {broadcast(0x83, 0x80), present, 1}, {addressed(0x8b, 1), present, 2},
+			{addressed(0x8b, 1), present, 3}, {addressed(0x8b, 0), "", 0}, {broadcast(0x83, 0x80), present, 5},
+		}},
+		{"non-halt fault after the fault of its own family aged", 2 * second, []step{
+			{addressed(0x83, 0x80), present, 0}, {addressed(0x8b, 1), present, 1}, {addressed(0x83, 0, 0), clear, 2},
+		}},
+		{"non-halt fault after aged faults and a clear flag of the other family", second, []step{
+			{addressed(0x83, 0x80), present, 0}, {broadcast(0x83, 0x80), present, 1}, {other, present, 1},
+			{addressed(0x8b, 1), present, 3}, {broadcast(0x8b, 0), present, 3}, {addressed(0x8b, 0), "", 0},
+		}},
+		{"non-halt faults of both families after aged faults", second, []step{
+			{addressed(0x83, 0x80), present, 0}, {broadcast(0x83, 0x80), present, 1}, {other, present, 1},
+			{addressed(0x8b, 1), present, 3}, {broadcast(0x8b, 1), present, 4}, {addressed(0x8b, 1), present, 4},
+			{addressed(0x8b, 1), present, 6}, {addressed(0x8b, 0), "", 0},
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -910,7 +929,9 @@ func TestGreeSupersededFaultStaysWithdrawn(t *testing.T) {
 // an indoor unit. The readings of the earlier device are not its readings, in
 // either identifier family and with or without a time without a class. Only the data
 // family shows a replacement: the unit of an addressed frame is its destination, so
-// another profile word in it ends no reading and takes no class.
+// another profile word in it ends no reading and takes no class. The setting path
+// follows the last complete word of either family: without an indoor class in it, the
+// declared owner of the setting sends nothing.
 func TestGreeReplacementSuppliesItsOwnReadings(t *testing.T) {
 	const room = "can/one/thermal-system/room thermal.measurement.air_temperature"
 	indoor, unknown, other := greeClass(32, 0x40, 0x60), greeClass(32, 0x93, 0x60), greeClass(32, 0x41, 0x60)
@@ -931,6 +952,39 @@ func TestGreeReplacementSuppliesItsOwnReadings(t *testing.T) {
 		requireEligible(t, site.graph(t), room, setpoint)
 		site.feed(t, input, other)
 		requireEligible(t, site.graph(t))
+
+		inst := greeReady(t, GreeUnits{{Anchor: "terminal", Unit: 32, Zones: []GreeZoneRelation{{Zone: "room", Basis: "supply", SettingOwner: true}}}})
+		clock := liveClock()
+		sender := periodic.NewSimulated(clock.Now)
+		path, err := NewPath(inst.config, input.identity, sender, clock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(path.Stop)
+		inst.send = path
+		zone, err := ZoneKey(testBridge, inst.key, "room").Ref()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for n, record := range []struct {
+			id    uint32
+			word  [2]byte
+			sends bool
+		}{
+			{greeDataID(32, 0x10), [2]byte{0x40, 0x60}, true},
+			{greeAddressedID(32, 0x10), word, name == "another indoor unit"},
+			{greeDataID(32, 0x10), [2]byte{0x40, 0x60}, true},
+		} {
+			before, want := len(sender.Frames()), 0
+			if record.sends {
+				want = 1
+			}
+			inst.retainGree(greeFrame(t, uint64(n+1), time.Duration(n+1)*time.Millisecond, record.id, []byte{4, record.word[0], record.word[1]}))
+			err := path.SendSetTemperature(zone, kelvinOf("29615", -2), nil)
+			if sent := len(sender.Frames()) - before; sent != want || (err == nil) != record.sends {
+				t.Errorf("%s, record %d: %d setting frames and the error %v, want %d", name, n, sent, err, want)
+			}
+		}
 	}
 	for _, tc := range []struct {
 		name    string

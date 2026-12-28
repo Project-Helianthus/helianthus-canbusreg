@@ -22,14 +22,16 @@
   identifier family does not return after a later one of the other family.
 - A profile word in an addressed Gree VRF frame withdraws nothing where the data
   family has given the unit its class: such a frame names its destination and not
-  its sender.
+  its sender. The setting path is unchanged: such a word without an indoor class
+  still ends the sending of settings to the unit.
 - A Gree VRF non-halt fault that follows a clear state of the other identifier
-  family has the time of its flag, so the host no longer drops it as older. After
-  it, the clear state waits for a new record of the fault bit.
+  family, or a fault bit that is no longer fresh, has the time of its flag and also
+  cites the frame of the flag. After it, a state without the flag waits for a new
+  record of the fault bit.
 - The operating mode of an indoor unit waits for the power state of the device
   that has the address now, not that of an earlier one.
 - The operating status of a Growatt pack is withdrawn at soft start, which has
   no operating status.
 - A withdrawal that the host refuses, of a Gree VRF or a Growatt fact, stays due
   until the host takes it or a new value of the same fact.
-- Direction marks, validity, freshness and evidence do not change.
+- Direction marks, validity and the freshness window do not change.

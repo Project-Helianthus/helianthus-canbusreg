@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"sort"
 	"sync"
+	"time"
 
 	"github.com/Project-Helianthus/helianthus-canbus"
 
@@ -69,7 +70,11 @@ type greePlace struct {
 // withdrawn. unstated are those that the latest evaluation left without a value.
 // devices is the last complete device identifier that the data family reported for
 // each anchor. raised is the last non-halt flag of each overall fault that gave a
-// fault with its own receipt.
+// fault with its own receipt, and window is the time for which a value is fresh.
+//
+// classes give the read facts. targets are the classes for the setting path: that
+// of the last complete device identifier in either family, and none where it has
+// no class.
 //
 // due is kept for every profile, not only for Gree: the published candidates
 // that ended and whose withdrawal, or a later value, no commit has taken yet.
@@ -77,6 +82,7 @@ type greeHold struct {
 	mu       sync.Mutex
 	images   map[string]*canbusreg.GreeVRFRegisterImage
 	classes  map[string]canbusreg.GreeVRFDeviceClass
+	targets  map[string]canbusreg.GreeVRFDeviceClass
 	bridge   semdriver.BridgeID
 	touched  []greeTouch
 	seen     map[string]greeTouch
@@ -87,6 +93,7 @@ type greeHold struct {
 	unstated []semreg.CandidateID
 	devices  map[string]uint16
 	raised   map[string]greeTouch
+	window   time.Duration
 	due      map[semreg.CandidateID]bool
 
 	lifetime   *greeReceiveLifetime
@@ -103,12 +110,14 @@ func greeHoldOf(i *instance) *greeHold {
 	h := &greeHold{
 		images:     map[string]*canbusreg.GreeVRFRegisterImage{},
 		classes:    map[string]canbusreg.GreeVRFDeviceClass{},
+		targets:    map[string]canbusreg.GreeVRFDeviceClass{},
 		seen:       map[string]greeTouch{},
 		bindings:   map[semreg.NativeBindingID]semreg.ResourceID{},
 		issued:     map[semreg.CandidateID]semreg.FactCandidate{},
 		places:     map[semreg.CandidateID]greePlace{},
 		devices:    map[string]uint16{},
 		raised:     map[string]greeTouch{},
+		window:     i.config.Options.CacheAge,
 		due:        map[semreg.CandidateID]bool{},
 		identities: map[greeIdentityScope]*canbusreg.GreeVRFDeviceIdentity{},
 	}
@@ -134,12 +143,12 @@ func (i *instance) rebindGreePath(path *Path) {
 	h := greeHoldOf(i)
 	h.mu.Lock()
 	bridge := h.bridge
-	classes := maps.Clone(h.classes)
+	targets := maps.Clone(h.targets)
 	h.mu.Unlock()
 	if bridge == "" {
 		return
 	}
-	_ = path.BindGree(bridge, i.key, i.config.Options.Units, classes)
+	_ = path.BindGree(bridge, i.key, i.config.Options.Units, targets)
 }
 
 func (i *instance) rebindGree() {
@@ -200,9 +209,14 @@ func (i *instance) retainGree(evidence canbusreg.Evidence) {
 	if identity, changed := h.observeIdentity(image, evidence); identity != nil {
 		class := identity.Class
 		previous := h.classes[anchor]
+		if class == 0 {
+			delete(h.targets, anchor)
+		} else {
+			h.targets[anchor] = class
+		}
 		// The unit of an addressed frame is its destination, and nothing names
 		// the sender. Its word shows no replacement, and it gives a class only
-		// where the data family gives none.
+		// where the data family gives none. This is for the read facts only.
 		if id.Family == canbusreg.GreeVRFData {
 			h.replaceDevice(anchor, identity.Identifier)
 		} else if h.dataFamilyClass(key) != 0 {
@@ -488,7 +502,10 @@ func (i *instance) evaluateGreePoint(out map[string]roweval.Evaluation, item gre
 	}
 	if row.Field == gree.ModuleOperation || row.Field == gree.ModuleFault {
 		priority := certification.LowestPriority
-		nonHalt := i.greeNonHaltFault(&item)
+		nonHalt, holds := i.greeNonHaltFault(&item)
+		if !holds {
+			return
+		}
 		i.admitGree(out, item, point, gree.ReadInput{
 			Equipment: eq, Subject: eq.Producer, Dimension: string(eq.Producer.ID), Priority: &priority,
 			NonHaltFault: nonHalt,

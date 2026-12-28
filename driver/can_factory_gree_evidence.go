@@ -150,6 +150,38 @@ func compareGreeReceipt(a, b greeTouch) int {
 	return cmp.Or(cmp.Compare(a.evidence.Monotonic, b.evidence.Monotonic), cmp.Compare(a.evidence.Sequence, b.evidence.Sequence))
 }
 
+// agedAt reports whether a value with the receipt of the item is no longer fresh
+// when the later observation arrives.
+func (h *greeHold) agedAt(item, later greeTouch) bool {
+	return later.evidence.Monotonic-item.evidence.Monotonic >= h.window
+}
+
+// faultReceipt is the observation whose receipt the fault of an overall bit has:
+// the non-halt flag of its family after a fault raised since the bit, and the bit
+// itself otherwise.
+func faultReceipt(seen map[string]greeTouch, overall, raised greeTouch) greeTouch {
+	flag, ok := faultTouch(seen, overall.anchor, overall.point.Key.Family, overall.point.Row.Coordinate+1)
+	if ok && flag.point.Value.Bits[0] && compareGreeReceipt(overall, raised) < 0 && compareGreeReceipt(overall, flag) < 0 {
+		return flag
+	}
+	return overall
+}
+
+// standingFault is the overall bit that gives the state after a clear non-halt
+// flag: the last observation, or the bit in the family of a flag that has raised
+// a fault since and is still set.
+func (h *greeHold) standingFault(latest, raised greeTouch) greeTouch {
+	if compareGreeReceipt(latest, raised) >= 0 {
+		return latest
+	}
+	family, coordinate := raised.point.Key.Family, latest.point.Row.Coordinate
+	flag, set := faultTouch(h.seen, latest.anchor, family, coordinate+1)
+	if bit, ok := faultTouch(h.seen, latest.anchor, family, coordinate); ok && set && flag.point.Value.Bits[0] {
+		return bit
+	}
+	return latest
+}
+
 // replayTouches returns one anchor's retained points in the order in which they
 // gave their state. Learning the class replays every family under one candidate,
 // so the point that remains has to be the one that a known class would have

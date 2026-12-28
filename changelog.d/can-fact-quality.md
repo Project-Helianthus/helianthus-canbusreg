@@ -27,7 +27,9 @@
 - A Gree VRF non-halt fault that follows a clear state of the other identifier
   family, or a fault bit that is no longer fresh, has the time of its flag and also
   cites the frame of the flag. After it, a state without the flag waits for a new
-  record of the fault bit.
+  record of the fault bit. Until then each set flag of either family counts: a clear
+  or aged flag of one family does not end the fault of the other, which keeps its
+  own time.
 - The operating mode of an indoor unit waits for the power state of the device
   that has the address now, not that of an earlier one.
 - The operating status of a Growatt pack is withdrawn at soft start, which has

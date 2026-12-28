@@ -367,11 +367,11 @@ func greeFaultKey(anchor string, coordinate uint16) string {
 // observation of that bit, in the other family, already gives one that is still
 // fresh: the earlier receipt would end that fault too soon. A clear flag leaves
 // the state to the fault bit, so the last observation of that bit counts,
-// whichever family gave it: an earlier one no longer holds. A later flag of the
-// other family that is still set keeps its fault.
+// whichever family gave it: an earlier one no longer holds.
 // A set flag that gives a fault with a bit older than the last state, or with one
 // that is no longer fresh, is noted in raised, because the fault then has the
-// receipt of the flag.
+// receipt of the flag. From then until the next observation of the bit, each set
+// flag gives a fault of its own, and a clear flag ends only that of its family.
 func (h *greeHold) includeRetainedFaults(fresh []greeTouch) []greeTouch {
 	covered := len(fresh)
 	for _, item := range fresh[:covered] {
@@ -386,17 +386,17 @@ func (h *greeHold) includeRetainedFaults(fresh []greeTouch) []greeTouch {
 			retained, ok := faultTouch(h.seen, item.anchor, point.Key.Family, overall)
 			latest, _ := latestFaultTouch(h.seen, item.anchor, overall)
 			name := greeFaultKey(item.anchor, overall)
-			before := h.raised[name]
+			before := h.raised[name].newest
 			switch {
 			case !ok:
 			case !point.Value.Bits[0]:
-				retained = h.standingFault(latest, before)
-			case givesFault(h.seen, latest) && !h.agedAt(faultReceipt(h.seen, latest, before), item):
+				retained = h.standingFault(name, latest, item)
+			case compareGreeReceipt(latest, before) >= 0 && givesFault(h.seen, latest) && !h.agedAt(latest, item):
 				retained = latest
 			}
 			if ok && point.Value.Bits[0] && retained.point.Key.Family == point.Key.Family && compareGreeReceipt(before, item) < 0 &&
 				(compareGreeReceipt(retained, latest) < 0 || compareGreeReceipt(retained, before) < 0 || h.agedAt(retained, item)) {
-				h.raised[name] = item
+				h.raised[name] = greeRaised{newest: item, holds: item.key}
 			}
 			if ok && !slices.ContainsFunc(fresh, func(other greeTouch) bool { return other.key == retained.key }) {
 				fresh = append(fresh, retained)
@@ -415,7 +415,10 @@ func (h *greeHold) includeRetainedFaults(fresh []greeTouch) []greeTouch {
 // The host drops a value whose receipt is older than that of the value it holds.
 // A set flag gives a fault whatever the bit says, so where the other family has
 // given a later state, or the bit is no longer fresh, the fault has the receipt of
-// the flag. After such a fault, a bit and a flag observed before it give no state.
+// the flag, and it cites every other flag that is live beside it. After such a
+// fault, a bit observed before it gives no state without a live flag. A live flag
+// older than that fault gives its own candidate, because the host compares receipts
+// within one candidate.
 func (i *instance) greeNonHaltFault(item *greeTouch) (*canbusreg.GreeVRFTypedPoint, bool) {
 	point := item.point
 	if point.Key.Type != 0x1e || !slices.Contains(greeOverallFaults, point.Row.Coordinate) {
@@ -423,17 +426,26 @@ func (i *instance) greeNonHaltFault(item *greeTouch) (*canbusreg.GreeVRFTypedPoi
 	}
 	h := greeHoldOf(i)
 	h.mu.Lock()
+	defer h.mu.Unlock()
 	other, ok := faultTouch(h.seen, item.anchor, point.Key.Family, point.Row.Coordinate+1)
 	latest, _ := latestFaultTouch(h.seen, item.anchor, point.Row.Coordinate)
 	raised := h.raised[greeFaultKey(item.anchor, point.Row.Coordinate)]
-	ended := compareGreeReceipt(*item, raised) < 0
-	h.mu.Unlock()
+	ended := compareGreeReceipt(*item, raised.newest) < 0
 	if !ok {
 		return nil, !ended
 	}
 	if other.point.Value.Bits[0] && (ended || compareGreeReceipt(*item, latest) < 0) && compareGreeReceipt(*item, other) < 0 {
+		if raised.holds != other.key {
+			return nil, false
+		}
 		item.hasCause, item.cause, item.evidence = true, item.evidence, other.evidence
-		return &other.point, compareGreeReceipt(*item, raised) >= 0
+		item.outlives = compareGreeReceipt(other, raised.newest) < 0
+		for _, flag := range h.liveFlags(latest, other) {
+			if flag.key != other.key {
+				item.beside = append(item.beside, flag.evidence)
+			}
+		}
+		return &other.point, true
 	}
 	if (!point.Value.Bits[0] || latest.key != item.key) && other.evidence.RawRecord != item.evidence.RawRecord {
 		item.hasCause, item.cause = true, other.evidence

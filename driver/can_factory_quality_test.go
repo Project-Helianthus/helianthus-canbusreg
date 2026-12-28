@@ -18,6 +18,7 @@ import (
 	"github.com/Project-Helianthus/helianthus-canbus/receiver"
 	semhost "github.com/Project-Helianthus/helianthus-semreg/semreg/host"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/runtime/life"
+	"github.com/Project-Helianthus/helianthus-semreg/semreg/runtime/sources"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/roweval"
@@ -182,6 +183,8 @@ type committed struct {
 	source     semreg.SourceState
 	link       semreg.IdentityLink
 	evaluation semreg.EvaluatedFact
+	member     semreg.Snapshot
+	view       semreg.EvaluationView
 }
 
 // quality is the part of a candidate this row decides.
@@ -213,7 +216,8 @@ func (s qualitySite) graph(t *testing.T) map[string]committed {
 		for _, envelope := range snap.Facts {
 			for _, fact := range envelope.Candidates {
 				one := committed{fact: fact, conflict: len(envelope.Conflicts) != 0, alone: len(envelope.Candidates) == 1}
-				one.evaluation = s.evaluate(t, snap, fact)
+				one.member = snap
+				one.evaluation, one.view = s.evaluate(t, snap, fact)
 				one.source = semreg.SourceCurrent
 				for _, source := range snap.Sources {
 					if fact.SourceEpochID != nil && source.SourceEpochID == *fact.SourceEpochID {
@@ -232,7 +236,7 @@ func (s qualitySite) graph(t *testing.T) map[string]committed {
 	return out
 }
 
-func (s qualitySite) evaluate(t *testing.T, snap semreg.Snapshot, fact semreg.FactCandidate) semreg.EvaluatedFact {
+func (s qualitySite) evaluate(t *testing.T, snap semreg.Snapshot, fact semreg.FactCandidate) (semreg.EvaluatedFact, semreg.EvaluationView) {
 	t.Helper()
 	now := s.clock.elapsed.Load()
 	at := fact.Times
@@ -244,11 +248,11 @@ func (s qualitySite) evaluate(t *testing.T, snap semreg.Snapshot, fact semreg.Fa
 	}
 	for _, one := range view.Facts {
 		if one.CandidateID == fact.CandidateID && one.CandidateRevision == fact.Revision {
-			return one
+			return one, view
 		}
 	}
 	t.Fatalf("%s has no evaluation", fact.CandidateID)
-	return semreg.EvaluatedFact{}
+	return semreg.EvaluatedFact{}, view
 }
 
 func requireEligible(t *testing.T, graph map[string]committed, want ...string) {
@@ -720,7 +724,6 @@ func TestGreeValueThatNoLongerHoldsIsWithdrawn(t *testing.T) {
 	indoor, module, other := greeClass(32, 0x40, 0x60), greeClass(8, 0x30, 0x60), greeClass(9, 0x30, 0x60)
 	air := extReplayFrame(greeDataID(32, 0x20), 0, 123)
 	target := extReplayFrame(greeDataID(32, 0x73), 0, 230, 0)
-	running := func(unit uint32, low byte) replay.Frame { return extReplayFrame(greeDataID(unit, 0x31), 0x85, low, 0) }
 	for _, tc := range []struct {
 		name          string
 		first         []replay.Frame
@@ -731,18 +734,18 @@ func TestGreeValueThatNoLongerHoldsIsWithdrawn(t *testing.T) {
 		withdrawnName string
 	}{
 		{
-			name: "zero running capacity", first: []replay.Frame{module, other, running(8, 100), running(9, 100)},
-			before: []string{operation, peer}, last: running(8, 0), after: []string{peer},
-			again: []replay.Frame{running(8, 50)}, withdrawnName: operation,
+			name: "zero running capacity", first: []replay.Frame{module, other, extReplayFrame(greeDataID(8, 0x31), 0x85, 100, 0), extReplayFrame(greeDataID(9, 0x31), 0x85, 100, 0)},
+			before: []string{operation, peer}, last: extReplayFrame(greeDataID(8, 0x31), 0x85, 0, 0), after: []string{peer},
+			again: []replay.Frame{extReplayFrame(greeDataID(8, 0x31), 0x85, 50, 0)}, withdrawnName: operation,
 		},
 		{
-			name: "zero running capacity in the other family", first: []replay.Frame{module, other, extReplayFrame(greeAddressedID(8, 0x31), 0x85, 100, 0), running(9, 100)},
-			before: []string{operation, peer}, last: running(8, 0), after: []string{peer},
-			again: []replay.Frame{running(8, 50)}, withdrawnName: operation,
+			name: "zero running capacity in the other family", first: []replay.Frame{module, other, extReplayFrame(greeAddressedID(8, 0x31), 0x85, 100, 0), extReplayFrame(greeDataID(9, 0x31), 0x85, 100, 0)},
+			before: []string{operation, peer}, last: extReplayFrame(greeDataID(8, 0x31), 0x85, 0, 0), after: []string{peer},
+			again: []replay.Frame{extReplayFrame(greeDataID(8, 0x31), 0x85, 50, 0)}, withdrawnName: operation,
 		},
 		{
 			// The byte from 83 ends at 8a. Its clear state needs the flag at 8b.
-			name: "clear fault without its non-halt flag", first: []replay.Frame{module, running(8, 100), extReplayFrame(greeDataID(8, 0x1e), 0x83, 0x80)},
+			name: "clear fault without its non-halt flag", first: []replay.Frame{module, extReplayFrame(greeDataID(8, 0x31), 0x85, 100, 0), extReplayFrame(greeDataID(8, 0x1e), 0x83, 0x80)},
 			before: []string{operation, fault}, last: extReplayFrame(greeDataID(8, 0x1e), 0x83, 0), after: []string{operation},
 			again: []replay.Frame{extReplayFrame(greeDataID(8, 0x1e), 0x83, 0x80)}, withdrawnName: fault,
 		},
@@ -752,7 +755,7 @@ func TestGreeValueThatNoLongerHoldsIsWithdrawn(t *testing.T) {
 			again: []replay.Frame{greeClass(32, 0x41, 0x60), air}, withdrawnName: room,
 		},
 		{
-			name: "indoor unit without a class beside a module", first: []replay.Frame{indoor, module, air, target, running(8, 100)},
+			name: "indoor unit without a class beside a module", first: []replay.Frame{indoor, module, air, target, extReplayFrame(greeDataID(8, 0x31), 0x85, 100, 0)},
 			before: []string{room, setpoint, operation}, last: greeClass(32, 0x93, 0x60), after: []string{operation},
 			again: []replay.Frame{greeClass(32, 0x41, 0x60), air, target}, withdrawnName: room,
 		},
@@ -1002,6 +1005,146 @@ func TestGreeSupersededFaultStaysWithdrawn(t *testing.T) {
 	}
 }
 
+// TestGreeStandingFaultOfEitherFamily: the overall fault bit of a module is clear in
+// both identifier families, and their non-halt flags are set, cleared and aged in
+// turn. A clear or aged flag of one family ends no live fault of the other, which
+// keeps its own receipt and frames. A flag set while the last bit gives a fresh fault
+// adds none, so that bit decides after its own flag clears. Each case runs with
+// either family first, and with the class before, between and after the records. A
+// source table of the host serves each state that the graph holds.
+func TestGreeStandingFaultOfEitherFamily(t *testing.T) {
+	const module, fault = "can/one/gree-equipment/module", "thermal.status.heat_generator_fault"
+	const present, clear = fault + ".present", fault + ".clear"
+	const soon, second = time.Millisecond, time.Second
+	const first, other = 0, 1
+	node := semdriver.NodeRef{Bridge: "bridge.synthetic", ID: module}
+	type step struct {
+		family  int
+		span    []byte
+		wait    time.Duration
+		want    string // the token in current output
+		receipt int    // the record whose receipt the state has
+		cites   []int  // the records whose frames it cites
+	}
+	bit, set, unset, elsewhere := []byte{0x83, 0}, []byte{0x8b, 1}, []byte{0x8b, 0}, []byte{0, 0}
+	for _, tc := range []struct {
+		name  string
+		steps []step
+	}{
+		{"repeated set of the first, clear of the second", []step{
+			{first, bit, soon, "", 0, nil}, {other, bit, soon, "", 0, nil},
+			{first, set, soon, present, 2, []int{0, 2}}, {other, set, soon, present, 3, []int{1, 2, 3}},
+			{first, set, soon, present, 4, []int{0, 3, 4}}, {other, unset, soon, present, 4, []int{0, 4}},
+			{first, unset, soon, "", 0, nil}, {other, bit, soon, clear, 7, []int{5, 7}},
+		}},
+		{"clear of the later flag, twice", []step{
+			{first, bit, soon, "", 0, nil}, {other, bit, soon, "", 0, nil},
+			{first, set, soon, present, 2, []int{0, 2}}, {other, set, soon, present, 3, []int{1, 2, 3}},
+			{other, unset, soon, present, 2, []int{0, 2}}, {other, set, soon, present, 5, []int{1, 2, 5}},
+			{other, unset, soon, present, 2, []int{0, 2}}, {first, unset, soon, "", 0, nil},
+			{first, set, soon, present, 8, []int{0, 8}},
+		}},
+		{"clear of the earlier flag", []step{
+			{first, bit, soon, "", 0, nil}, {other, bit, soon, "", 0, nil},
+			{first, set, soon, present, 2, []int{0, 2}}, {other, set, soon, present, 3, []int{1, 2, 3}},
+			{first, unset, soon, present, 3, []int{1, 3}}, {other, unset, soon, "", 0, nil},
+		}},
+		{"flag beside a fault of the last bit in one record", []step{
+			{first, bit, soon, "", 0, nil}, {other, []byte{0x83, 0, 1}, soon, present, 1, []int{1}},
+			{first, set, soon, present, 1, []int{1}}, {other, unset, soon, clear, 1, []int{1, 3}},
+		}},
+		{"flag beside a fault of the last bit", []step{
+			{first, bit, soon, "", 0, nil}, {other, bit, soon, "", 0, nil},
+			{other, set, soon, present, 1, []int{1, 2}}, {first, set, soon, present, 1, []int{1, 2}},
+			{other, unset, soon, clear, 1, []int{1, 4}}, {first, set, soon, present, 5, []int{0, 5}},
+		}},
+		{"the last bit ages before its flag clears", []step{
+			{first, bit, soon, "", 0, nil}, {other, bit, soon, "", 0, nil},
+			{other, set, soon, present, 1, []int{1, 2}}, {first, set, 3 * second / 2, present, 1, []int{1, 2}},
+			{other, unset, second, present, 3, []int{0, 3}}, {first, unset, soon, "", 0, nil},
+		}},
+		{"the flag of the second ages, that of the first was repeated", []step{
+			{first, bit, soon, "", 0, nil}, {other, bit, soon, "", 0, nil},
+			{first, set, soon, present, 2, []int{0, 2}}, {other, set, soon, present, 3, []int{1, 2, 3}},
+			{first, set, 3 * second / 2, present, 4, []int{0, 3, 4}}, {first, elsewhere, second, present, 4, []int{0, 3, 4}},
+			{other, unset, soon, present, 4, []int{0, 4}},
+		}},
+		{"the flag of the first ages before the second clears", []step{
+			{first, bit, soon, "", 0, nil}, {other, bit, soon, "", 0, nil},
+			{first, set, soon, present, 2, []int{0, 2}}, {other, set, 3 * second / 2, present, 3, []int{1, 2, 3}},
+			{first, elsewhere, second, present, 3, []int{1, 2, 3}}, {other, unset, soon, "", 0, nil},
+		}},
+		{"the earlier flag ages at its own receipt", []step{
+			{first, bit, soon, "", 0, nil}, {other, bit, soon, "", 0, nil},
+			{first, set, soon, present, 2, []int{0, 2}}, {other, set, 3 * second / 2, present, 3, []int{1, 2, 3}},
+			{other, unset, soon, present, 2, []int{0, 2}}, {other, elsewhere, second, "", 0, nil},
+		}},
+	} {
+		for order, ids := range [][2]uint32{{greeAddressedID(8, 0x1e), greeDataID(8, 0x1e)}, {greeDataID(8, 0x1e), greeAddressedID(8, 0x1e)}} {
+			for known := range len(tc.steps) + 1 {
+				t.Run(fmt.Sprintf("%s/order %d/class after %d", tc.name, order, known), func(t *testing.T) {
+					t.Parallel()
+					site := openQualitySite(t, hostInstance("one", "can0", qualityGree))
+					input := site.input(t, "can0")
+					table, err := sources.NewTable(func() semreg.MonotonicPoint {
+						return semreg.MonotonicPoint{ClockEpochID: "clock-epoch.host", Nanoseconds: semreg.Uint64(fmt.Sprint(site.clock.elapsed.Load()))}
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					frames, receipts := make([]replay.Frame, len(tc.steps)), make([]string, len(tc.steps))
+					for n := range len(tc.steps) + 1 {
+						if n > 0 {
+							one := tc.steps[n-1]
+							frames[n-1] = extReplayFrame(ids[one.family], one.span...)
+							receipts[n-1] = fmt.Sprint(site.clock.elapsed.Add(int64(one.wait)))
+							site.feed(t, input, frames[n-1])
+						}
+						if n == known {
+							site.feed(t, input, greeClass(8, 0x30, 0x60))
+						}
+						if n == 0 || n < known {
+							continue
+						}
+						want, got := tc.steps[n-1], ""
+						one, held := site.graph(t)[module+" "+fault]
+						if held && one.eligible() {
+							got = one.fact.Value.Symbol.Token
+						}
+						if got != want.want {
+							t.Fatalf("record %d gives %q, want %q", n-1, got, want.want)
+						}
+						if got == "" {
+							continue
+						}
+						// The table drops a candidate with an older receipt than the one it
+						// took before under the same identifier.
+						from := semdriver.Source{For: semdriver.Element{Subject: node, Key: one.fact.Key}, Producer: node, PathKey: "1e.8a"}
+						if err := errors.Join(table.Declare(from), table.Admit(semdriver.Sample{From: from, Candidate: one.fact}, one.member)); err != nil {
+							t.Fatal(err)
+						}
+						key := sources.KeyOf(semdriver.SourceRef{For: from.For, Producer: node, PathKey: from.PathKey})
+						served := table.Element(from.For, map[sources.SourceKey]sources.MemberEvaluation{key: {Member: one.member, View: one.view}})
+						if served.Value == nil || served.Value.Symbol.Token != got {
+							t.Errorf("record %d: the host serves %+v, want %q", n-1, served.Value, got)
+						}
+						if receipt := string(one.fact.Times.ReceiptMonotonic.Nanoseconds); receipt != receipts[want.receipt] {
+							t.Errorf("record %d: receipt %s, want %s of record %d", n-1, receipt, receipts[want.receipt], want.receipt)
+						}
+						var cited []semreg.EvidenceRef
+						for _, record := range want.cites {
+							cited = append(cited, frameEvidence(rawRecord(frames[record])))
+						}
+						if cited = citeGreeFrames(nil, cited); !slices.Equal(one.fact.Evidence, cited) || !slices.Equal(one.fact.Origin.Evidence, cited) {
+							t.Errorf("record %d: evidence %+v and origin %+v, want the frames of %v", n-1, one.fact.Evidence, one.fact.Origin.Evidence, want.cites)
+						}
+					}
+				})
+			}
+		}
+	}
+}
+
 // TestGreeReplacementSuppliesItsOwnReadings: another device takes the address of
 // an indoor unit. The readings of the earlier device are not its readings, in
 // either identifier family and with or without a time without a class. Only the data
@@ -1013,19 +1156,18 @@ func TestGreeReplacementSuppliesItsOwnReadings(t *testing.T) {
 	const room = "can/one/thermal-system/room thermal.measurement.air_temperature"
 	indoor, unknown, other := greeClass(32, 0x40, 0x60), greeClass(32, 0x93, 0x60), greeClass(32, 0x41, 0x60)
 	addressedOther := extReplayFrame(greeAddressedID(32, 0x10), 4, 0x41, 0x60)
-	air := func(raw byte) replay.Frame { return extReplayFrame(greeDataID(32, 0x20), 0, raw) }
 	addressedAir := extReplayFrame(greeAddressedID(32, 0x20), 0, 123)
 	const setpoint = "can/one/thermal-system/room thermal.setpoint.temperature_setpoint"
 	for name, word := range map[string][2]byte{"another indoor unit": {0x41, 0x60}, "an outdoor unit": {0x30, 0x60}, "no class": {0x93, 0x60}} {
 		t.Log("addressed profile word of ", name)
 		site := openQualitySite(t, hostInstance("one", "can0", qualityGree))
 		input := site.input(t, "can0")
-		site.feed(t, input, indoor, air(123), extReplayFrame(greeDataID(32, 0x73), 0, 230, 0))
+		site.feed(t, input, indoor, extReplayFrame(greeDataID(32, 0x20), 0, 123), extReplayFrame(greeDataID(32, 0x73), 0, 230, 0))
 		requireEligible(t, site.graph(t), room, setpoint)
 		site.feed(t, input, extReplayFrame(greeAddressedID(32, 0x10), 4, word[0], word[1]))
 		requireEligible(t, site.graph(t), room, setpoint)
 		// The unit reports its own word and temperature again, and then another word.
-		site.feed(t, input, indoor, air(124))
+		site.feed(t, input, indoor, extReplayFrame(greeDataID(32, 0x20), 0, 124))
 		requireEligible(t, site.graph(t), room, setpoint)
 		site.feed(t, input, other)
 		requireEligible(t, site.graph(t))
@@ -1068,12 +1210,12 @@ func TestGreeReplacementSuppliesItsOwnReadings(t *testing.T) {
 		reading replay.Frame
 		change  []replay.Frame
 	}{
-		{"after a time without a class", air(123), []replay.Frame{unknown, other}},
+		{"after a time without a class", extReplayFrame(greeDataID(32, 0x20), 0, 123), []replay.Frame{unknown, other}},
 		{"a reading of the other family", addressedAir, []replay.Frame{unknown, other}},
-		{"an identity of the other family", air(123), []replay.Frame{unknown, addressedOther}},
-		{"a reading in the time without a class", air(123), []replay.Frame{unknown, air(124), other}},
-		{"the first identifier again", air(123), []replay.Frame{unknown, indoor}},
-		{"without a time without a class", air(123), []replay.Frame{other}},
+		{"an identity of the other family", extReplayFrame(greeDataID(32, 0x20), 0, 123), []replay.Frame{unknown, addressedOther}},
+		{"a reading in the time without a class", extReplayFrame(greeDataID(32, 0x20), 0, 123), []replay.Frame{unknown, extReplayFrame(greeDataID(32, 0x20), 0, 124), other}},
+		{"the first identifier again", extReplayFrame(greeDataID(32, 0x20), 0, 123), []replay.Frame{unknown, indoor}},
+		{"without a time without a class", extReplayFrame(greeDataID(32, 0x20), 0, 123), []replay.Frame{other}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			site := openQualitySite(t, hostInstance("one", "can0", qualityGree))
@@ -1087,7 +1229,7 @@ func TestGreeReplacementSuppliesItsOwnReadings(t *testing.T) {
 					t.Fatalf("record %d of the change leaves the temperature %+v", n, one.fact)
 				}
 			}
-			site.feed(t, input, air(130))
+			site.feed(t, input, extReplayFrame(greeDataID(32, 0x20), 0, 130))
 			graph := site.graph(t)
 			requireEligible(t, graph, room)
 			if text := storageText(t, graph[room].fact.Value); text != "303.15 unit.kelvin" {
@@ -1105,7 +1247,6 @@ func TestGreeReplacementSuppliesItsOwnReadings(t *testing.T) {
 func TestGreeReplacementReportsItsOwnPower(t *testing.T) {
 	const mode = "can/one/gree-equipment/terminal thermal.mode.terminal_unit"
 	const off, cool = "thermal.mode.terminal_unit.off", "thermal.mode.terminal_unit.cool"
-	power := func(bit byte) replay.Frame { return extReplayFrame(greeDataID(32, 0x1f), 0, bit) }
 	running := extReplayFrame(greeDataID(32, 0x21), 0, 1)
 	for _, tc := range []struct {
 		name          string
@@ -1128,7 +1269,7 @@ func TestGreeReplacementReportsItsOwnPower(t *testing.T) {
 				}
 				return one.fact.Value.Symbol.Token
 			}
-			if got := token(greeClass(32, 0x40, 0x60), power(tc.earlier), running); got != tc.before {
+			if got := token(greeClass(32, 0x40, 0x60), extReplayFrame(greeDataID(32, 0x1f), 0, tc.earlier), running); got != tc.before {
 				t.Fatalf("mode of the earlier unit %q, want %q", got, tc.before)
 			}
 			if got := token(greeClass(32, 0x41, 0x60)); got != "" {
@@ -1137,7 +1278,7 @@ func TestGreeReplacementReportsItsOwnPower(t *testing.T) {
 			if got := token(running); got != "" {
 				t.Fatalf("the replacement has the mode %q without its own power state", got)
 			}
-			if got := token(power(tc.own)); got != tc.after {
+			if got := token(extReplayFrame(greeDataID(32, 0x1f), 0, tc.own)); got != tc.after {
 				t.Fatalf("mode of the replacement %q, want %q", got, tc.after)
 			}
 		})

@@ -55,6 +55,10 @@ type greeTouch struct {
 	// the power frame is part of the mode's evidence.
 	cause    canbusreg.Evidence
 	hasCause bool
+	// beside are the frames of other flags that give the same fault. outlives is
+	// set for a fault whose receipt is older than that of a fault that has ended.
+	beside   []canbusreg.Evidence
+	outlives bool
 	// former is set when another device has since taken the address. The native
 	// point stays readable, and no fact is evaluated from it.
 	former bool
@@ -71,11 +75,18 @@ func greePlaceOf(item greeTouch) greePlace {
 	return greePlace{item.anchor, gree.Coordinate{Type: row.Type, Start: row.Coordinate, Kind: row.Kind}}
 }
 
+// greeRaised is the last non-halt flag that gave a fault with its own receipt, and
+// the key in seen of the flag that holds the fault now, if one does.
+type greeRaised struct {
+	newest greeTouch
+	holds  string
+}
+
 // greeHold.places is the place of every candidate evaluated and not since
 // withdrawn. unstated are those that the latest evaluation left without a value.
 // devices is the last complete device identifier that the data family reported for
-// each anchor. raised is the last non-halt flag of each overall fault that gave a
-// fault with its own receipt, and window is the time for which a value is fresh.
+// each anchor. raised is about each overall fault whose non-halt flags gave a
+// fault with their own receipt, and window is the time for which a value is fresh.
 // stated is the key in seen of the observation that each place was last evaluated
 // from, chosen when its record arrived, whether or not the class was known. The
 // flags change later, so that choice cannot be made again from what is retained.
@@ -100,7 +111,7 @@ type greeHold struct {
 	places   map[semreg.CandidateID]greePlace
 	unstated []semreg.CandidateID
 	devices  map[string]uint16
-	raised   map[string]greeTouch
+	raised   map[string]greeRaised
 	stated   map[greePlace]string
 	window   time.Duration
 	due      map[semreg.CandidateID]bool
@@ -125,7 +136,7 @@ func greeHoldOf(i *instance) *greeHold {
 		issued:     map[semreg.CandidateID]semreg.FactCandidate{},
 		places:     map[semreg.CandidateID]greePlace{},
 		devices:    map[string]uint16{},
-		raised:     map[string]greeTouch{},
+		raised:     map[string]greeRaised{},
 		stated:     map[greePlace]string{},
 		window:     i.config.Options.CacheAge,
 		due:        map[semreg.CandidateID]bool{},
@@ -561,19 +572,16 @@ func (i *instance) evaluateGreePoint(out map[string]roweval.Evaluation, item gre
 func (i *instance) admitGree(out map[string]roweval.Evaluation, item greeTouch, point canbusreg.GreeVRFTypedPoint, in gree.ReadInput, binding semreg.NativeBindingID, resource semreg.ResourceID, subject, zone string) {
 	in.Roles = greeRoles(string(i.key), subject)
 	tpl := i.greeTemplate(item.evidence, binding, greeCandidateID(string(i.key), in.Equipment.Anchor.Slot, subject, zone, point))
+	if item.outlives {
+		tpl.CandidateID += "/standing"
+	}
 	if item.hasCause {
-		ref := frameEvidence(item.cause.RawRecord[:])
-		tpl.Evidence = append(tpl.Evidence, ref)
-		// A candidate admits its evidence set only in canonical digest order.
-		if len(tpl.Evidence) == 2 && tpl.Evidence[1].Digest < tpl.Evidence[0].Digest {
-			tpl.Evidence[0], tpl.Evidence[1] = tpl.Evidence[1], tpl.Evidence[0]
+		cited := []semreg.EvidenceRef{frameEvidence(item.cause.RawRecord[:])}
+		for _, frame := range item.beside {
+			cited = append(cited, frameEvidence(frame.RawRecord[:]))
 		}
-		origin := append([]semreg.EvidenceRef(nil), tpl.Origin.Evidence...)
-		origin = append(origin, ref)
-		if len(origin) == 2 && origin[1].Digest < origin[0].Digest {
-			origin[0], origin[1] = origin[1], origin[0]
-		}
-		tpl.Origin.Evidence = origin
+		tpl.Evidence = citeGreeFrames(tpl.Evidence, cited)
+		tpl.Origin.Evidence = citeGreeFrames(tpl.Origin.Evidence, cited)
 	}
 	in.Template = tpl
 	result, err := gree.Evaluate(point, in)

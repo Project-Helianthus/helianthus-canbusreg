@@ -156,30 +156,51 @@ func (h *greeHold) agedAt(item, later greeTouch) bool {
 	return later.evidence.Monotonic-item.evidence.Monotonic >= h.window
 }
 
-// faultReceipt is the observation whose receipt the fault of an overall bit has:
-// the non-halt flag of its family after a fault raised since the bit, and the bit
-// itself otherwise.
-func faultReceipt(seen map[string]greeTouch, overall, raised greeTouch) greeTouch {
-	flag, ok := faultTouch(seen, overall.anchor, overall.point.Key.Family, overall.point.Row.Coordinate+1)
-	if ok && flag.point.Value.Bits[0] && compareGreeReceipt(overall, raised) < 0 && compareGreeReceipt(overall, flag) < 0 {
-		return flag
+// liveFlags are the set non-halt flags that each give a fault of their own beside
+// the last observation of the overall fault bit: received after it, in a family
+// with a fault bit, and still fresh at the given observation. The newest is first.
+func (h *greeHold) liveFlags(latest, at greeTouch) []greeTouch {
+	var live []greeTouch
+	coordinate := latest.point.Row.Coordinate
+	for _, family := range []canbusreg.GreeVRFIdentifierFamily{canbusreg.GreeVRFData, canbusreg.GreeVRFAddressedData} {
+		_, known := faultTouch(h.seen, latest.anchor, family, coordinate)
+		flag, ok := faultTouch(h.seen, latest.anchor, family, coordinate+1)
+		if known && ok && flag.point.Value.Bits[0] && compareGreeReceipt(latest, flag) < 0 && !h.agedAt(flag, at) {
+			live = append(live, flag)
+		}
 	}
-	return overall
+	slices.SortFunc(live, func(a, b greeTouch) int { return compareGreeReceipt(b, a) })
+	return live
 }
 
 // standingFault is the overall bit that gives the state after a clear non-halt
-// flag: the last observation, or the bit in the family of a flag that has raised
-// a fault since and is still set.
-func (h *greeHold) standingFault(latest, raised greeTouch) greeTouch {
-	if compareGreeReceipt(latest, raised) >= 0 {
+// flag. That is the last observation of the bit while it holds. After a fault
+// raised since, or once that observation is no longer fresh, it is the bit in the
+// family of the newest flag that is still live, and that flag is noted in raised.
+func (h *greeHold) standingFault(name string, latest, cleared greeTouch) greeTouch {
+	raised := h.raised[name]
+	if compareGreeReceipt(latest, raised.newest) >= 0 && !h.agedAt(latest, cleared) {
 		return latest
 	}
-	family, coordinate := raised.point.Key.Family, latest.point.Row.Coordinate
-	flag, set := faultTouch(h.seen, latest.anchor, family, coordinate+1)
-	if bit, ok := faultTouch(h.seen, latest.anchor, family, coordinate); ok && set && flag.point.Value.Bits[0] {
-		return bit
+	live := h.liveFlags(latest, cleared)
+	if len(live) == 0 {
+		h.raised[name] = greeRaised{newest: raised.newest}
+		return latest
 	}
-	return latest
+	if compareGreeReceipt(raised.newest, live[0]) < 0 {
+		raised.newest = live[0]
+	}
+	h.raised[name] = greeRaised{newest: raised.newest, holds: live[0].key}
+	bit, _ := faultTouch(h.seen, latest.anchor, live[0].point.Key.Family, latest.point.Row.Coordinate)
+	return bit
+}
+
+// citeGreeFrames adds frames to an evidence set. A candidate admits the set only
+// in canonical digest order and without a repeated frame.
+func citeGreeFrames(base, cited []semreg.EvidenceRef) []semreg.EvidenceRef {
+	refs := append(slices.Clone(base), cited...)
+	slices.SortFunc(refs, func(a, b semreg.EvidenceRef) int { return cmp.Compare(a.Digest, b.Digest) })
+	return slices.CompactFunc(refs, func(a, b semreg.EvidenceRef) bool { return a.Digest == b.Digest })
 }
 
 // retainedMode is the retained indoor mode of one anchor and family.

@@ -118,8 +118,19 @@ func (h *greeHold) observeIdentity(image *canbusreg.GreeVRFRegisterImage, eviden
 	return &identity, true
 }
 
-// replaceDevice ends the readings retained from an earlier device when the
-// anchor's address reports another identifier. The replacement supplies its own.
+// dataFamilyClass is the class that the data family reports for the unit of the
+// key in this receive lifetime.
+func (h *greeHold) dataFamilyClass(key canbusreg.GreeVRFRegisterKey) canbusreg.GreeVRFDeviceClass {
+	key.Family = canbusreg.GreeVRFData
+	if identity := h.identities[greeIdentityKey(key, h.lifetime)]; identity != nil {
+		return identity.Class
+	}
+	return 0
+}
+
+// replaceDevice ends the readings retained from an earlier device when the data
+// family reports another identifier at the anchor's address. The replacement
+// supplies its own.
 func (h *greeHold) replaceDevice(anchor string, identifier uint16) {
 	before, known := h.devices[anchor]
 	h.devices[anchor] = identifier

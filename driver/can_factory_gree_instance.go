@@ -67,8 +67,9 @@ type greePlace struct {
 
 // greeHold.places is the place of every candidate evaluated and not since
 // withdrawn. unstated are those that the latest evaluation left without a value.
-// devices is the last complete device identifier of each anchor, in either
-// identifier family.
+// devices is the last complete device identifier that the data family reported for
+// each anchor. raised is the last non-halt flag of each overall fault that gave a
+// fault with its own receipt.
 //
 // due is kept for every profile, not only for Gree: the published candidates
 // that ended and whose withdrawal, or a later value, no commit has taken yet.
@@ -85,6 +86,7 @@ type greeHold struct {
 	places   map[semreg.CandidateID]greePlace
 	unstated []semreg.CandidateID
 	devices  map[string]uint16
+	raised   map[string]greeTouch
 	due      map[semreg.CandidateID]bool
 
 	lifetime   *greeReceiveLifetime
@@ -106,6 +108,7 @@ func greeHoldOf(i *instance) *greeHold {
 		issued:     map[semreg.CandidateID]semreg.FactCandidate{},
 		places:     map[semreg.CandidateID]greePlace{},
 		devices:    map[string]uint16{},
+		raised:     map[string]greeTouch{},
 		due:        map[semreg.CandidateID]bool{},
 		identities: map[greeIdentityScope]*canbusreg.GreeVRFDeviceIdentity{},
 	}
@@ -197,7 +200,14 @@ func (i *instance) retainGree(evidence canbusreg.Evidence) {
 	if identity, changed := h.observeIdentity(image, evidence); identity != nil {
 		class := identity.Class
 		previous := h.classes[anchor]
-		h.replaceDevice(anchor, identity.Identifier)
+		// The unit of an addressed frame is its destination, and nothing names
+		// the sender. Its word shows no replacement, and it gives a class only
+		// where the data family gives none.
+		if id.Family == canbusreg.GreeVRFData {
+			h.replaceDevice(anchor, identity.Identifier)
+		} else if h.dataFamilyClass(key) != 0 {
+			class = previous
+		}
 		if changed || previous != class {
 			managed = h.replayTouches(anchor)
 		}

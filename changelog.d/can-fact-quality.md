@@ -20,6 +20,12 @@
   value, such as a running capacity of zero, when its unit loses its class, or
   when another device takes the address of its unit. An earlier fault bit of one
   identifier family does not return after a later one of the other family.
+- A profile word in an addressed Gree VRF frame withdraws nothing where the data
+  family has given the unit its class: such a frame names its destination and not
+  its sender.
+- A Gree VRF non-halt fault that follows a clear state of the other identifier
+  family has the time of its flag, so the host no longer drops it as older. After
+  it, the clear state waits for a new record of the fault bit.
 - The operating mode of an indoor unit waits for the power state of the device
   that has the address now, not that of an earlier one.
 - The operating status of a Growatt pack is withdrawn at soft start, which has

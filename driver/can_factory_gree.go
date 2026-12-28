@@ -353,6 +353,11 @@ func givesFault(seen map[string]greeTouch, overall greeTouch) bool {
 	return point.Value.Bits[0] || ok && flag.point.Value.Bits[0]
 }
 
+// greeFaultKey names one overall fault of one anchor in greeHold.raised.
+func greeFaultKey(anchor string, coordinate uint16) string {
+	return fmt.Sprintf("%s/%02x", anchor, coordinate)
+}
+
 // includeRetainedFaults adds a retained overall fault when this fragment
 // covers its non-halt flag and not the fault bit itself.
 // A set flag gives a fault with the fault bit of its own family, unless the last
@@ -360,6 +365,8 @@ func givesFault(seen map[string]greeTouch, overall greeTouch) bool {
 // receipt would end that fault too soon. A clear flag leaves the state to the
 // fault bit, so the last observation of that bit counts, whichever family gave
 // it: an earlier one no longer holds.
+// A set flag that gives a fault with a bit older than the last state is noted in
+// raised, because the fault then has the receipt of the flag.
 func (h *greeHold) includeRetainedFaults(fresh []greeTouch) []greeTouch {
 	covered := len(fresh)
 	for _, item := range fresh[:covered] {
@@ -376,6 +383,12 @@ func (h *greeHold) includeRetainedFaults(fresh []greeTouch) []greeTouch {
 			if ok && (!point.Value.Bits[0] || givesFault(h.seen, latest)) {
 				retained = latest
 			}
+			name := greeFaultKey(item.anchor, overall)
+			before := h.raised[name]
+			if ok && point.Value.Bits[0] && compareGreeReceipt(before, item) < 0 &&
+				(compareGreeReceipt(retained, latest) < 0 || compareGreeReceipt(retained, before) < 0) {
+				h.raised[name] = item
+			}
 			if ok && !slices.ContainsFunc(fresh, func(other greeTouch) bool { return other.key == retained.key }) {
 				fresh = append(fresh, retained)
 			}
@@ -388,6 +401,12 @@ func (h *greeHold) includeRetainedFaults(fresh []greeTouch) []greeTouch {
 // A clear overall bit takes its state from that flag, and so does a set bit that
 // the other family observed again later, so the candidate also cites the frame
 // that observed the flag.
+//
+// The host drops a value whose receipt is older than that of the value it holds.
+// A set flag gives a fault whatever the bit says, so where the other family has
+// given a later state the fault has the receipt of the flag. A clear state needs
+// the bit too: after such a fault, a bit observed before it gives none, and the
+// flag is withheld.
 func (i *instance) greeNonHaltFault(item *greeTouch) *canbusreg.GreeVRFTypedPoint {
 	point := item.point
 	if point.Key.Type != 0x1e || !slices.Contains(greeOverallFaults, point.Row.Coordinate) {
@@ -397,9 +416,14 @@ func (i *instance) greeNonHaltFault(item *greeTouch) *canbusreg.GreeVRFTypedPoin
 	h.mu.Lock()
 	other, ok := faultTouch(h.seen, item.anchor, point.Key.Family, point.Row.Coordinate+1)
 	latest, _ := latestFaultTouch(h.seen, item.anchor, point.Row.Coordinate)
+	ended := compareGreeReceipt(*item, h.raised[greeFaultKey(item.anchor, point.Row.Coordinate)]) < 0
 	h.mu.Unlock()
-	if !ok {
+	if !ok || ended && !point.Value.Bits[0] && !other.point.Value.Bits[0] {
 		return nil
+	}
+	if other.point.Value.Bits[0] && (ended || compareGreeReceipt(*item, latest) < 0) && compareGreeReceipt(*item, other) < 0 {
+		item.hasCause, item.cause, item.evidence = true, item.evidence, other.evidence
+		return &other.point
 	}
 	if (!point.Value.Bits[0] || latest.key != item.key) && other.evidence.RawRecord != item.evidence.RawRecord {
 		item.hasCause, item.cause = true, other.evidence

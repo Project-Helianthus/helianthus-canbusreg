@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -813,7 +814,8 @@ func TestGreeReplayGivesWhatAKnownClassGives(t *testing.T) {
 // state from a fault bit that the other family has since observed again, and it
 // does not give a later fault the receipt of an earlier observation, which can be
 // older than the cache age of 2 s. Each state is in current output and cites the
-// record with the given index. The records give the same state whether the class
+// record with the given index. Its receipt is not older than that of a state before
+// it, withdrawn or not: the source table of the host drops an older one. The records give the same state whether the class
 // arrives before, between or after them.
 func TestGreeSupersededFaultStaysWithdrawn(t *testing.T) {
 	const fault = "can/one/gree-equipment/module thermal.status.heat_generator_fault"
@@ -852,12 +854,24 @@ func TestGreeSupersededFaultStaysWithdrawn(t *testing.T) {
 		{"stale clear state and a later fault", late, []step{
 			{addressed(0x83, 0), "", 0}, {broadcast(0x83, 0x80), present, 1}, {addressed(0x8b, 1), present, 1},
 		}},
+		{"non-halt fault after a clear state", soon, []step{
+			{addressed(0x83, 0x80), present, 0}, {broadcast(0x83, 0, 0), clear, 1}, {addressed(0x8b, 1), present, 2},
+			{addressed(0x8b, 0), "", 0}, {broadcast(0x8b, 0), "", 0}, {broadcast(0x83, 0, 0), clear, 5},
+		}},
+		{"stale fault and a non-halt fault after a clear state", late, []step{
+			{addressed(0x83, 0x80), present, 0}, {broadcast(0x83, 0, 0), clear, 1}, {addressed(0x8b, 1), present, 2},
+		}},
+		{"non-halt faults of both families after a clear state", soon, []step{
+			{addressed(0x83, 0), "", 0}, {broadcast(0x83, 0, 0), clear, 1}, {addressed(0x8b, 1), present, 2},
+			{broadcast(0x8b, 1), present, 3}, {addressed(0x8b, 0), present, 3}, {broadcast(0x8b, 0), "", 0}, {broadcast(0x83, 0x80), present, 6},
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// The class arrives after the first known records.
 			for known := range len(tc.steps) + 1 {
 				site := openQualitySite(t, hostInstance("one", "can0", qualityGree))
 				input := site.input(t, "can0")
+				var held uint64
 				for n := range len(tc.steps) + 1 {
 					if n == known {
 						site.feed(t, input, greeClass(8, 0x30, 0x60))
@@ -866,6 +880,11 @@ func TestGreeSupersededFaultStaysWithdrawn(t *testing.T) {
 						step, got := tc.steps[n-1], ""
 						if one, ok := site.graph(t)[fault]; ok {
 							got = one.fact.Value.Symbol.Token
+							receipt, err := strconv.ParseUint(string(one.fact.Times.ReceiptMonotonic.Nanoseconds), 10, 64)
+							if err != nil || receipt < held {
+								t.Errorf("class after %d, record %d: the host drops the fault %q with the receipt %d (%v) after %d", known, n-1, got, receipt, err, held)
+							}
+							held = receipt
 							if !one.eligible() {
 								t.Errorf("class after %d, record %d: the fault %q is not in current output", known, n-1, got)
 							}
@@ -889,13 +908,30 @@ func TestGreeSupersededFaultStaysWithdrawn(t *testing.T) {
 
 // TestGreeReplacementSuppliesItsOwnReadings: another device takes the address of
 // an indoor unit. The readings of the earlier device are not its readings, in
-// either identifier family and with or without a time without a class.
+// either identifier family and with or without a time without a class. Only the data
+// family shows a replacement: the unit of an addressed frame is its destination, so
+// another profile word in it ends no reading and takes no class.
 func TestGreeReplacementSuppliesItsOwnReadings(t *testing.T) {
 	const room = "can/one/thermal-system/room thermal.measurement.air_temperature"
 	indoor, unknown, other := greeClass(32, 0x40, 0x60), greeClass(32, 0x93, 0x60), greeClass(32, 0x41, 0x60)
 	addressedOther := extReplayFrame(greeAddressedID(32, 0x10), 4, 0x41, 0x60)
 	air := func(raw byte) replay.Frame { return extReplayFrame(greeDataID(32, 0x20), 0, raw) }
 	addressedAir := extReplayFrame(greeAddressedID(32, 0x20), 0, 123)
+	const setpoint = "can/one/thermal-system/room thermal.setpoint.temperature_setpoint"
+	for name, word := range map[string][2]byte{"another indoor unit": {0x41, 0x60}, "an outdoor unit": {0x30, 0x60}, "no class": {0x93, 0x60}} {
+		t.Log("addressed profile word of ", name)
+		site := openQualitySite(t, hostInstance("one", "can0", qualityGree))
+		input := site.input(t, "can0")
+		site.feed(t, input, indoor, air(123), extReplayFrame(greeDataID(32, 0x73), 0, 230, 0))
+		requireEligible(t, site.graph(t), room, setpoint)
+		site.feed(t, input, extReplayFrame(greeAddressedID(32, 0x10), 4, word[0], word[1]))
+		requireEligible(t, site.graph(t), room, setpoint)
+		// The unit reports its own word and temperature again, and then another word.
+		site.feed(t, input, indoor, air(124))
+		requireEligible(t, site.graph(t), room, setpoint)
+		site.feed(t, input, other)
+		requireEligible(t, site.graph(t))
+	}
 	for _, tc := range []struct {
 		name    string
 		reading replay.Frame

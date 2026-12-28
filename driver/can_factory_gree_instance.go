@@ -5,6 +5,7 @@ import (
 	"maps"
 	"math/big"
 	"reflect"
+	"slices"
 	"sort"
 	"sync"
 
@@ -66,9 +67,9 @@ type greePlace struct {
 }
 
 // greeHold.places is the place of every candidate evaluated and not since
-// withdrawn. unstated are those that the latest evaluation leaves without a
-// value. devices is the last complete device identifier of each anchor, in
-// either identifier family.
+// withdrawn. unstated are those that an evaluation left without a value and that
+// neither a later value nor a committed withdrawal has settled. devices is the
+// last complete device identifier of each anchor, in either identifier family.
 type greeHold struct {
 	mu       sync.Mutex
 	images   map[string]*canbusreg.GreeVRFRegisterImage
@@ -317,11 +318,12 @@ func (h *greeHold) includeRetainedMode(anchor string, family canbusreg.GreeVRFId
 
 // clearedPowerEvidence is the frame that observed a cleared indoor power bit.
 // An off mode cites that frame. The mode frame does not carry the power state,
-// whichever of the two arrived first.
+// whichever of the two arrived first. The bit of an earlier device at the
+// address is not the state of this one.
 func clearedPowerEvidence(seen map[string]greeTouch, anchor string, family canbusreg.GreeVRFIdentifierFamily) (canbusreg.Evidence, bool) {
 	for _, item := range seen {
 		point := item.point
-		if item.anchor != anchor || point.Key.Family != family || point.Key.Type != 0x1f || point.Row.Kind != canbusreg.GreeVRFDictionaryBit || point.Row.Coordinate != 0 || !point.Present {
+		if item.former || item.anchor != anchor || point.Key.Family != family || point.Key.Type != 0x1f || point.Row.Kind != canbusreg.GreeVRFDictionaryBit || point.Row.Coordinate != 0 || !point.Present {
 			continue
 		}
 		on, ok := point.Value.Bits[0]
@@ -414,7 +416,6 @@ func (i *instance) greeEvaluations() (map[string]roweval.Evaluation, error) {
 	h.mu.Lock()
 	h.bindings = map[semreg.NativeBindingID]semreg.ResourceID{}
 	h.samples = nil
-	h.unstated = nil
 	touched := append([]greeTouch(nil), h.touched...)
 	bridge := h.bridge
 	classes := maps.Clone(h.classes)
@@ -447,8 +448,12 @@ func (i *instance) greeEvaluations() (map[string]roweval.Evaluation, error) {
 			held[greePlace{item.anchor, gree.Coordinate{Type: row.Type, Start: row.Coordinate, Kind: row.Kind}}] = true
 		}
 	}
+	// A withdrawal that the publisher refused stays due until a later one is
+	// committed, which drops the place, or the point gives a value again.
+	due := h.unstated
+	h.unstated = nil
 	for id, place := range h.places {
-		if _, stated := out[string(id)]; !stated && (observed[place] || !held[place] || !greeClassGives(classes[place.anchor], place.point)) {
+		if _, stated := out[string(id)]; !stated && (slices.Contains(due, id) || observed[place] || !held[place] || !greeClassGives(classes[place.anchor], place.point)) {
 			h.unstated = append(h.unstated, id)
 		}
 	}
@@ -494,7 +499,7 @@ func (i *instance) evaluateGreePoint(out map[string]roweval.Evaluation, item gre
 		priority := greeDeclaredPriority(i.config.Options.Units, anchor)
 		i.admitGree(out, item, point, gree.ReadInput{
 			Equipment: eq, Subject: eq.Producer, Dimension: string(eq.Producer.ID),
-			Priority: priority, Power: i.greePower(evidence, point.Key.Family, point.Key.Unit),
+			Priority: priority, Power: i.greePower(evidence, anchor, point.Key.Family, point.Key.Unit),
 		}, greeBindingID(string(i.key), anchor, "", false), eq.Producer.ID, row.Subject, "")
 		return
 	}
@@ -647,7 +652,10 @@ func (i *instance) greeTemplate(evidence canbusreg.Evidence, binding semreg.Nati
 	return tpl
 }
 
-func (i *instance) greePower(evidence canbusreg.Evidence, family canbusreg.GreeVRFIdentifierFamily, unit uint8) *canbusreg.GreeVRFTypedPoint {
+// greePower is the retained indoor power bit of the device that has the address
+// now. The register image outlives a replacement, so a bit that only the earlier
+// device reported gives no power state.
+func (i *instance) greePower(evidence canbusreg.Evidence, anchor string, family canbusreg.GreeVRFIdentifierFamily, unit uint8) *canbusreg.GreeVRFTypedPoint {
 	h := greeHoldOf(i)
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -657,7 +665,7 @@ func (i *instance) greePower(evidence canbusreg.Evidence, family canbusreg.GreeV
 		return nil
 	}
 	for _, point := range image.TypedPoints() {
-		if point.Present && point.Row.Kind == canbusreg.GreeVRFDictionaryBit && point.Row.Coordinate == 0 {
+		if point.Present && point.Row.Kind == canbusreg.GreeVRFDictionaryBit && point.Row.Coordinate == 0 && !h.seen[greeTouchKey(anchor, point)].former {
 			copy := point
 			return &copy
 		}

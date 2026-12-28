@@ -1,7 +1,10 @@
 package driver
 
 import (
+	"slices"
+
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
+	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/catalog"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/roweval"
 
 	canbusreg "github.com/Project-Helianthus/helianthus-canbusreg"
@@ -118,11 +121,21 @@ var promotedElements = map[semreg.DefinitionID]bool{
 	"thermal.setpoint.temperature_setpoint":                   true,
 }
 
+// reasonDeclared is the basis of a qualified candidate. The specification itself
+// is evidence of the family record: the kernel admits no evidence reference of
+// the kind specification on a candidate, whose evidence is its frames.
+const reasonDeclared = semreg.DefinitionID(catalog.ReasonDeclaredBySpecification)
+
 // declareQuality returns the candidate of a row whose mapping is declared with
-// that qualification, and promoted where its element is. It changes no other
-// axis: an unstated direction, the validity and the freshness stay as they are.
+// that qualification and its reason, and promoted where its element is. It
+// changes no other axis: an unstated direction, the validity and the freshness
+// stay as they are.
 func declareQuality(fact semreg.FactCandidate) semreg.FactCandidate {
 	fact.Quality.Qualification = semreg.QualificationQualified
+	if !slices.Contains(fact.Quality.Reasons, reasonDeclared) {
+		fact.Quality.Reasons = append(slices.Clone(fact.Quality.Reasons), reasonDeclared)
+		slices.Sort(fact.Quality.Reasons)
+	}
 	if promotedElements[fact.Key.FactID] {
 		fact.Quality.Promotion = semreg.PromotionPromoted
 	}

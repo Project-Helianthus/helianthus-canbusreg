@@ -359,6 +359,10 @@ func TestRegisteredSessionPublishesConsumerEligibleFacts(t *testing.T) {
 			var eligible []string
 			for name, one := range graph {
 				got[name] = one.quality()
+				qualified := one.fact.Quality.Qualification == semreg.QualificationQualified
+				if slices.Contains(one.fact.Quality.Reasons, "declared_by_specification") != qualified {
+					t.Errorf("%s is %s with the reasons %v", name, one.quality(), one.fact.Quality.Reasons)
+				}
 			}
 			for name, quality := range tc.quality {
 				if quality == declared {
@@ -873,5 +877,106 @@ func TestGreeReplacementSuppliesItsOwnReadings(t *testing.T) {
 			site.feed(t, input, tc.change[len(tc.change)-1])
 			requireEligible(t, site.graph(t), room)
 		})
+	}
+}
+
+// TestGreeReplacementReportsItsOwnPower: the mode of a replacement waits for its
+// own power bit. The bit of the earlier device, clear or set, gives it no mode.
+func TestGreeReplacementReportsItsOwnPower(t *testing.T) {
+	const mode = "can/one/gree-equipment/terminal thermal.mode.terminal_unit"
+	const off, cool = "thermal.mode.terminal_unit.off", "thermal.mode.terminal_unit.cool"
+	power := func(bit byte) replay.Frame { return extReplayFrame(greeDataID(32, 0x1f), 0, bit) }
+	running := extReplayFrame(greeDataID(32, 0x21), 0, 1)
+	for _, tc := range []struct {
+		name          string
+		earlier, own  byte
+		before, after string
+	}{
+		{"earlier unit off", 0, 1, off, cool},
+		{"earlier unit on", 1, 0, cool, off},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			site := openQualitySite(t, hostInstance("one", "can0", qualityGree))
+			input := site.input(t, "can0")
+			token := func(frames ...replay.Frame) string {
+				t.Helper()
+				site.clock.elapsed.Add(int64(time.Millisecond))
+				site.feed(t, input, frames...)
+				one, ok := site.graph(t)[mode]
+				if !ok {
+					return ""
+				}
+				return one.fact.Value.Symbol.Token
+			}
+			if got := token(greeClass(32, 0x40, 0x60), power(tc.earlier), running); got != tc.before {
+				t.Fatalf("mode of the earlier unit %q, want %q", got, tc.before)
+			}
+			if got := token(greeClass(32, 0x41, 0x60)); got != "" {
+				t.Fatalf("the replacement keeps the mode %q", got)
+			}
+			if got := token(running); got != "" {
+				t.Fatalf("the replacement has the mode %q without its own power state", got)
+			}
+			if got := token(power(tc.own)); got != tc.after {
+				t.Fatalf("mode of the replacement %q, want %q", got, tc.after)
+			}
+		})
+	}
+}
+
+// TestGreeRefusedWithdrawalStaysDue: the publisher refuses the withdrawal of an
+// operation that a zero capacity ended. The next record that it takes, of
+// another unit, withdraws the operation, and only once.
+func TestGreeRefusedWithdrawalStaysDue(t *testing.T) {
+	inst := greeReady(t, GreeUnits{{Anchor: "module", Unit: 8}, {Anchor: "other", Unit: 9}})
+	pub := &recordingPublisher{}
+	var sequence uint64
+	publish := func(unit uint32, kind uint32, data ...byte) {
+		t.Helper()
+		sequence++
+		ev := greeFrame(t, sequence, time.Duration(sequence)*time.Millisecond, greeDataID(unit, kind), data)
+		inst.retainGree(ev)
+		inst.publishReceived(context.Background(), feedSession{pub: pub}, ev)
+	}
+	refuse := func(err error) {
+		pub.mu.Lock()
+		defer pub.mu.Unlock()
+		pub.commitErr = err
+	}
+	publish(8, 0x10, 4, 0x30, 0x60)
+	publish(9, 0x10, 4, 0x30, 0x60)
+	publish(8, 0x31, 0x85, 100, 0)
+	active := factByID(pub.snapshot()[len(pub.snapshot())-1].FactUpserts, string(gree.ModuleOperation))
+	if active == nil {
+		t.Fatal("the running module has no operation")
+	}
+
+	refuse(errors.New("commit refused"))
+	publish(8, 0x31, 0x85, 0, 0)
+	publish(9, 0x31, 0x85, 100, 0)
+	refuse(nil)
+	committed := len(pub.snapshot())
+	publish(9, 0x31, 0x85, 100, 0)
+	publish(9, 0x31, 0x85, 100, 0)
+	batches := pub.snapshot()[committed:]
+	if len(batches) != 2 || !slices.Equal(batches[0].FactWithdrawals, []semreg.CandidateID{active.CandidateID}) || len(batches[1].FactWithdrawals) != 0 {
+		t.Fatalf("batches after the refusal %+v, want one withdrawal of %s", batches, active.CandidateID)
+	}
+	if factByID(batches[0].FactUpserts, string(gree.ModuleOperation)) == nil {
+		t.Error("the other module lost its operation")
+	}
+
+	// A capacity after a refused withdrawal settles it.
+	publish(8, 0x31, 0x85, 100, 0)
+	refuse(errors.New("commit refused"))
+	publish(8, 0x31, 0x85, 0, 0)
+	refuse(nil)
+	committed = len(pub.snapshot())
+	publish(8, 0x31, 0x85, 50, 0)
+	publish(9, 0x31, 0x85, 100, 0)
+	for _, batch := range pub.snapshot()[committed:] {
+		if len(batch.FactWithdrawals) != 0 {
+			t.Errorf("a running module is withdrawn by %+v", batch.FactWithdrawals)
+		}
 	}
 }

@@ -510,7 +510,8 @@ func (i *instance) admitGree(out map[string]roweval.Evaluation, item greeTouch, 
 	}
 	h := greeHoldOf(i)
 	h.mu.Lock()
-	issued := h.issue(*result.Evaluation.Candidate)
+	at := gree.Coordinate{Type: point.Row.Type, Start: point.Row.Coordinate, Kind: point.Row.Kind}
+	issued := h.issue(declareGreeQuality(at, *result.Evaluation.Candidate))
 	result.Evaluation.Candidate = &issued
 	h.bindings[binding] = resource
 	if result.Source != nil {

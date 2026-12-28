@@ -1,0 +1,675 @@
+package driver
+
+import (
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Project-Helianthus/helianthus-canbus"
+	"github.com/Project-Helianthus/helianthus-canbus/receiver"
+	semhost "github.com/Project-Helianthus/helianthus-semreg/semreg/host"
+	"github.com/Project-Helianthus/helianthus-semreg/semreg/runtime/life"
+	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
+	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
+	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/roweval"
+
+	canbusreg "github.com/Project-Helianthus/helianthus-canbusreg"
+	"github.com/Project-Helianthus/helianthus-canbusreg/driver/replay"
+	"github.com/Project-Helianthus/helianthus-canbusreg/driver/rows/bms"
+	"github.com/Project-Helianthus/helianthus-canbusreg/driver/rows/gree"
+	"github.com/Project-Helianthus/helianthus-canbusreg/driver/rows/link"
+	"github.com/Project-Helianthus/helianthus-canbusreg/driver/rows/pcs"
+)
+
+const (
+	qualityLimit = 30 * time.Second
+	qualityV104  = `{"profile":"growatt-bms-can-v104","cache_age":2000000000}`
+	qualityGree  = `{"profile":"gree-vrf-can","cache_age":2000000000,"units":[` +
+		`{"anchor":"terminal","unit":32,"zones":[{"zone":"room","basis":"supply","priority":1}]},` +
+		`{"anchor":"module","unit":8}]}`
+)
+
+// qualityInput is one opened interface of the test. Its receiver asks for the
+// next record only after the driver has published the one before.
+type qualityInput struct {
+	identity canbus.InterfaceIdentity
+	records  chan receiver.Record
+	waiting  chan struct{}
+	sequence uint64
+}
+
+func (q *qualityInput) Identity() canbus.InterfaceIdentity { return q.identity }
+func (q *qualityInput) Close() error                       { return nil }
+
+func (q *qualityInput) Receive(ctx context.Context) (receiver.Record, error) {
+	select {
+	case q.waiting <- struct{}{}:
+	case <-ctx.Done():
+		return receiver.Record{}, ctx.Err()
+	}
+	select {
+	case record := <-q.records:
+		return record, nil
+	case <-ctx.Done():
+		return receiver.Record{}, ctx.Err()
+	}
+}
+
+// qualitySite is a host with the registered factory over one input for each
+// open of each interface.
+type qualitySite struct {
+	*semhost.Site
+	ctx    context.Context
+	clock  *freshnessClock
+	opened map[string]chan *qualityInput
+}
+
+func openQualitySite(t *testing.T, instances ...semhost.InstanceConfig) qualitySite {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), qualityLimit)
+	t.Cleanup(cancel)
+	opened := map[string]chan *qualityInput{}
+	for n := range instances {
+		opened[fmt.Sprintf("can%d", n)] = make(chan *qualityInput, 2)
+	}
+	factory, err := NewFactoryWithSource(func(name string) (receiver.Receiver, error) {
+		inputs, ok := opened[name]
+		if !ok {
+			return nil, errors.New("unexpected interface")
+		}
+		var index int
+		if _, err := fmt.Sscanf(name, "can%d", &index); err != nil {
+			return nil, err
+		}
+		identity, err := canbus.NewInterfaceIdentity(name, index+1)
+		if err != nil {
+			return nil, err
+		}
+		input := &qualityInput{identity: identity, records: make(chan receiver.Record), waiting: make(chan struct{})}
+		inputs <- input
+		return input, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	clock := &freshnessClock{steadyClock: steadyClock{at: time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)}}
+	factory.receiveOrigin = clock.at
+	clock.elapsed.Store(int64(time.Second))
+	site, _ := openConfiguredHostWithClock(t, clock, factory, instances)
+	return qualitySite{Site: site, ctx: ctx, clock: clock, opened: opened}
+}
+
+func (s qualitySite) input(t *testing.T, name string) *qualityInput {
+	t.Helper()
+	select {
+	case input := <-s.opened[name]:
+		s.await(t, input)
+		return input
+	case <-s.ctx.Done():
+		t.Fatalf("%s was not opened", name)
+		return nil
+	}
+}
+
+func (s qualitySite) await(t *testing.T, input *qualityInput) {
+	t.Helper()
+	select {
+	case <-input.waiting:
+	case <-s.ctx.Done():
+		t.Fatalf("%s asks for no record", input.identity.Name())
+	}
+}
+
+// feed gives the frames to the driver, each received at the current time, and
+// returns when the driver has published the last.
+func (s qualitySite) feed(t *testing.T, input *qualityInput, frames ...replay.Frame) {
+	t.Helper()
+	for _, frame := range frames {
+		input.sequence++
+		select {
+		case input.records <- receiver.Record{Interface: input.identity, Raw: rawRecord(frame), Sequence: input.sequence, Monotonic: time.Duration(s.clock.elapsed.Load())}:
+		case <-s.ctx.Done():
+			t.Fatal("the driver takes no record")
+		}
+		s.await(t, input)
+	}
+}
+
+// rawRecord is the SocketCAN record of a frame.
+func rawRecord(frame replay.Frame) []byte {
+	id := frame.ID
+	if frame.Extended {
+		id |= 0x80000000
+	}
+	raw := make([]byte, 16)
+	binary.NativeEndian.PutUint32(raw, id)
+	raw[4] = byte(len(frame.Data))
+	copy(raw[8:], frame.Data)
+	return raw
+}
+
+func (s qualitySite) change(t *testing.T, instance string, method life.Method, target life.ObservedState) {
+	t.Helper()
+	ref := life.Ref{Driver: Kind, Instance: semdriver.InstanceKey(instance)}
+	before, err := s.Snapshot(ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the host to take the lifecycle change", func() bool {
+		_, err := s.SetDesired(s.ctx, ref, method, before.DesiredRevision)
+		return err == nil
+	})
+	waitFor(t, "the lifecycle change", func() bool {
+		status, err := s.Snapshot(ref)
+		return err == nil && status.ObservedState == target
+	})
+}
+
+// committed is one current candidate of the committed graph.
+type committed struct {
+	fact       semreg.FactCandidate
+	conflict   bool
+	alone      bool
+	source     semreg.SourceState
+	link       semreg.IdentityLink
+	evaluation semreg.EvaluatedFact
+}
+
+// quality is the part of a candidate this row decides.
+func (c committed) quality() string {
+	return string(c.fact.Quality.Qualification) + "/" + string(c.fact.Quality.Promotion)
+}
+
+// eligible is the unchanged consumer gate: one candidate without a conflict,
+// with a value, qualified, promoted and good, and evaluated fresh and
+// available.
+func (c committed) eligible() bool {
+	q := c.fact.Quality
+	return c.alone && !c.conflict && c.fact.Value != nil && c.source == semreg.SourceCurrent &&
+		q.Qualification == semreg.QualificationQualified && q.Promotion == semreg.PromotionPromoted &&
+		q.Validity == semreg.ValidityGood && c.evaluation.Freshness == semreg.FreshnessFresh &&
+		c.evaluation.EffectiveAvailability == semreg.AvailabilityAvailable
+}
+
+// graph reads the current candidates of the committed graph by subject and
+// element, evaluated at the time of the host clock.
+func (s qualitySite) graph(t *testing.T) map[string]committed {
+	t.Helper()
+	cut, err := s.Tree().SemanticInput(semdriver.Filter{}).Capture(s.ctx, semdriver.Filter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]committed{}
+	for _, snap := range cut.Snapshots {
+		for _, envelope := range snap.Facts {
+			for _, fact := range envelope.Candidates {
+				one := committed{fact: fact, conflict: len(envelope.Conflicts) != 0, alone: len(envelope.Candidates) == 1}
+				one.evaluation = s.evaluate(t, snap, fact)
+				one.source = semreg.SourceCurrent
+				for _, source := range snap.Sources {
+					if fact.SourceEpochID != nil && source.SourceEpochID == *fact.SourceEpochID {
+						one.source = source.State
+					}
+				}
+				for _, link := range snap.IdentityLinks {
+					if fact.BindingID != nil && link.BindingID == *fact.BindingID {
+						one.link = link
+					}
+				}
+				out[subjectOf(fact)+" "+string(fact.Key.FactID)] = one
+			}
+		}
+	}
+	return out
+}
+
+func (s qualitySite) evaluate(t *testing.T, snap semreg.Snapshot, fact semreg.FactCandidate) semreg.EvaluatedFact {
+	t.Helper()
+	now := s.clock.elapsed.Load()
+	at := fact.Times
+	at.EvaluatedAt.UnixNanoseconds = semreg.Int64(fmt.Sprint(s.clock.at.UnixNano() + now))
+	at.EvaluateMonotonic.Nanoseconds = semreg.Uint64(fmt.Sprint(now))
+	view, err := semreg.EvaluateSnapshot(snap, semreg.EvaluationContext{EvaluatedAt: at.EvaluatedAt, EvaluateMonotonic: at.EvaluateMonotonic})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, one := range view.Facts {
+		if one.CandidateID == fact.CandidateID && one.CandidateRevision == fact.Revision {
+			return one
+		}
+	}
+	t.Fatalf("%s has no evaluation", fact.CandidateID)
+	return semreg.EvaluatedFact{}
+}
+
+func requireEligible(t *testing.T, graph map[string]committed, want ...string) {
+	t.Helper()
+	var got []string
+	for name, one := range graph {
+		if one.eligible() {
+			got = append(got, name)
+		}
+	}
+	slices.Sort(got)
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Fatalf("consumer-eligible facts\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+func qualityProject(t *testing.T, options Options) string {
+	t.Helper()
+	raw, err := marshalProject(options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
+}
+
+func greeClass(unit uint32, high, low byte) replay.Frame {
+	return extReplayFrame(greeDataID(unit, 0x10), 4, high, low)
+}
+
+// TestRegisteredSessionPublishesConsumerEligibleFacts follows one documented
+// read of each source from its record to the committed graph, and states the
+// quality of every other fact that the same records give.
+func TestRegisteredSessionPublishesConsumerEligibleFacts(t *testing.T) {
+	const declared, held, uncertain = "qualified/promoted", "qualified/unpromoted", "candidate/unpromoted"
+	// 53.10 V, +10.0 A, SOC 85 and SOH 99 with its flag.
+	measurement := stdReplayFrame(0x313, 0x14, 0xBE, 0x00, 0x64, 0x00, 0xF0, 85, 0x80|99)
+	for _, tc := range []struct {
+		name, options string
+		frames        []replay.Frame
+		// read is the index of the frame that carries the documented value.
+		read    int
+		subject string
+		element semreg.DefinitionID
+		value   string
+		quality map[string]string
+	}{
+		{
+			// 20:00 holds 123, which is 23 degrees Celsius.
+			name: "Gree VRF", options: qualityGree,
+			frames: []replay.Frame{greeClass(32, 0x40, 0x60), greeClass(8, 0x30, 0x60),
+				extReplayFrame(greeDataID(32, 0x20), 0, 123), extReplayFrame(greeDataID(32, 0x1e), 0, 1), extReplayFrame(greeDataID(8, 0x31), 0x85, 1, 0)},
+			read: 2, subject: "can/one/thermal-system/room",
+			element: "thermal.measurement.air_temperature", value: "296.15 unit.kelvin",
+			quality: map[string]string{
+				"can/one/thermal-system/room thermal.measurement.air_temperature":       declared,
+				"can/one/gree-equipment/module thermal.status.heat_generator_operation": declared,
+				"can/one/gree-equipment/terminal thermal.status.terminal_unit_fault":    held,
+			},
+		},
+		{
+			name: "Growatt native pack", options: qualityV104,
+			frames: []replay.Frame{measurement, stdReplayFrame(0x314, 0x1F, 0x41, 0x27, 0x12, 0, 5, 0, 0x7B), stdReplayFrame(0x319, 0, 0x0D, 0x2F, 0x0D, 0x20, 3, 11, 1)},
+			read:   0, subject: "can/one/battery",
+			element: "storage.pack.voltage", value: "53.10 unit.volt",
+			quality: map[string]string{
+				"can/one/battery storage.pack.voltage":                 declared,
+				"can/one/battery storage.pack.current":                 declared,
+				"can/one/battery storage.pack.power":                   declared,
+				"can/one/battery storage.state.soc":                    declared,
+				"can/one/battery storage.state.soh":                    declared,
+				"can/one/battery storage.state.cycle_count":            declared,
+				"can/one/battery storage.capacity.remaining":           held,
+				"can/one/battery storage.capacity.full_charge":         held,
+				"can/one/battery/cell-3 storage.cell.voltage_maximum":  held,
+				"can/one/battery/cell-11 storage.cell.voltage_minimum": held,
+			},
+		},
+		{
+			name: "PCS", options: qualityProject(t, Options{Profile: ProfilePCS, CacheAge: 2 * time.Second, PCS: ptrSelection(standardPCS())}),
+			frames: []replay.Frame{measurement},
+			read:   0, subject: "can/one/pack",
+			element: "storage.pack.current", value: "10.00 unit.ampere",
+			quality: map[string]string{
+				"can/one/pack storage.pack.voltage": declared,
+				"can/one/pack storage.pack.current": declared,
+				"can/one/pack storage.state.soc":    declared,
+				"can/one/pack storage.state.soh":    declared,
+			},
+		},
+		{
+			// 1805: pack voltage code 512 and current code 4100. 1807: a fine and a
+			// whole estimate of the SOC, both graded Hypothesis.
+			name: "LINK", options: qualityProject(t, Options{Profile: ProfileLINK, CacheAge: 2 * time.Second, Sources: twoSources()}),
+			frames: []replay.Frame{extReplayFrame(0x1805F402, 0x00, 0x02, 0x01, 0x04, 0, 0, 0, 0), extReplayFrame(0x1807F402, 0x10, 0, 2, 3, 0x55, 3, 0x55, 7)},
+			read:   0, subject: "can/one/pack.02",
+			element: "storage.pack.voltage", value: "51.20 unit.volt",
+			quality: map[string]string{
+				"can/one/pack.02 storage.pack.voltage": declared,
+				"can/one/pack.02 storage.pack.current": declared,
+				"can/one/pack.02 storage.state.soc":    uncertain,
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			site := openQualitySite(t, hostInstance("one", "can0", tc.options))
+			site.feed(t, site.input(t, "can0"), tc.frames...)
+			graph := site.graph(t)
+			got := map[string]string{}
+			var eligible []string
+			for name, one := range graph {
+				got[name] = one.quality()
+			}
+			for name, quality := range tc.quality {
+				if quality == declared {
+					eligible = append(eligible, name)
+				}
+			}
+			if !maps.Equal(got, tc.quality) {
+				t.Fatalf("qualities %v\nwant %v", got, tc.quality)
+			}
+			requireEligible(t, graph, eligible...)
+
+			one := graph[tc.subject+" "+string(tc.element)]
+			fact := one.fact
+			if text := storageText(t, fact.Value); text != tc.value {
+				t.Errorf("value %s, want %s", text, tc.value)
+			}
+			if len(fact.Evidence) != 1 || fact.Evidence[0] != frameEvidence(rawRecord(tc.frames[tc.read])) {
+				t.Errorf("evidence %+v is not that of the record", fact.Evidence)
+			}
+			if fact.Quality.Assertion != semreg.AssertionObserved || fact.Origin.Kind != semreg.OriginNativeObservation || fact.DriverGeneration == nil {
+				t.Errorf("provenance %+v from %+v", fact.Quality, fact.Origin)
+			}
+			if one.link.State != semreg.LinkQualified || one.link.Resource == nil || string(*one.link.Resource) != tc.subject {
+				t.Errorf("binding observes %+v, want %s", one.link, tc.subject)
+			}
+
+			// The value leaves current output with its age, not with its quality.
+			site.clock.elapsed.Add(int64(3 * time.Second))
+			aged := site.graph(t)
+			requireEligible(t, aged)
+			if aged[tc.subject+" "+string(tc.element)].quality() != declared {
+				t.Error("age changed the declared quality")
+			}
+		})
+	}
+}
+
+// TestUnstatedDirectionStaysOnADeclaredCurrent: the V1.04 document gives the
+// current without a direction. The declared quality keeps that mark.
+func TestUnstatedDirectionStaysOnADeclaredCurrent(t *testing.T) {
+	site := openQualitySite(t, hostInstance("one", "can0", qualityV104))
+	site.feed(t, site.input(t, "can0"), stdReplayFrame(0x313, 0x14, 0xBE, 0xFF, 0xF6, 0, 0, 85, 0))
+	for name, one := range site.graph(t) {
+		signed := one.fact.Key.FactID == packCurrentFact || one.fact.Key.FactID == packPowerFact
+		if one.fact.Quality.DirectionUnstated() != signed {
+			t.Errorf("%s has reasons %v", name, one.fact.Quality.Reasons)
+		}
+		if one.quality() != "qualified/promoted" {
+			t.Errorf("%s is %s", name, one.quality())
+		}
+	}
+}
+
+// TestUncertainReadsGiveNoConsumerValue gives records whose mapping is a
+// hypothesis, whose subject is not declared or whose form is wrong.
+func TestUncertainReadsGiveNoConsumerValue(t *testing.T) {
+	undeclared := `{"profile":"gree-vrf-can","cache_age":2000000000,"units":[{"anchor":"terminal","unit":32}]}`
+	room := extReplayFrame(greeDataID(32, 0x20), 0, 123)
+	for _, tc := range []struct {
+		name, options string
+		frames        []replay.Frame
+		// kept names the facts that stay in the graph as candidates.
+		kept []string
+	}{
+		{"addressed monitor grade", profileWatch, []replay.Frame{extReplayFrame(0x04010001, 0x64, 0, 0x3a, 0x75, 0, 0, 0, 0)},
+			[]string{"can/one/battery storage.pack.current", "can/one/battery storage.pack.voltage"}},
+		{"release-11 average temperature grade",
+			`{"profile":"growatt-bms-can-pcs","cache_age":2000000000,"pcs":` + strings.Replace(pcsSelectionJSON, `"0006"`, `"0011"`, 1) + `,"context":[` + acceptedContext() + `]}`,
+			[]replay.Frame{stdReplayFrame(0x313, 0x14, 0xBE, 0, 0x64, 0, 0xF0, 85, 99)},
+			[]string{"can/one/pack storage.temperature.pack"}},
+		{"malformed length", qualityV104, []replay.Frame{stdReplayFrame(0x313, 0x14, 0xBE, 0, 0x64, 0, 0xF0, 85)}, nil},
+		{"no declared zone", undeclared, []replay.Frame{greeClass(32, 0x40, 0x60), room}, nil},
+		{"no decoded device class", qualityGree, []replay.Frame{room}, nil},
+		{"another unit", qualityGree, []replay.Frame{greeClass(32, 0x40, 0x60), extReplayFrame(greeDataID(33, 0x20), 0, 123)}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			site := openQualitySite(t, hostInstance("one", "can0", tc.options))
+			site.feed(t, site.input(t, "can0"), tc.frames...)
+			var kept []string
+			for name, one := range site.graph(t) {
+				if one.quality() == "candidate/unpromoted" {
+					kept = append(kept, name)
+				} else if one.eligible() && tc.kept == nil {
+					t.Errorf("%s reaches the consumer", name)
+				}
+			}
+			slices.Sort(kept)
+			if !slices.Equal(kept, tc.kept) {
+				t.Fatalf("candidates %v, want %v", kept, tc.kept)
+			}
+		})
+	}
+}
+
+// TestDeclaredQualityFollowsItsInstance runs two sources beside each other. A
+// stopped one leaves current output alone, its replacement starts without a
+// value, and a state that a later record no longer gives is withdrawn.
+func TestDeclaredQualityFollowsItsInstance(t *testing.T) {
+	const (
+		room      = "can/cooling/thermal-system/room thermal.measurement.air_temperature"
+		direction = "can/storage/battery storage.status.charge_direction"
+		operating = "can/storage/battery storage.status.operating"
+		charge    = "can/storage/battery storage.limit.charge_current"
+		discharge = "can/storage/battery storage.limit.discharge_current"
+	)
+	status := func(state byte) replay.Frame {
+		return stdReplayFrame(0x311, 0x02, 0x30, 0x01, 0xF5, 0x03, 0xE9, 0x00, state)
+	}
+	site := openQualitySite(t, hostInstance("cooling", "can0", qualityGree), hostInstance("storage", "can1", qualityV104))
+	site.feed(t, site.input(t, "can0"), greeClass(32, 0x40, 0x60), extReplayFrame(greeDataID(32, 0x20), 0, 123))
+	storage := site.input(t, "can1")
+	site.feed(t, storage, status(2))
+	before := site.graph(t)
+	requireEligible(t, before, room, direction, operating, charge, discharge)
+
+	site.feed(t, storage, status(1))
+	requireEligible(t, site.graph(t), room, operating, charge, discharge)
+
+	site.change(t, "storage", life.MethodStop, life.ObservedStopped)
+	stopped := site.graph(t)
+	requireEligible(t, stopped, room)
+
+	site.change(t, "storage", life.MethodStart, life.ObservedRunning)
+	replacement := site.input(t, "can1")
+	requireEligible(t, site.graph(t), room)
+	site.feed(t, replacement, status(3))
+	after := site.graph(t)
+	requireEligible(t, after, room, direction, operating, charge, discharge)
+	if got := storageText(t, after[direction].fact.Value); got != "discharging" {
+		t.Errorf("direction %s after the replacement", got)
+	}
+	if *after[direction].fact.DriverGeneration == *before[direction].fact.DriverGeneration && *after[direction].fact.SourceEpochID == *before[direction].fact.SourceEpochID {
+		t.Error("the replacement publishes under the earlier generation")
+	}
+	if after[room].fact.Revision != before[room].fact.Revision {
+		t.Error("the peer was published again")
+	}
+}
+
+// boundRow is one binding that the factory evaluates for a gate profile.
+type boundRow struct {
+	profile string
+	binding roweval.BindingRow
+}
+
+func boundRows() []boundRow {
+	var out []boundRow
+	add := func(profile string, bindings ...[]roweval.BindingRow) {
+		for _, list := range bindings {
+			for _, binding := range list {
+				if binding.Read != nil {
+					out = append(out, boundRow{profile, binding})
+				}
+			}
+		}
+	}
+	add("v1_04", bms.V104PublicationBindings(), cellsOf(bms.CellBindings(), bms.Profile+"."))
+	add("v1_08", bms.V108PublicationBindings(), cellsOf(bms.CellBindings(), bms.V108Profile+"."))
+	add("common", bms.CommonTable(bms.ScopeMember).Bindings)
+	add("pcs_standard", pcs.BoundTable().Bindings, cellsOf(link.PCSBindings(), "growatt.bms.pcs.standard.319."), cellsOf(link.PCSBindings(), "growatt.bms.pcs.standard.327."))
+	add("pcs_extended", pcs.BoundExtendedTable().Bindings, pcs.ExtendedCellBindings())
+	add("pcs_parallel", cellsOf(link.PCSBindings(), "growatt.bms.pcs.parallel.327."))
+	add("link", link.Bindings(), link.CellBindings())
+	for identifier := uint32(0x04010000); identifier <= 0x04170000; identifier += 0x10000 {
+		add("monitor", bms.MonitorTable(identifier).Bindings)
+	}
+	return out
+}
+
+// TestDeclaredRowsFollowTheMappingGate compares each binding with the grade of
+// the committed gate for its profile, frame and element. A row that the gate
+// does not grade Proven, or that the gate does not know, must not be declared,
+// and a declared row must be one the factory binds.
+func TestDeclaredRowsFollowTheMappingGate(t *testing.T) {
+	var gate struct {
+		Profiles []struct {
+			ID     string `json:"id"`
+			Fields []struct {
+				Frame       string `json:"frame"`
+				Element     string `json:"element"`
+				Grade       string `json:"grade"`
+				Disposition string `json:"disposition"`
+				Emitted     bool   `json:"emitted"`
+			} `json:"fields"`
+		} `json:"profiles"`
+	}
+	if err := json.Unmarshal(readRepositoryFile(t, "mapping-gates", "growatt-bms-can-storage.json"), &gate); err != nil {
+		t.Fatal(err)
+	}
+	type mapped struct{ frame, element string }
+	grades := map[string]map[mapped]string{}
+	for _, profile := range gate.Profiles {
+		grades[profile.ID] = map[mapped]string{}
+		for _, field := range profile.Fields {
+			if !field.Emitted || field.Disposition != "mapped" {
+				continue
+			}
+			key := mapped{strings.ToUpper(strings.TrimPrefix(field.Frame, "0x")), field.Element}
+			if earlier, ok := grades[profile.ID][key]; ok && earlier != field.Grade {
+				t.Fatalf("%s grades %v twice", profile.ID, key)
+			}
+			grades[profile.ID][key] = field.Grade
+		}
+	}
+	// The qualified pack observations have no grade and no frame column.
+	observed := map[string]bool{
+		"storage.pack.power": true, "storage.status.operating": true, "storage.status.protection": true,
+		"storage.status.warning": true, "storage.status.faults": true, "storage.status.charge_faults": true,
+	}
+	published := gatePublication(t)
+	bound := map[string]bool{}
+	for _, row := range boundRows() {
+		id, element := row.binding.NativeID, string(row.binding.Read.Fact.ID)
+		if element == "storage.pack.power" {
+			id = strings.TrimSuffix(id, "pack_voltage") + "pack_power"
+		}
+		bound[id] = true
+		grade := ""
+		for key, value := range grades[row.profile] {
+			if key.element == element && strings.Contains(strings.ToUpper(row.binding.SpecRef), key.frame) {
+				grade = value
+			}
+		}
+		if grade == "" && observed[element] && slices.Contains(published[row.profile], element) {
+			grade = "Proven"
+		}
+		if grade == "" {
+			t.Errorf("the gate states no grade for %s of %s", element, id)
+		}
+		if growattDeclaredRows[id] != (grade == "Proven") {
+			t.Errorf("%s has the grade %s and is declared %t", id, grade, growattDeclaredRows[id])
+		}
+	}
+	for id := range growattDeclaredRows {
+		if !bound[id] {
+			t.Errorf("%s is declared and the factory binds no such row", id)
+		}
+	}
+}
+
+// TestDeclaredPointsAreTheGreeReadRows holds the points to the read rows of the
+// published thermal correspondence, which has one row for each.
+func TestDeclaredPointsAreTheGreeReadRows(t *testing.T) {
+	rows := gree.ReadRows()
+	for _, row := range rows {
+		if !greeDeclaredPoints[row.Point] {
+			t.Errorf("read row %s is not declared", row.Point)
+		}
+	}
+	if len(rows) != len(greeDeclaredPoints) {
+		t.Errorf("%d declared points for %d read rows", len(greeDeclaredPoints), len(rows))
+	}
+	other := semreg.FactCandidate{Key: semreg.FactKey{FactID: gree.ZoneHumidity}, Quality: semreg.Quality{
+		Qualification: semreg.QualificationCandidate, Promotion: semreg.PromotionUnpromoted}}
+	for _, point := range []gree.Coordinate{
+		{Type: 0x21, Start: 0x09, Kind: canbusreg.GreeVRFDictionaryByte},
+		{Type: 0x20, Start: 0x0a, Kind: canbusreg.GreeVRFDictionaryByte},
+		{Type: 0x20, Start: 0x09, Kind: canbusreg.GreeVRFDictionaryBit},
+	} {
+		if got := declareGreeQuality(point, other); got.Quality.Qualification != semreg.QualificationCandidate || got.Quality.Promotion != semreg.PromotionUnpromoted {
+			t.Errorf("point %+v is declared", point)
+		}
+	}
+}
+
+// TestPromotedElementsAreBoundAndTheOthersAreNamed: a new bound element is
+// neither promoted nor held without a decision here.
+func TestPromotedElementsAreBoundAndTheOthersAreNamed(t *testing.T) {
+	bound := map[semreg.DefinitionID]bool{}
+	for _, row := range boundRows() {
+		bound[row.binding.Read.Fact.ID] = true
+	}
+	for _, row := range gree.ReadRows() {
+		bound[row.Field] = true
+	}
+	var held []string
+	for element := range bound {
+		if !promotedElements[element] {
+			held = append(held, string(element))
+		}
+	}
+	slices.Sort(held)
+	want := []string{
+		"storage.capacity.full_charge", "storage.capacity.remaining", "storage.cell.voltage_maximum", "storage.cell.voltage_minimum",
+		"thermal.mode.terminal_unit", "thermal.status.terminal_unit_fault", "thermal.status.terminal_unit_operation",
+	}
+	if !slices.Equal(held, want) {
+		t.Errorf("elements without promotion %v, want %v", held, want)
+	}
+	for element := range promotedElements {
+		if !bound[element] {
+			t.Errorf("%s is promoted and no row gives it", element)
+		}
+	}
+}
+
+// TestDisagreeingUnitsOfOneZoneGiveNoConsumerValue: two indoor units that the
+// installer declares for one zone measure different temperatures. Both stay in
+// the graph under an open conflict, and neither is the value of the zone.
+func TestDisagreeingUnitsOfOneZoneGiveNoConsumerValue(t *testing.T) {
+	site := openQualitySite(t, hostInstance("one", "can0", `{"profile":"gree-vrf-can","cache_age":2000000000,"units":[`+
+		`{"anchor":"a","unit":32,"zones":[{"zone":"room","basis":"s","priority":1}]},`+
+		`{"anchor":"b","unit":33,"zones":[{"zone":"room","basis":"s","priority":2}]}]}`))
+	input := site.input(t, "can0")
+	const room = "can/one/thermal-system/room thermal.measurement.air_temperature"
+	site.feed(t, input, greeClass(32, 0x40, 0x60), greeClass(33, 0x41, 0x60), extReplayFrame(greeDataID(32, 0x20), 0, 123))
+	requireEligible(t, site.graph(t), room)
+	site.feed(t, input, extReplayFrame(greeDataID(33, 0x20), 0, 130))
+	graph := site.graph(t)
+	requireEligible(t, graph)
+	if one := graph[room]; one.alone || !one.conflict || one.quality() != "qualified/promoted" {
+		t.Errorf("zone temperature %+v, want two declared candidates in conflict", one)
+	}
+}

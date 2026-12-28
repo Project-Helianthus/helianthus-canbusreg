@@ -5,7 +5,6 @@ import (
 	"maps"
 	"math/big"
 	"reflect"
-	"slices"
 	"sort"
 	"sync"
 
@@ -67,9 +66,12 @@ type greePlace struct {
 }
 
 // greeHold.places is the place of every candidate evaluated and not since
-// withdrawn. unstated are those that an evaluation left without a value and that
-// neither a later value nor a committed withdrawal has settled. devices is the
-// last complete device identifier of each anchor, in either identifier family.
+// withdrawn. unstated are those that the latest evaluation left without a value.
+// devices is the last complete device identifier of each anchor, in either
+// identifier family.
+//
+// due is kept for every profile, not only for Gree: the published candidates
+// that ended and whose withdrawal, or a later value, no commit has taken yet.
 type greeHold struct {
 	mu       sync.Mutex
 	images   map[string]*canbusreg.GreeVRFRegisterImage
@@ -83,6 +85,7 @@ type greeHold struct {
 	places   map[semreg.CandidateID]greePlace
 	unstated []semreg.CandidateID
 	devices  map[string]uint16
+	due      map[semreg.CandidateID]bool
 
 	lifetime   *greeReceiveLifetime
 	identities map[greeIdentityScope]*canbusreg.GreeVRFDeviceIdentity
@@ -103,6 +106,7 @@ func greeHoldOf(i *instance) *greeHold {
 		issued:     map[semreg.CandidateID]semreg.FactCandidate{},
 		places:     map[semreg.CandidateID]greePlace{},
 		devices:    map[string]uint16{},
+		due:        map[semreg.CandidateID]bool{},
 		identities: map[greeIdentityScope]*canbusreg.GreeVRFDeviceIdentity{},
 	}
 	actual, _ := greeHolds.LoadOrStore(i, h)
@@ -448,12 +452,9 @@ func (i *instance) greeEvaluations() (map[string]roweval.Evaluation, error) {
 			held[greePlace{item.anchor, gree.Coordinate{Type: row.Type, Start: row.Coordinate, Kind: row.Kind}}] = true
 		}
 	}
-	// A withdrawal that the publisher refused stays due until a later one is
-	// committed, which drops the place, or the point gives a value again.
-	due := h.unstated
 	h.unstated = nil
 	for id, place := range h.places {
-		if _, stated := out[string(id)]; !stated && (slices.Contains(due, id) || observed[place] || !held[place] || !greeClassGives(classes[place.anchor], place.point)) {
+		if _, stated := out[string(id)]; !stated && (observed[place] || !held[place] || !greeClassGives(classes[place.anchor], place.point)) {
 			h.unstated = append(h.unstated, id)
 		}
 	}

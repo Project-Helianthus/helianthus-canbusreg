@@ -43,8 +43,9 @@ const (
 
 // publishReceived evaluates the configured profile's rows for one admitted
 // frame and stages the bound candidates, with the withdrawal of each published
-// candidate the frame leaves without a value. A nil session, a withdrawn
-// instance, a frame with neither and a publisher that refuses all stage nothing.
+// candidate that this frame, or an earlier one whose withdrawal the publisher
+// refused, leaves without a value. A nil session, a withdrawn instance, a frame
+// with neither and a publisher that refuses all stage nothing.
 // Malformed records never reach this path. No frame carries an accuracy; a certification
 // reference is staged only when the held identity matches an entry.
 func (i *instance) publishReceived(ctx context.Context, session semdriver.Session, evidence canbusreg.Evidence) {
@@ -61,9 +62,8 @@ func (i *instance) publishReceived(ctx context.Context, session semdriver.Sessio
 	unplaced := i.placeCells(evidence, evals)
 	i.declareGrowattQuality(evals)
 	facts := orderedFacts(evals)
-	unstated := i.publishedOf(bms.Unstated(i.template(evidence).CandidateID, evals))
-	unstated = append(unstated, i.publishedOf(unplaced)...)
-	unstated = append(unstated, i.publishedOf(i.greeUnstated())...)
+	ended := append(bms.Unstated(i.template(evidence).CandidateID, evals), unplaced...)
+	unstated := i.dueWithdrawals(append(ended, i.greeUnstated()...), facts)
 	if len(facts) == 0 && len(unstated) == 0 && !i.greeStructureReady() {
 		// A record can give native values only, such as a PCS gauge frame, or
 		// values without a scope. It admits the instance's declaration as any
@@ -359,16 +359,42 @@ func greeSamplesFor(facts []semreg.FactCandidate, samples []semdriver.Sample) []
 	return out
 }
 
-// publishedOf keeps the candidates an earlier batch of this instance published:
-// only those can be withdrawn.
-func (i *instance) publishedOf(ids []semreg.CandidateID) []semreg.CandidateID {
-	var out []semreg.CandidateID
-	for _, id := range ids {
+// dueWithdrawals adds the ended candidates to those due for withdrawal and
+// returns the due ones that the frame gives no value. Only a candidate that an
+// earlier batch of this instance published can be withdrawn. One that the frame
+// gives a value stays due until the publisher takes that value, because the host
+// holds the earlier value until then.
+func (i *instance) dueWithdrawals(ended []semreg.CandidateID, facts []semreg.FactCandidate) []semreg.CandidateID {
+	h := greeHoldOf(i)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, id := range ended {
 		if _, ok := i.published[id]; ok {
+			h.due[id] = true
+		}
+	}
+	var out []semreg.CandidateID
+	for id := range h.due {
+		if !slices.ContainsFunc(facts, func(fact semreg.FactCandidate) bool { return fact.CandidateID == id }) {
 			out = append(out, id)
 		}
 	}
+	slices.Sort(out)
 	return out
+}
+
+// settleWithdrawals ends what a committed batch settles: the withdrawals it
+// carried, and those of candidates it gave a new value.
+func (i *instance) settleWithdrawals(withdrawn []semreg.CandidateID, facts []semreg.FactCandidate) {
+	h := greeHoldOf(i)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, id := range withdrawn {
+		delete(h.due, id)
+	}
+	for _, fact := range facts {
+		delete(h.due, fact.CandidateID)
+	}
 }
 
 // revised returns the candidates of one publication with the revision the host
@@ -412,7 +438,7 @@ func (i *instance) revised(facts []semreg.FactCandidate, samples []semdriver.Sam
 // stage publishes the facts and samples of one frame and withdraws the unstated
 // candidates. A batch the publisher refuses with a withdrawal is tried once
 // without it, so the facts of the frame are not lost with it; the withdrawal
-// stays due for the next such frame.
+// stays due for the next record.
 func (i *instance) stage(ctx context.Context, session semdriver.Session, evidence canbusreg.Evidence, facts []semreg.FactCandidate, unstated []semreg.CandidateID, samples []semdriver.Sample) []semreg.FactCandidate {
 	if i.config.Options.Profile == ProfileLINK || i.config.Options.Profile == ProfilePCS {
 		samples = authoritativeProjectSamples(samples)
@@ -453,6 +479,7 @@ func (i *instance) stage(ctx context.Context, session semdriver.Session, evidenc
 	for _, id := range unstated {
 		delete(i.published, id)
 	}
+	i.settleWithdrawals(unstated, facts)
 	i.forgetGree(unstated)
 	for _, fact := range facts {
 		if i.published == nil {

@@ -19,10 +19,11 @@
 - A Gree VRF fact is withdrawn at once when a later record of its point gives no
   value, such as a running capacity of zero, when its unit loses its class, or
   when another device takes the address of its unit. An earlier fault bit of one
-  identifier family does not return after a later one of the other family. A
-  withdrawal that the host refuses is sent again with the next record.
+  identifier family does not return after a later one of the other family.
 - The operating mode of an indoor unit waits for the power state of the device
   that has the address now, not that of an earlier one.
 - The operating status of a Growatt pack is withdrawn at soft start, which has
   no operating status.
+- A withdrawal that the host refuses, of a Gree VRF or a Growatt fact, stays due
+  until the host takes it or a new value of the same fact.
 - Direction marks, validity, freshness and evidence do not change.

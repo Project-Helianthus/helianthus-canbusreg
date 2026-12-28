@@ -171,7 +171,6 @@ func greeClassGives(class canbusreg.GreeVRFDeviceClass, point gree.Coordinate) b
 // greeUnstated returns the candidates that the latest evaluation leaves without
 // a value: the frame covers their point and the point gives none, another device
 // has taken the address, or the unit no longer has the class that supplies them.
-// An earlier one whose withdrawal the publisher refused is still among them.
 func (i *instance) greeUnstated() []semreg.CandidateID {
 	if i.config.Options.Profile != ProfileGree {
 		return nil

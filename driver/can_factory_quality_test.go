@@ -980,3 +980,101 @@ func TestGreeRefusedWithdrawalStaysDue(t *testing.T) {
 		}
 	}
 }
+
+// TestRefusedWithdrawalOutlivesARefusedValue: the publisher refuses the
+// withdrawal of a replaced unit's temperature and then the first temperature of
+// the replacement. The host still holds the earlier temperature, so the next
+// record that it takes, of a peer, withdraws it.
+func TestRefusedWithdrawalOutlivesARefusedValue(t *testing.T) {
+	priority := int32(1)
+	inst := greeReady(t, GreeUnits{
+		{Anchor: "terminal", Unit: 32, Zones: []GreeZoneRelation{{Zone: "room", Basis: "supply", Priority: &priority}}},
+		{Anchor: "module", Unit: 8},
+	})
+	pub := &recordingPublisher{}
+	var sequence uint64
+	publish := func(unit uint32, kind uint32, data ...byte) {
+		t.Helper()
+		sequence++
+		ev := greeFrame(t, sequence, time.Duration(sequence)*time.Millisecond, greeDataID(unit, kind), data)
+		inst.retainGree(ev)
+		inst.publishReceived(context.Background(), feedSession{pub: pub}, ev)
+	}
+	const air = "thermal.measurement.air_temperature"
+	publish(32, 0x10, 4, 0x40, 0x60)
+	publish(8, 0x10, 4, 0x30, 0x60)
+	publish(32, 0x20, 0, 123)
+	earlier := factByID(pub.snapshot()[len(pub.snapshot())-1].FactUpserts, air)
+	if earlier == nil {
+		t.Fatal("the indoor unit has no temperature")
+	}
+
+	pub.commitErr = errors.New("commit refused")
+	publish(32, 0x10, 4, 0x41, 0x60)
+	publish(32, 0x20, 0, 130)
+	pub.commitErr = nil
+	committed := len(pub.snapshot())
+	publish(8, 0x31, 0x85, 100, 0)
+	publish(8, 0x31, 0x85, 100, 0)
+	batches := pub.snapshot()[committed:]
+	if len(batches) != 2 || !slices.Equal(batches[0].FactWithdrawals, []semreg.CandidateID{earlier.CandidateID}) || len(batches[1].FactWithdrawals) != 0 {
+		t.Fatalf("batches after the refusals %+v, want one withdrawal of %s", batches, earlier.CandidateID)
+	}
+
+	// The replacement's next temperature is published as a new candidate.
+	publish(32, 0x20, 0, 130)
+	last := pub.snapshot()[len(pub.snapshot())-1]
+	if again := factByID(last.FactUpserts, air); again == nil || again.Revision != "1" || len(last.FactWithdrawals) != 0 {
+		t.Errorf("temperature of the replacement %+v with the withdrawals %v", again, last.FactWithdrawals)
+	}
+}
+
+// TestRefusedGrowattWithdrawalGoesWithTheNextRecord: the publisher refuses the
+// soft start that ends an operating status. The next record that it takes is of
+// another frame, and withdraws the status once. A status that it takes instead
+// settles the withdrawal.
+func TestRefusedGrowattWithdrawalGoesWithTheNextRecord(t *testing.T) {
+	inst := plannedNamespace(t, "refused", "can0", v104PayloadProfile)
+	r := newFakeReceiver(t, "can0", 1)
+	pub := &recordingPublisher{}
+	var sequence uint64
+	publish := func(id uint32, data ...byte) {
+		sequence++
+		inst.publishReceived(context.Background(), feedSession{pub: pub}, evidenceOf(t, r, sequence, id, false, data))
+	}
+	status := func(state byte) { publish(0x311, 0x02, 0x30, 0x01, 0xF5, 0x03, 0xE9, 0x00, state) }
+	measurement := func() { publish(0x313, 0x14, 0xBE, 0x00, 0x64, 0x00, 0xF0, 85, 99) }
+	refused := func(send func()) {
+		pub.commitErr = errors.New("commit refused")
+		send()
+		pub.commitErr = nil
+	}
+	status(2)
+	active := factByID(pub.snapshot()[0].FactUpserts, "storage.status.operating")
+	if active == nil {
+		t.Fatal("the active pack has no operating status")
+	}
+	refused(func() { status(0) })
+	refused(measurement)
+	committed := len(pub.snapshot())
+	measurement()
+	measurement()
+	batches := pub.snapshot()[committed:]
+	if len(batches) != 2 || !slices.Equal(batches[0].FactWithdrawals, []semreg.CandidateID{active.CandidateID}) || len(batches[1].FactWithdrawals) != 0 {
+		t.Fatalf("batches after the refusals %+v, want one withdrawal of %s", batches, active.CandidateID)
+	}
+	if factByID(batches[0].FactUpserts, "storage.pack.voltage") == nil {
+		t.Error("the withdrawal took the place of the values of its record")
+	}
+
+	status(2)
+	refused(func() { status(0) })
+	committed = len(pub.snapshot())
+	status(3)
+	measurement()
+	for _, batch := range pub.snapshot()[committed:] {
+		if len(batch.FactWithdrawals) != 0 {
+			t.Errorf("a discharging pack is withdrawn by %v", batch.FactWithdrawals)
+		}
+	}
+}

@@ -785,31 +785,46 @@ func TestGreeReplayKeepsNoCapacityThatALaterZeroEnded(t *testing.T) {
 
 // TestGreeSupersededFaultStaysWithdrawn: the two identifier families observe the
 // overall fault bit of one module. A later non-halt flag of one family gives no
-// state from a fault bit that the other family has since observed again.
+// state from a fault bit that the other family has since observed again, and it
+// does not give a later fault the receipt of an earlier observation, which can be
+// older than the cache age of 2 s. Each state is in current output and cites the
+// record with the given index.
 func TestGreeSupersededFaultStaysWithdrawn(t *testing.T) {
 	const fault = "can/one/gree-equipment/module thermal.status.heat_generator_fault"
-	addressed := func(start, bits byte) replay.Frame { return extReplayFrame(greeAddressedID(8, 0x1e), start, bits) }
-	broadcast := func(start, bits byte) replay.Frame { return extReplayFrame(greeDataID(8, 0x1e), start, bits) }
+	addressed := func(span ...byte) replay.Frame { return extReplayFrame(greeAddressedID(8, 0x1e), span...) }
+	broadcast := func(span ...byte) replay.Frame { return extReplayFrame(greeDataID(8, 0x1e), span...) }
 	const present, clear = "thermal.status.heat_generator_fault.present", "thermal.status.heat_generator_fault.clear"
+	const soon, late = time.Millisecond, 1200 * time.Millisecond
 	type step struct {
 		frame replay.Frame
 		want  string
+		cites int
 	}
 	for _, tc := range []struct {
 		name  string
+		wait  time.Duration
 		steps []step
 	}{
-		{"earlier fault", []step{
-			{addressed(0x83, 0x80), present}, {broadcast(0x83, 0), ""}, {addressed(0x8b, 0), ""},
+		{"earlier fault", soon, []step{
+			{addressed(0x83, 0x80), present, 0}, {broadcast(0x83, 0), "", 0}, {addressed(0x8b, 0), "", 0},
 		}},
-		{"earlier clear state", []step{
-			{addressed(0x83, 0), ""}, {broadcast(0x83, 0x80), present}, {addressed(0x8b, 0), present},
+		{"earlier clear state", soon, []step{
+			{addressed(0x83, 0), "", 0}, {broadcast(0x83, 0x80), present, 1}, {addressed(0x8b, 0), present, 1},
 		}},
-		{"non-halt fault and its end", []step{
-			{addressed(0x83, 0x80), present}, {broadcast(0x83, 0), ""}, {addressed(0x8b, 1), present}, {addressed(0x8b, 0), ""},
+		{"non-halt fault and its end", soon, []step{
+			{addressed(0x83, 0x80), present, 0}, {broadcast(0x83, 0), "", 0}, {addressed(0x8b, 1), present, 2}, {addressed(0x8b, 0), "", 0},
 		}},
-		{"one family", []step{
-			{addressed(0x83, 0), ""}, {addressed(0x8b, 0), clear}, {addressed(0x8b, 1), present},
+		{"one family", soon, []step{
+			{addressed(0x83, 0), "", 0}, {addressed(0x8b, 0), clear, 1}, {addressed(0x8b, 1), present, 2},
+		}},
+		{"stale fault and a later one", late, []step{
+			{addressed(0x83, 0x80), present, 0}, {broadcast(0x83, 0x80), present, 1}, {addressed(0x8b, 1), present, 1},
+		}},
+		{"stale fault and a later non-halt fault", late, []step{
+			{addressed(0x83, 0x80), present, 0}, {broadcast(0x83, 0, 1), present, 1}, {addressed(0x8b, 1), present, 1},
+		}},
+		{"stale clear state and a later fault", late, []step{
+			{addressed(0x83, 0), "", 0}, {broadcast(0x83, 0x80), present, 1}, {addressed(0x8b, 1), present, 1},
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -817,13 +832,16 @@ func TestGreeSupersededFaultStaysWithdrawn(t *testing.T) {
 			input := site.input(t, "can0")
 			site.feed(t, input, greeClass(8, 0x30, 0x60))
 			for n, step := range tc.steps {
-				site.clock.elapsed.Add(int64(time.Millisecond))
+				site.clock.elapsed.Add(int64(tc.wait))
 				site.feed(t, input, step.frame)
 				got := ""
 				if one, ok := site.graph(t)[fault]; ok {
 					got = one.fact.Value.Symbol.Token
-					if n > 0 && step.frame.Data[0] == 0x8b && step.frame.Data[1] != 0 && !slices.Contains(one.fact.Evidence, frameEvidence(rawRecord(step.frame))) {
-						t.Errorf("record %d: evidence %+v leaves out the non-halt flag", n, one.fact.Evidence)
+					if !one.eligible() {
+						t.Errorf("record %d: the fault %q is not in current output", n, got)
+					}
+					if cited := tc.steps[step.cites].frame; !slices.Contains(one.fact.Evidence, frameEvidence(rawRecord(cited))) {
+						t.Errorf("record %d: evidence %+v leaves out record %d", n, one.fact.Evidence, step.cites)
 					}
 				}
 				if got != step.want {

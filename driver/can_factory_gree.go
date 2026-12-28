@@ -345,11 +345,21 @@ func latestFaultTouch(seen map[string]greeTouch, anchor string, coordinate uint1
 	return latest, found
 }
 
+// givesFault reports whether an overall fault bit gives a fault: the bit is set,
+// or the non-halt flag of its own family is.
+func givesFault(seen map[string]greeTouch, overall greeTouch) bool {
+	point := overall.point
+	flag, ok := faultTouch(seen, overall.anchor, point.Key.Family, point.Row.Coordinate+1)
+	return point.Value.Bits[0] || ok && flag.point.Value.Bits[0]
+}
+
 // includeRetainedFaults adds a retained overall fault when this fragment
 // covers its non-halt flag and not the fault bit itself.
-// A set flag gives a fault with the fault bit of its own family. A clear flag
-// leaves the state to the fault bit, so the last observation of that bit counts,
-// whichever family gave it: an earlier one no longer holds.
+// A set flag gives a fault with the fault bit of its own family, unless the last
+// observation of that bit, in the other family, already gives one: the earlier
+// receipt would end that fault too soon. A clear flag leaves the state to the
+// fault bit, so the last observation of that bit counts, whichever family gave
+// it: an earlier one no longer holds.
 func (h *greeHold) includeRetainedFaults(fresh []greeTouch) []greeTouch {
 	covered := len(fresh)
 	for _, item := range fresh[:covered] {
@@ -362,8 +372,9 @@ func (h *greeHold) includeRetainedFaults(fresh []greeTouch) []greeTouch {
 				continue
 			}
 			retained, ok := faultTouch(h.seen, item.anchor, point.Key.Family, overall)
-			if ok && !point.Value.Bits[0] {
-				retained, ok = latestFaultTouch(h.seen, item.anchor, overall)
+			latest, _ := latestFaultTouch(h.seen, item.anchor, overall)
+			if ok && (!point.Value.Bits[0] || givesFault(h.seen, latest)) {
+				retained = latest
 			}
 			if ok && !slices.ContainsFunc(fresh, func(other greeTouch) bool { return other.key == retained.key }) {
 				fresh = append(fresh, retained)

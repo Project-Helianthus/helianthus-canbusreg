@@ -168,6 +168,23 @@ The labels do not say which packs the battery has. That relation,
 `storage.relation.battery_pack`, is not published: no profile gives a native
 ground for it, and the element catalog does not admit an operator's statement.
 
+## Read services and capabilities
+
+With the first fact about a resource, an instance publishes one read service
+that names the resource and one read capability of that service. The mapping row
+that gives the fact names both definitions, for example `storage.service.pack`
+and `storage.capability.read.pack`. Both records carry the native binding, the
+source epoch and the driver generation of the reading. A humidity or operation
+that is a certified inference names no binding in its own fact; its service names
+the binding that the native point was read on.
+
+A resource without an admitted reading has no service. A service states that the
+driver can read the resource and not that a value is present: when a reading is
+missing, stale or withdrawn, its fact says so and the service stays. Services end
+with the session of their instance, and the next session declares them again from
+its own records. A cell has a service from the first time that a frame names it as
+the highest or lowest cell. The driver publishes no control capability.
+
 ## Gree VRF units
 
 The `units` option of a `gree-vrf-can` instance lists the configured units. The

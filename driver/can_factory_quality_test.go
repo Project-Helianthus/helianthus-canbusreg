@@ -76,6 +76,40 @@ type qualitySite struct {
 	semantic semdriver.SemanticInput
 }
 
+func newQualityInputs(t *testing.T, interfaces int) (qualitySite, *Factory) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), qualityLimit)
+	t.Cleanup(cancel)
+	opened := map[string]chan *qualityInput{}
+	for n := range interfaces {
+		opened[fmt.Sprintf("can%d", n)] = make(chan *qualityInput, 2)
+	}
+	factory, err := NewFactoryWithSource(func(name string) (receiver.Receiver, error) {
+		inputs, ok := opened[name]
+		if !ok {
+			return nil, errors.New("unexpected interface")
+		}
+		var index int
+		if _, err := fmt.Sscanf(name, "can%d", &index); err != nil {
+			return nil, err
+		}
+		identity, err := canbus.NewInterfaceIdentity(name, index+1)
+		if err != nil {
+			return nil, err
+		}
+		input := &qualityInput{identity: identity, records: make(chan receiver.Record), waiting: make(chan struct{})}
+		inputs <- input
+		return input, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	clock := &freshnessClock{steadyClock: steadyClock{at: time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)}}
+	factory.receiveOrigin = clock.at
+	clock.elapsed.Store(int64(time.Second))
+	return qualitySite{ctx: ctx, clock: clock, opened: opened}, factory
+}
+
 func (s qualitySite) input(t *testing.T, name string) *qualityInput {
 	t.Helper()
 	select {

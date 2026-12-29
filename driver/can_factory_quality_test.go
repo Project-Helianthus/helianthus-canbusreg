@@ -66,48 +66,14 @@ func (q *qualityInput) Receive(ctx context.Context) (receiver.Record, error) {
 	}
 }
 
-// qualitySite is a host with the registered factory over one input for each
-// open of each interface.
+// qualitySite reads a committed graph from the factory over one input for each
+// open of each interface. Site is available for tests that exercise lifecycle.
 type qualitySite struct {
 	*semhost.Site
-	ctx    context.Context
-	clock  *freshnessClock
-	opened map[string]chan *qualityInput
-}
-
-func openQualitySite(t *testing.T, instances ...semhost.InstanceConfig) qualitySite {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), qualityLimit)
-	t.Cleanup(cancel)
-	opened := map[string]chan *qualityInput{}
-	for n := range instances {
-		opened[fmt.Sprintf("can%d", n)] = make(chan *qualityInput, 2)
-	}
-	factory, err := NewFactoryWithSource(func(name string) (receiver.Receiver, error) {
-		inputs, ok := opened[name]
-		if !ok {
-			return nil, errors.New("unexpected interface")
-		}
-		var index int
-		if _, err := fmt.Sscanf(name, "can%d", &index); err != nil {
-			return nil, err
-		}
-		identity, err := canbus.NewInterfaceIdentity(name, index+1)
-		if err != nil {
-			return nil, err
-		}
-		input := &qualityInput{identity: identity, records: make(chan receiver.Record), waiting: make(chan struct{})}
-		inputs <- input
-		return input, nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	clock := &freshnessClock{steadyClock: steadyClock{at: time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)}}
-	factory.receiveOrigin = clock.at
-	clock.elapsed.Store(int64(time.Second))
-	site, _ := openConfiguredHostWithClock(t, clock, factory, instances)
-	return qualitySite{Site: site, ctx: ctx, clock: clock, opened: opened}
+	ctx      context.Context
+	clock    *freshnessClock
+	opened   map[string]chan *qualityInput
+	semantic semdriver.SemanticInput
 }
 
 func (s qualitySite) input(t *testing.T, name string) *qualityInput {
@@ -208,7 +174,7 @@ func (c committed) eligible() bool {
 // element, evaluated at the time of the host clock.
 func (s qualitySite) graph(t *testing.T) map[string]committed {
 	t.Helper()
-	cut, err := s.Tree().SemanticInput(semdriver.Filter{}).Capture(s.ctx, semdriver.Filter{})
+	cut, err := s.semantic.Capture(s.ctx, semdriver.Filter{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -888,7 +854,7 @@ func TestGreeReplayGivesWhatAKnownClassGives(t *testing.T) {
 	} {
 		var first []map[string]string // the facts after each record with a known class
 		for known := range len(tc.records) + 1 {
-			site := openQualitySite(t, hostInstance("one", "can0", options))
+			site := openGreeOrder(t, options, known)
 			input := site.input(t, "can0")
 			for n := range len(tc.records) + 1 {
 				if n > 0 {
@@ -1007,7 +973,7 @@ func TestGreeSupersededFaultStaysWithdrawn(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			// The class arrives after the first known records.
 			for known := range len(tc.steps) + 1 {
-				site := openQualitySite(t, hostInstance("one", "can0", qualityGree))
+				site := openGreeOrder(t, qualityGree, known)
 				input := site.input(t, "can0")
 				var held uint64
 				for n := range len(tc.steps) + 1 {
@@ -1138,7 +1104,7 @@ func TestGreeStandingFaultOfEitherFamily(t *testing.T) {
 			for known := range len(tc.steps) + 1 {
 				t.Run(fmt.Sprintf("%s/order %d/class after %d", tc.name, order, known), func(t *testing.T) {
 					t.Parallel()
-					site := openQualitySite(t, hostInstance("one", "can0", qualityGree))
+					site := openGreeOrder(t, qualityGree, known)
 					input := site.input(t, "can0")
 					table, err := sources.NewTable(func() semreg.MonotonicPoint {
 						return semreg.MonotonicPoint{ClockEpochID: "clock-epoch.host", Nanoseconds: semreg.Uint64(fmt.Sprint(site.clock.elapsed.Load()))}

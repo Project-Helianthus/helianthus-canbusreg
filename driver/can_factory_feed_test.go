@@ -7,17 +7,21 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math/big"
 	"strconv"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/Project-Helianthus/helianthus-canbus"
 	"github.com/Project-Helianthus/helianthus-canbus/receiver"
 	"github.com/Project-Helianthus/helianthus-canbusreg/driver/replay"
 	semhost "github.com/Project-Helianthus/helianthus-semreg/semreg/host"
+	semruntime "github.com/Project-Helianthus/helianthus-semreg/semreg/runtime"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
+	thermal "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/packs/thermal"
 )
 
 const v104PayloadProfile = `{"profile":"growatt-bms-can-v104","cache_age":1}`
@@ -116,6 +120,147 @@ func (s feedSession) Prepare(mutate func(*semreg.PublicationBatch)) (semreg.Publ
 }
 func (s feedSession) RegisterExecutor(semdriver.SettingRoute, semdriver.Executor) (func(), error) {
 	return func() {}, nil
+}
+
+func newQualityInputs(t *testing.T, interfaces int) (qualitySite, *Factory) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), qualityLimit)
+	t.Cleanup(cancel)
+	opened := map[string]chan *qualityInput{}
+	for n := range interfaces {
+		opened[fmt.Sprintf("can%d", n)] = make(chan *qualityInput, 2)
+	}
+	factory, err := NewFactoryWithSource(func(name string) (receiver.Receiver, error) {
+		inputs, ok := opened[name]
+		if !ok {
+			return nil, errors.New("unexpected interface")
+		}
+		var index int
+		if _, err := fmt.Sscanf(name, "can%d", &index); err != nil {
+			return nil, err
+		}
+		identity, err := canbus.NewInterfaceIdentity(name, index+1)
+		if err != nil {
+			return nil, err
+		}
+		input := &qualityInput{identity: identity, records: make(chan receiver.Record), waiting: make(chan struct{})}
+		inputs <- input
+		return input, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	clock := &freshnessClock{steadyClock: steadyClock{at: time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)}}
+	factory.receiveOrigin = clock.at
+	clock.elapsed.Store(int64(time.Second))
+	return qualitySite{ctx: ctx, clock: clock, opened: opened}, factory
+}
+
+func openQualitySite(t *testing.T, instances ...semhost.InstanceConfig) qualitySite {
+	t.Helper()
+	site, factory := newQualityInputs(t, len(instances))
+	site.Site, _ = openConfiguredHostWithClock(t, site.clock, factory, instances)
+	site.semantic = site.Tree().SemanticInput(semdriver.Filter{})
+	return site
+}
+
+// openQualityReplay runs the frame-order matrices against SemReg's in-memory
+// publication service. The hosted tests separately exercise durable lifecycle.
+func openQualityReplay(t *testing.T, options string) qualitySite {
+	t.Helper()
+	site, factory := newQualityInputs(t, 1)
+	const key = "one"
+	plans, err := factory.Plan(config(key, `{"interface":"can0"}`, options))
+	if err != nil || len(plans) != 1 {
+		t.Fatalf("replay plan: %v, got %d plans, want one", err, len(plans))
+	}
+	inst, err := factory.Construct(site.ctx, plans[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := semruntime.NewCutService(semruntime.Options{
+		Incarnation: "incarnation.replay", Clock: site.clock,
+		EvaluateMonotonic: semreg.MonotonicPoint{ClockEpochID: "clock-epoch.replay", Nanoseconds: "1"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	publication, err := service.OpenSession(semruntime.SessionSpec{
+		Driver: Kind, Instance: key, Asset: "asset.one", Source: "source.one", Epoch: "epoch.one", Generation: "1",
+		Validators: []semreg.PackValidator{thermal.New()}, Graph: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	session := qualityReplaySession{nativeSession: nativeSession{reg: &memRegistry{}}, Session: publication}
+	if err := inst.Start(site.ctx, session); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if report := inst.Stop(context.Background()); !report.Confirmed || report.Err != nil {
+			t.Errorf("close replay: %+v", report)
+		}
+	})
+	site.semantic = publication.Input()
+	return site
+}
+
+type qualityReplaySession struct {
+	nativeSession
+	*semruntime.Session
+}
+
+func (s qualityReplaySession) Prepare(mutate func(*semreg.PublicationBatch)) (semreg.PublicationBatch, error) {
+	return s.Session.Prepare(mutate)
+}
+
+func (s qualityReplaySession) Publisher() semdriver.Publisher { return s }
+
+func (s qualityReplaySession) Begin(ctx context.Context) (semdriver.PublicationTransaction, error) {
+	tx, err := s.Session.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return qualityReplayTransaction{PublicationTransaction: tx, session: s.Session}, nil
+}
+
+type qualityReplayTransaction struct {
+	semdriver.PublicationTransaction
+	session *semruntime.Session
+}
+
+func (t qualityReplayTransaction) Stage(batch semreg.PublicationBatch) error {
+	// This session uses the driver's own identifiers. SemReg still supplies the
+	// transaction sequence and expected revision of the committed graph.
+	staged, err := t.session.Prepare(func(base *semreg.PublicationBatch) {
+		batch.BatchID, batch.Sequence, batch.ExpectedSemanticRevision = base.BatchID, base.Sequence, base.ExpectedSemanticRevision
+		*base = batch
+	})
+	if err != nil {
+		return err
+	}
+	return t.PublicationTransaction.Stage(staged)
+}
+
+func TestGreeReplayCommitsOnItsInMemoryPublication(t *testing.T) {
+	const key = "can/one/thermal-system/room thermal.measurement.air_temperature"
+	site := openQualityReplay(t, qualityGree)
+	input := site.input(t, "can0")
+	site.feed(t, input, greeClass(32, 0x40, 0x60), extReplayFrame(greeDataID(32, 0x20), 0, 123))
+	graph := site.graph(t)
+	requireEligible(t, graph, key)
+	if got := graph[key].member.AssetID; got != "asset.one" {
+		t.Fatalf("replay publication asset = %q, want asset.one", got)
+	}
+}
+
+func openGreeOrder(t *testing.T, options string, known int) qualitySite {
+	t.Helper()
+	// Each scenario also runs with the class known from the start on a real host.
+	if known == 0 {
+		return openQualitySite(t, hostInstance("one", "can0", options))
+	}
+	return openQualityReplay(t, options)
 }
 
 func startFeed(t *testing.T, key, iface string, index int, options string, pub *recordingPublisher) (*instance, *fakeReceiver) {

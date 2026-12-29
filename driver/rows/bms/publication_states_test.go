@@ -31,8 +31,9 @@ func symbolOf(rows map[string]roweval.Evaluation, id string) string {
 }
 
 // TestChargeDirectionFollowsTheOperatingState pins the direction of the four
-// operating-state codes of both revisions, and that standby alone is listed as
-// stating none.
+// operating-state codes of both revisions, that standby alone is listed as
+// stating no direction and that soft start alone is listed as stating no
+// operating status.
 func TestChargeDirectionFollowsTheOperatingState(t *testing.T) {
 	for _, profile := range []string{Profile, V108Profile} {
 		for _, c := range []struct{ data, direction, operating string }{
@@ -65,6 +66,9 @@ func TestChargeDirectionFollowsTheOperatingState(t *testing.T) {
 			want := []semreg.CandidateID{}
 			if c.direction == "" {
 				want = append(want, rowCandidateID(a.Template.CandidateID, profile+".charge_direction"))
+			}
+			if c.operating == "" {
+				want = append(want, rowCandidateID(a.Template.CandidateID, profile+".operating_state"))
 			}
 			if !slices.Equal(unstated, want) {
 				t.Errorf("%s %s: unstated %v, want %v", profile, c.data, unstated, want)

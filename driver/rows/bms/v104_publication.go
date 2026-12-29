@@ -42,9 +42,9 @@ var v104FaultLists = []string{"faults", "charge_faults"}
 const noValue roweval.Reason = "no_value"
 
 // Unstated returns the identities of the candidates that the evaluated rows of
-// one frame leave without a value: a charge direction in a state that has none,
-// and a V1.08 condition that no received frame supports. template is the
-// candidate identity of the acquisition that evaluated the rows.
+// one frame leave without a value: an operating status or a charge direction in
+// a state that has none, and a V1.08 condition that no received frame supports.
+// template is the candidate identity of the acquisition that evaluated the rows.
 func Unstated(template semreg.CandidateID, rows map[string]roweval.Evaluation) []semreg.CandidateID {
 	var out []semreg.CandidateID
 	for id, ev := range rows {
@@ -66,7 +66,7 @@ func V104PublicationBindings() []roweval.BindingRow {
 }
 
 // operatingBinding maps the operating state of 0x311 to the operating status.
-// Soft start has no operating symbol.
+// Soft start has no operating symbol, so it ends an earlier status.
 func operatingBinding(profile string) roweval.BindingRow {
 	operating := packReadIn(profile, "operating_state", "CAN 0x311", "storage.status.operating", "storage.status.operating", 1, "")
 	operating.Read.ToRegistry = roweval.Convert{Symbols: map[string]string{
@@ -178,17 +178,21 @@ func nativeRowNamed(table roweval.Table[Selector], id string) roweval.NativeRow[
 }
 
 // addChargeDirection adds the charge direction of an admitted 0x311 frame. A
-// state with no direction is recorded as such, with no candidate.
+// state with no direction, or with no operating status, is recorded as such,
+// with no candidate.
 func addChargeDirection(table roweval.Table[Selector], profile string, frame canbus.Frame, a roweval.Acquired[Selector], rows map[string]roweval.Evaluation) error {
 	id := profile + ".charge_direction"
 	ev, err := evaluateCopy(table, nativeRowNamed(table, profile+".operating_state"), id, frame, a)
 	if err != nil {
 		return err
 	}
-	if ev.Reason == roweval.ReasonConversion {
-		ev.Reason = noValue
-	}
 	rows[id] = ev
+	for _, id := range []string{id, profile + ".operating_state"} {
+		if ev := rows[id]; ev.Reason == roweval.ReasonConversion {
+			ev.Reason = noValue
+			rows[id] = ev
+		}
+	}
 	return nil
 }
 

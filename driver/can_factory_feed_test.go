@@ -16,8 +16,10 @@ import (
 	"github.com/Project-Helianthus/helianthus-canbus/receiver"
 	"github.com/Project-Helianthus/helianthus-canbusreg/driver/replay"
 	semhost "github.com/Project-Helianthus/helianthus-semreg/semreg/host"
+	semruntime "github.com/Project-Helianthus/helianthus-semreg/semreg/runtime"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
+	thermal "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/packs/thermal"
 )
 
 const v104PayloadProfile = `{"profile":"growatt-bms-can-v104","cache_age":1}`
@@ -118,13 +120,124 @@ func (s feedSession) RegisterExecutor(semdriver.SettingRoute, semdriver.Executor
 	return func() {}, nil
 }
 
+func openQualitySite(t *testing.T, instances ...semhost.InstanceConfig) qualitySite {
+	t.Helper()
+	site, factory := newQualityInputs(t, len(instances))
+	site.Site, _ = openConfiguredHostWithClock(t, site.clock, factory, instances)
+	site.semantic = site.Tree().SemanticInput(semdriver.Filter{})
+	return site
+}
+
+// openQualityReplay runs the frame-order matrices against SemReg's in-memory
+// publication service. The hosted tests separately exercise durable lifecycle.
+func openQualityReplay(t *testing.T, options string) qualitySite {
+	t.Helper()
+	site, factory := newQualityInputs(t, 1)
+	const key = "one"
+	plans, err := factory.Plan(config(key, `{"interface":"can0"}`, options))
+	if err != nil || len(plans) != 1 {
+		t.Fatalf("replay plan: %v, got %d plans, want one", err, len(plans))
+	}
+	inst, err := factory.Construct(site.ctx, plans[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := semruntime.NewCutService(semruntime.Options{
+		Incarnation: "incarnation.replay", Clock: site.clock,
+		EvaluateMonotonic: semreg.MonotonicPoint{ClockEpochID: "clock-epoch.replay", Nanoseconds: "1"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	publication, err := service.OpenSession(semruntime.SessionSpec{
+		Driver: Kind, Instance: key, Asset: "asset.one", Source: "source.one", Epoch: "epoch.one", Generation: "1",
+		Validators: []semreg.PackValidator{thermal.New()}, Graph: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	session := qualityReplaySession{nativeSession: nativeSession{reg: &memRegistry{}}, Session: publication}
+	if err := inst.Start(site.ctx, session); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if report := inst.Stop(context.Background()); !report.Confirmed || report.Err != nil {
+			t.Errorf("close replay: %+v", report)
+		}
+	})
+	site.semantic = publication.Input()
+	return site
+}
+
+type qualityReplaySession struct {
+	nativeSession
+	*semruntime.Session
+}
+
+func (s qualityReplaySession) Prepare(mutate func(*semreg.PublicationBatch)) (semreg.PublicationBatch, error) {
+	return s.Session.Prepare(mutate)
+}
+
+func (s qualityReplaySession) Publisher() semdriver.Publisher { return s }
+
+func (s qualityReplaySession) Begin(ctx context.Context) (semdriver.PublicationTransaction, error) {
+	tx, err := s.Session.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return qualityReplayTransaction{PublicationTransaction: tx, session: s.Session}, nil
+}
+
+type qualityReplayTransaction struct {
+	semdriver.PublicationTransaction
+	session *semruntime.Session
+}
+
+func (t qualityReplayTransaction) Stage(batch semreg.PublicationBatch) error {
+	// This session uses the driver's own identifiers. SemReg still supplies the
+	// transaction sequence and expected revision of the committed graph.
+	staged, err := t.session.Prepare(func(base *semreg.PublicationBatch) {
+		batch.BatchID, batch.Sequence, batch.ExpectedSemanticRevision = base.BatchID, base.Sequence, base.ExpectedSemanticRevision
+		*base = batch
+	})
+	if err != nil {
+		return err
+	}
+	return t.PublicationTransaction.Stage(staged)
+}
+
+func TestGreeReplayCommitsOnItsInMemoryPublication(t *testing.T) {
+	const key = "can/one/thermal-system/room thermal.measurement.air_temperature"
+	site := openQualityReplay(t, qualityGree)
+	input := site.input(t, "can0")
+	site.feed(t, input, greeClass(32, 0x40, 0x60), extReplayFrame(greeDataID(32, 0x20), 0, 123))
+	graph := site.graph(t)
+	requireEligible(t, graph, key)
+	if got := graph[key].member.AssetID; got != "asset.one" {
+		t.Fatalf("replay publication asset = %q, want asset.one", got)
+	}
+}
+
+func openGreeOrder(t *testing.T, options string, known int) qualitySite {
+	t.Helper()
+	// Each scenario also runs with the class known from the start on a real host.
+	if known == 0 {
+		return openQualitySite(t, hostInstance("one", "can0", options))
+	}
+	return openQualityReplay(t, options)
+}
+
 func startFeed(t *testing.T, key, iface string, index int, options string, pub *recordingPublisher) (*instance, *fakeReceiver) {
 	t.Helper()
 	r := newFakeReceiver(t, iface, index)
-	f := factoryWith(r, nil)
+	return startFeedOnFactory(t, factoryWith(r, nil), key, iface, options, pub), r
+}
+
+func startFeedOnFactory(t *testing.T, f *Factory, key, iface, options string, pub *recordingPublisher) *instance {
+	t.Helper()
 	plans, err := f.Plan(config(key, `{"interface":"`+iface+`"}`, options))
 	if err != nil || len(plans) != 1 {
-		t.Fatalf("plan: %v %v", plans, err)
+		t.Fatalf("plan %s: %v %v", key, plans, err)
 	}
 	built, err := f.Construct(context.Background(), plans[0])
 	if err != nil {
@@ -134,7 +247,18 @@ func startFeed(t *testing.T, key, iface string, index int, options string, pub *
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { built.Stop(context.Background()) })
-	return built.(*instance), r
+	return built.(*instance)
+}
+
+func waitFeedCounts(t *testing.T, inst *instance, received, skipped uint64) {
+	t.Helper()
+	// Each sequence ends in a valid transport record, so reaching it also
+	// accounts for malformed records that came before it.
+	waitReceived(t, inst, received)
+	gotReceived, gotSkipped, _ := inst.counts()
+	if gotReceived != received || gotSkipped != skipped {
+		t.Fatalf("received %d and skipped %d, want %d and %d", gotReceived, gotSkipped, received, skipped)
+	}
 }
 
 func waitBatches(t *testing.T, pub *recordingPublisher, n int) []semreg.PublicationBatch {
@@ -497,50 +621,66 @@ func TestV104StatusUsesOnlyAdmittedFrameDispositions(t *testing.T) {
 }
 
 func TestRefusedAndMalformedFramesStageNothing(t *testing.T) {
-	t.Run("state of charge above the row gate", func(t *testing.T) {
-		pub := &recordingPublisher{}
-		inst, r := startFeed(t, "a", "can0", 3, v104PayloadProfile, pub)
-		r.push(1, 0x313, false, 0, 1, 0, 2, 0, 0, 101, 90)
-		r.push(2, 0x313, false, 0, 1, 0, 2, 0, 0, 50, 90)
-		batch := waitBatches(t, pub, 1)[0]
-		assertQuantity(t, batch.FactUpserts, "storage.state.soc", "unit.ratio", "0.5")
-		waitFor(t, "both frames", func() bool { n, _, _ := inst.counts(); return n == 2 })
-	})
-	t.Run("malformed record", func(t *testing.T) {
-		pub := &recordingPublisher{}
-		inst, r := startFeed(t, "a", "can0", 3, v104PayloadProfile, pub)
-		r.records <- receiver.Record{Interface: r.identity, Raw: []byte{1, 2, 3}, Sequence: 1}
-		r.push(2, 0x313, false, 0, 1, 0, 2, 0, 0, 50, 90)
-		waitBatches(t, pub, 1)
-		waitFor(t, "valid frame", func() bool {
-			n, skipped, _ := inst.counts()
-			return n == 1 && skipped == 1
+	for _, tc := range []struct {
+		name     string
+		raw      []byte
+		received uint64
+		skipped  uint64
+	}{
+		{"state of charge above the row gate", nil, 2, 0},
+		{"malformed record", []byte{1, 2, 3}, 1, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pub := &recordingPublisher{}
+			inst, r := startFeed(t, "a", "can0", 3, v104PayloadProfile, pub)
+			if tc.raw == nil {
+				r.push(1, 0x313, false, 0, 1, 0, 2, 0, 0, 101, 90)
+			} else {
+				r.records <- receiver.Record{Interface: r.identity, Raw: tc.raw, Sequence: 1}
+			}
+			r.push(2, 0x313, false, 0, 1, 0, 2, 0, 0, 50, 90)
+			batch := waitBatches(t, pub, 1)[0]
+			assertQuantity(t, batch.FactUpserts, "storage.state.soc", "unit.ratio", "0.5")
+			waitFeedCounts(t, inst, tc.received, tc.skipped)
+			if batches := len(pub.snapshot()); batches != 1 {
+				t.Fatalf("batches = %d, want 1", batches)
+			}
 		})
-		if len(pub.snapshot()) != 1 {
-			t.Fatalf("batches = %d", len(pub.snapshot()))
-		}
-	})
+	}
 }
 
 func TestCommonProjectionStagesOnlyASelectedScope(t *testing.T) {
 	payload := []byte{0, 1, 0, 2, 0, 0, 50, 90}
 	const selectionPrefix = `{"profile":"growatt-bms-can-common","selection":{"scope":"`
 	const selectionSuffix = `","flavor":"pcs-standard","project_code":"QAAA","release":"0006","direction":"bms-to-pcs","bank":"ordinary","endpoint":"coordinator","epoch":1}}`
-	t.Run("unknown scope", func(t *testing.T) {
-		pub := &recordingPublisher{}
-		inst, r := startFeed(t, "a", "can0", 3, `{"profile":"growatt-bms-can-common"}`, pub)
-		r.push(1, 0x313, false, payload...)
-		waitFor(t, "frame", func() bool { n, _, _ := inst.counts(); return n == 1 })
-		time.Sleep(20 * time.Millisecond)
-		if len(pub.snapshot()) != 0 {
-			t.Fatal("unknown scope staged a candidate")
-		}
-	})
-	for _, scope := range []string{"local", "aggregate"} {
-		t.Run(scope, func(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		options     string
+		frameID     uint32
+		data        []byte
+		stages      bool
+		wantDecoded bool
+	}{
+		{"unknown scope", `{"profile":"growatt-bms-can-common"}`, 0x313, payload, false, false},
+		{"local", selectionPrefix + "local" + selectionSuffix, 0x313, payload, true, false},
+		{"aggregate", selectionPrefix + "aggregate" + selectionSuffix, 0x313, payload, true, false},
+		{"short frame", selectionPrefix + "local" + selectionSuffix, 0x311, []byte{1, 2, 3}, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			pub := &recordingPublisher{}
-			_, r := startFeed(t, "a", "can0", 3, selectionPrefix+scope+selectionSuffix, pub)
-			r.push(1, 0x313, false, payload...)
+			inst, r := startFeed(t, "a", "can0", 3, tc.options, pub)
+			r.push(1, tc.frameID, false, tc.data...)
+			if !tc.stages {
+				waitFeedCounts(t, inst, 1, 0)
+				if _, _, latest := inst.counts(); tc.wantDecoded && latest == nil {
+					t.Fatal("short frame was not decoded")
+				}
+				time.Sleep(20 * time.Millisecond)
+				if len(pub.snapshot()) != 0 {
+					t.Fatalf("%s staged a candidate", tc.name)
+				}
+				return
+			}
 			batch := waitBatches(t, pub, 1)[0]
 			assertQuantity(t, batch.FactUpserts, "storage.state.soc", "unit.ratio", "0.5")
 			assertQuantity(t, batch.FactUpserts, "storage.pack.voltage", "unit.volt", "0.01")
@@ -548,16 +688,6 @@ func TestCommonProjectionStagesOnlyASelectedScope(t *testing.T) {
 			assertNoAccuracy(t, batch.FactUpserts)
 		})
 	}
-	t.Run("short frame", func(t *testing.T) {
-		pub := &recordingPublisher{}
-		inst, r := startFeed(t, "a", "can0", 3, selectionPrefix+"local"+selectionSuffix, pub)
-		r.push(1, 0x311, false, 1, 2, 3)
-		waitFor(t, "frame", func() bool { _, _, latest := inst.counts(); return latest != nil })
-		time.Sleep(20 * time.Millisecond)
-		if len(pub.snapshot()) != 0 {
-			t.Fatal("short frame staged a candidate")
-		}
-	})
 }
 
 func TestV108PublishesSOHTheV104GateWithholds(t *testing.T) {
@@ -610,23 +740,8 @@ func TestPackSubjectFollowsTheInstanceKey(t *testing.T) {
 		}
 		return leftRx, nil
 	}
-	start := func(key, iface string, pub *recordingPublisher) {
-		t.Helper()
-		plans, err := f.Plan(config(key, `{"interface":"`+iface+`"}`, v104PayloadProfile))
-		if err != nil || len(plans) != 1 {
-			t.Fatalf("plan %s: %v %v", key, plans, err)
-		}
-		built, err := f.Construct(context.Background(), plans[0])
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := built.Start(context.Background(), feedSession{pub: pub}); err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { built.Stop(context.Background()) })
-	}
-	start("left", "can0", leftPub)
-	start("right", "can1", rightPub)
+	startFeedOnFactory(t, f, "left", "can0", v104PayloadProfile, leftPub)
+	startFeedOnFactory(t, f, "right", "can1", v104PayloadProfile, rightPub)
 	leftRx.push(1, 0x313, false, 0, 1, 0, 2, 0, 0, 50, 90)
 	rightRx.push(1, 0x313, false, 0, 1, 0, 2, 0, 0, 50, 90)
 	leftRx.push(2, 0x313, false, 0, 1, 0, 2, 0, 0, 50, 90)
@@ -665,38 +780,37 @@ func TestFencedNilAndRefusedPublisherStageNothing(t *testing.T) {
 		r := newFakeReceiver(t, "can0", 3)
 		inst := startedInstance(t, factoryWith(r, nil), config("a", `{"interface":"can0"}`, v104PayloadProfile))
 		r.push(1, 0x313, false, 0, 1, 0, 2, 0, 0, 50, 90)
-		waitFor(t, "frame", func() bool { n, _, _ := inst.counts(); return n == 1 })
+		waitFeedCounts(t, inst, 1, 0)
 	})
-	t.Run("fenced", func(t *testing.T) {
-		pub := &recordingPublisher{}
-		inst, r := startFeed(t, "a", "can0", 3, v104PayloadProfile, pub)
-		r.push(1, 0x313, false, 0, 1, 0, 2, 0, 0, 50, 90)
-		waitBatches(t, pub, 1)
-		inst.FenceWithdrawal()
-		r.push(2, 0x313, false, 0, 1, 0, 2, 0, 0, 40, 90)
-		time.Sleep(20 * time.Millisecond)
-		if n, _, _ := inst.counts(); n != 1 || len(pub.snapshot()) != 1 {
-			t.Fatalf("received %d batches %d", n, len(pub.snapshot()))
-		}
-	})
-	for _, name := range []string{"begin", "stage", "commit"} {
-		t.Run(name, func(t *testing.T) {
-			pub := &recordingPublisher{}
-			switch name {
-			case "begin":
-				pub.beginErr = errors.New("begin refused")
-			case "stage":
-				pub.stageErr = errors.New("stage refused")
-			default:
-				pub.commitErr = errors.New("commit refused")
-			}
+	for _, tc := range []struct {
+		name  string
+		pub   *recordingPublisher
+		fence bool
+	}{
+		{"fenced", &recordingPublisher{}, true},
+		{"begin", &recordingPublisher{beginErr: errors.New("begin refused")}, false},
+		{"stage", &recordingPublisher{stageErr: errors.New("stage refused")}, false},
+		{"commit", &recordingPublisher{commitErr: errors.New("commit refused")}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pub := tc.pub
 			inst, r := startFeed(t, "a", "can0", 3, v104PayloadProfile, pub)
 			r.push(1, 0x313, false, 0, 1, 0, 2, 0, 0, 50, 90)
+			if tc.fence {
+				waitBatches(t, pub, 1)
+				inst.FenceWithdrawal()
+			}
 			r.push(2, 0x313, false, 0, 1, 0, 2, 0, 0, 40, 90)
-			waitFor(t, "frames", func() bool { n, _, _ := inst.counts(); return n == 2 })
+			if !tc.fence {
+				waitFeedCounts(t, inst, 2, 0)
+			}
 			time.Sleep(20 * time.Millisecond)
-			if len(pub.snapshot()) != 0 {
-				t.Fatalf("%s recorded %d batches", name, len(pub.snapshot()))
+			if tc.fence {
+				if n, _, _ := inst.counts(); n != 1 || len(pub.snapshot()) != 1 {
+					t.Fatalf("received %d batches %d", n, len(pub.snapshot()))
+				}
+			} else if len(pub.snapshot()) != 0 {
+				t.Fatalf("%s recorded %d batches", tc.name, len(pub.snapshot()))
 			}
 		})
 	}

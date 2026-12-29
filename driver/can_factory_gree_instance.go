@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"sort"
 	"sync"
+	"time"
 
 	"github.com/Project-Helianthus/helianthus-canbus"
 
@@ -54,18 +55,68 @@ type greeTouch struct {
 	// the power frame is part of the mode's evidence.
 	cause    canbusreg.Evidence
 	hasCause bool
+	freshFor time.Duration // shorter window when a fault depends on an earlier flag
+	// beside are the frames of other flags that give the same fault. outlives is
+	// set for a fault whose receipt is older than that of a fault that has ended.
+	beside   []canbusreg.Evidence
+	outlives bool
+	// former is set when another device has since taken the address. The native
+	// point stays readable, and no fact is evaluated from it.
+	former bool
 }
 
+// greePlace is the configured unit and the point that give one candidate.
+type greePlace struct {
+	anchor string
+	point  gree.Coordinate
+}
+
+func greePlaceOf(item greeTouch) greePlace {
+	row := item.point.Row
+	return greePlace{item.anchor, gree.Coordinate{Type: row.Type, Start: row.Coordinate, Kind: row.Kind}}
+}
+
+// greeRaised is the last non-halt flag that gave a fault with its own receipt, and
+// the key in seen of the flag that holds the fault now, if one does.
+type greeRaised struct {
+	newest greeTouch
+	holds  string
+}
+
+// greeHold.places is the place of every candidate evaluated and not since
+// withdrawn. unstated are those that the latest evaluation left without a value.
+// devices is the last complete device identifier that the data family reported for
+// each anchor. raised is about each overall fault whose non-halt flags gave a
+// fault with their own receipt, and window is the time for which a value is fresh.
+// stated is the key in seen of the observation that each place was last evaluated
+// from, chosen when its record arrived, whether or not the class was known. The
+// flags change later, so that choice cannot be made again from what is retained.
+//
+// classes give the read facts. targets are the classes for the setting path: that
+// of the last complete device identifier in either family, and none where it has
+// no class.
+//
+// due is kept for every profile, not only for Gree: the published candidates
+// that ended and whose withdrawal, or a later value, no commit has taken yet.
 type greeHold struct {
 	mu       sync.Mutex
 	images   map[string]*canbusreg.GreeVRFRegisterImage
 	classes  map[string]canbusreg.GreeVRFDeviceClass
+	targets  map[string]canbusreg.GreeVRFDeviceClass
 	bridge   semdriver.BridgeID
 	touched  []greeTouch
 	seen     map[string]greeTouch
 	bindings map[semreg.NativeBindingID]semreg.ResourceID
 	issued   map[semreg.CandidateID]semreg.FactCandidate
 	samples  []semdriver.Sample
+	places   map[semreg.CandidateID]greePlace
+	unstated []semreg.CandidateID
+	devices  map[string]uint16
+	raised   map[string]greeRaised
+	stated   map[greePlace]string
+	window   time.Duration
+	at       time.Duration // receive offset of the fragment being evaluated
+	due      map[semreg.CandidateID]bool
 
 	lifetime   *greeReceiveLifetime
 	identities map[greeIdentityScope]*canbusreg.GreeVRFDeviceIdentity
@@ -81,9 +132,16 @@ func greeHoldOf(i *instance) *greeHold {
 	h := &greeHold{
 		images:     map[string]*canbusreg.GreeVRFRegisterImage{},
 		classes:    map[string]canbusreg.GreeVRFDeviceClass{},
+		targets:    map[string]canbusreg.GreeVRFDeviceClass{},
 		seen:       map[string]greeTouch{},
 		bindings:   map[semreg.NativeBindingID]semreg.ResourceID{},
 		issued:     map[semreg.CandidateID]semreg.FactCandidate{},
+		places:     map[semreg.CandidateID]greePlace{},
+		devices:    map[string]uint16{},
+		raised:     map[string]greeRaised{},
+		stated:     map[greePlace]string{},
+		window:     i.config.Options.CacheAge,
+		due:        map[semreg.CandidateID]bool{},
 		identities: map[greeIdentityScope]*canbusreg.GreeVRFDeviceIdentity{},
 	}
 	actual, _ := greeHolds.LoadOrStore(i, h)
@@ -108,12 +166,12 @@ func (i *instance) rebindGreePath(path *Path) {
 	h := greeHoldOf(i)
 	h.mu.Lock()
 	bridge := h.bridge
-	classes := maps.Clone(h.classes)
+	targets := maps.Clone(h.targets)
 	h.mu.Unlock()
 	if bridge == "" {
 		return
 	}
-	_ = path.BindGree(bridge, i.key, i.config.Options.Units, classes)
+	_ = path.BindGree(bridge, i.key, i.config.Options.Units, targets)
 }
 
 func (i *instance) rebindGree() {
@@ -163,6 +221,7 @@ func (i *instance) retainGree(evidence canbusreg.Evidence) {
 		h.mu.Unlock()
 		return
 	}
+	h.at = evidence.Monotonic
 	fresh := h.noteFragment(anchor, evidence, image, bits)
 	switch id.Type {
 	case 0x1f:
@@ -170,10 +229,28 @@ func (i *instance) retainGree(evidence canbusreg.Evidence) {
 	case 0x1e:
 		fresh = h.includeRetainedFaults(fresh)
 	}
+	for _, item := range fresh {
+		if !item.former {
+			h.stated[greePlaceOf(item)] = item.key
+		}
+	}
 	managed := fresh
 	if identity, changed := h.observeIdentity(image, evidence); identity != nil {
 		class := identity.Class
 		previous := h.classes[anchor]
+		if class == 0 {
+			delete(h.targets, anchor)
+		} else {
+			h.targets[anchor] = class
+		}
+		// The unit of an addressed frame is its destination, and nothing names
+		// the sender. Its word shows no replacement, and it gives a class only
+		// where the data family gives none. This is for the read facts only.
+		if id.Family == canbusreg.GreeVRFData {
+			h.replaceDevice(anchor, identity.Identifier)
+		} else if h.dataFamilyClass(key) != 0 {
+			class = previous
+		}
 		if changed || previous != class {
 			managed = greeTouchesFor(h.seen, anchor)
 		}
@@ -211,8 +288,6 @@ func (h *greeHold) noteFragment(anchor string, evidence canbusreg.Evidence, imag
 }
 
 // greeTouchesFor returns one anchor's retained points, oldest receipt first.
-// Learning the class replays every family under one candidate, so the later
-// observation has to be the one that remains.
 func greeTouchesFor(seen map[string]greeTouch, anchor string) []greeTouch {
 	fresh := make([]greeTouch, 0, len(seen))
 	for _, item := range seen {
@@ -221,11 +296,8 @@ func greeTouchesFor(seen map[string]greeTouch, anchor string) []greeTouch {
 		}
 	}
 	sort.Slice(fresh, func(a, b int) bool {
-		if fresh[a].evidence.Monotonic != fresh[b].evidence.Monotonic {
-			return fresh[a].evidence.Monotonic < fresh[b].evidence.Monotonic
-		}
-		if fresh[a].evidence.Sequence != fresh[b].evidence.Sequence {
-			return fresh[a].evidence.Sequence < fresh[b].evidence.Sequence
+		if order := compareGreeReceipt(fresh[a], fresh[b]); order != 0 {
+			return order < 0
 		}
 		return fresh[a].key < fresh[b].key
 	})
@@ -273,16 +345,7 @@ func (h *greeHold) includeRetainedMode(anchor string, family canbusreg.GreeVRFId
 	if !greeFragmentCovers(evidence, power, true) {
 		return fresh
 	}
-	var mode greeTouch
-	found := false
-	for _, item := range h.seen {
-		point := item.point
-		if item.anchor != anchor || point.Key.Family != family || point.Key.Type != 0x21 || point.Row.Coordinate != 0 || point.Row.Kind != canbusreg.GreeVRFDictionaryByte || !point.Present {
-			continue
-		}
-		mode, found = item, true
-		break
-	}
+	mode, found := retainedMode(h.seen, anchor, family)
 	if !found {
 		return fresh
 	}
@@ -301,11 +364,12 @@ func (h *greeHold) includeRetainedMode(anchor string, family canbusreg.GreeVRFId
 
 // clearedPowerEvidence is the frame that observed a cleared indoor power bit.
 // An off mode cites that frame. The mode frame does not carry the power state,
-// whichever of the two arrived first.
+// whichever of the two arrived first. The bit of an earlier device at the
+// address is not the state of this one.
 func clearedPowerEvidence(seen map[string]greeTouch, anchor string, family canbusreg.GreeVRFIdentifierFamily) (canbusreg.Evidence, bool) {
 	for _, item := range seen {
 		point := item.point
-		if item.anchor != anchor || point.Key.Family != family || point.Key.Type != 0x1f || point.Row.Kind != canbusreg.GreeVRFDictionaryBit || point.Row.Coordinate != 0 || !point.Present {
+		if item.former || item.anchor != anchor || point.Key.Family != family || point.Key.Type != 0x1f || point.Row.Kind != canbusreg.GreeVRFDictionaryBit || point.Row.Coordinate != 0 || !point.Present {
 			continue
 		}
 		on, ok := point.Value.Bits[0]
@@ -401,18 +465,37 @@ func (i *instance) greeEvaluations() (map[string]roweval.Evaluation, error) {
 	touched := append([]greeTouch(nil), h.touched...)
 	bridge := h.bridge
 	classes := maps.Clone(h.classes)
+	stated := maps.Clone(h.stated)
 	h.mu.Unlock()
 	out := map[string]roweval.Evaluation{}
 	if bridge == "" {
 		return out, nil
 	}
+	observed := map[greePlace]bool{}
 	for _, item := range touched {
 		anchor, ok := i.anchorOf(item.point.Key.Unit)
 		row, bound := greeReadBinding(item.point)
-		if !ok || !bound {
+		place := greePlaceOf(item)
+		// Another observation of this point, in the other family, does not hold.
+		if !ok || !bound || item.former || stated[place] != item.key {
 			continue
 		}
+		observed[place] = true
 		i.evaluateGreePoint(out, item, row, anchor, classes[anchor], bridge)
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	held := map[greePlace]bool{}
+	for _, item := range h.seen {
+		if !item.former {
+			held[greePlaceOf(item)] = true
+		}
+	}
+	h.unstated = nil
+	for id, place := range h.places {
+		if _, stated := out[string(id)]; !stated && (observed[place] || !held[place] || !greeClassGives(classes[place.anchor], place.point)) {
+			h.unstated = append(h.unstated, id)
+		}
 	}
 	return out, nil
 }
@@ -445,7 +528,10 @@ func (i *instance) evaluateGreePoint(out map[string]roweval.Evaluation, item gre
 	}
 	if row.Field == gree.ModuleOperation || row.Field == gree.ModuleFault {
 		priority := certification.LowestPriority
-		nonHalt := i.greeNonHaltFault(&item)
+		nonHalt, holds := i.greeNonHaltFault(&item)
+		if !holds {
+			return
+		}
 		i.admitGree(out, item, point, gree.ReadInput{
 			Equipment: eq, Subject: eq.Producer, Dimension: string(eq.Producer.ID), Priority: &priority,
 			NonHaltFault: nonHalt,
@@ -456,7 +542,7 @@ func (i *instance) evaluateGreePoint(out map[string]roweval.Evaluation, item gre
 		priority := greeDeclaredPriority(i.config.Options.Units, anchor)
 		i.admitGree(out, item, point, gree.ReadInput{
 			Equipment: eq, Subject: eq.Producer, Dimension: string(eq.Producer.ID),
-			Priority: priority, Power: i.greePower(evidence, point.Key.Family, point.Key.Unit),
+			Priority: priority, Power: i.greePower(evidence, anchor, point.Key.Family, point.Key.Unit),
 		}, greeBindingID(string(i.key), anchor, "", false), eq.Producer.ID, row.Subject, "")
 		return
 	}
@@ -489,19 +575,20 @@ func (i *instance) evaluateGreePoint(out map[string]roweval.Evaluation, item gre
 func (i *instance) admitGree(out map[string]roweval.Evaluation, item greeTouch, point canbusreg.GreeVRFTypedPoint, in gree.ReadInput, binding semreg.NativeBindingID, resource semreg.ResourceID, subject, zone string) {
 	in.Roles = greeRoles(string(i.key), subject)
 	tpl := i.greeTemplate(item.evidence, binding, greeCandidateID(string(i.key), in.Equipment.Anchor.Slot, subject, zone, point))
+	if item.freshFor > 0 {
+		tpl.FreshnessPolicy.FreshForNS = semreg.Uint64(fmt.Sprint(item.freshFor.Nanoseconds()))
+		tpl.FreshnessPolicy.RetainForNS = semreg.Uint64(fmt.Sprint(item.freshFor.Nanoseconds() + 1))
+	}
+	if item.outlives {
+		tpl.CandidateID += "/standing"
+	}
 	if item.hasCause {
-		ref := frameEvidence(item.cause.RawRecord[:])
-		tpl.Evidence = append(tpl.Evidence, ref)
-		// A candidate admits its evidence set only in canonical digest order.
-		if len(tpl.Evidence) == 2 && tpl.Evidence[1].Digest < tpl.Evidence[0].Digest {
-			tpl.Evidence[0], tpl.Evidence[1] = tpl.Evidence[1], tpl.Evidence[0]
+		cited := []semreg.EvidenceRef{frameEvidence(item.cause.RawRecord[:])}
+		for _, frame := range item.beside {
+			cited = append(cited, frameEvidence(frame.RawRecord[:]))
 		}
-		origin := append([]semreg.EvidenceRef(nil), tpl.Origin.Evidence...)
-		origin = append(origin, ref)
-		if len(origin) == 2 && origin[1].Digest < origin[0].Digest {
-			origin[0], origin[1] = origin[1], origin[0]
-		}
-		tpl.Origin.Evidence = origin
+		tpl.Evidence = citeGreeFrames(tpl.Evidence, cited)
+		tpl.Origin.Evidence = citeGreeFrames(tpl.Origin.Evidence, cited)
 	}
 	in.Template = tpl
 	result, err := gree.Evaluate(point, in)
@@ -510,9 +597,11 @@ func (i *instance) admitGree(out map[string]roweval.Evaluation, item greeTouch, 
 	}
 	h := greeHoldOf(i)
 	h.mu.Lock()
-	issued := h.issue(*result.Evaluation.Candidate)
+	at := gree.Coordinate{Type: point.Row.Type, Start: point.Row.Coordinate, Kind: point.Row.Kind}
+	issued := h.issue(declareGreeQuality(at, *result.Evaluation.Candidate))
 	result.Evaluation.Candidate = &issued
 	h.bindings[binding] = resource
+	h.places[issued.CandidateID] = greePlace{in.Equipment.Anchor.Slot, at}
 	if result.Source != nil {
 		h.samples = append(h.samples, semdriver.Sample{
 			From: *result.Source, Candidate: issued,
@@ -607,7 +696,10 @@ func (i *instance) greeTemplate(evidence canbusreg.Evidence, binding semreg.Nati
 	return tpl
 }
 
-func (i *instance) greePower(evidence canbusreg.Evidence, family canbusreg.GreeVRFIdentifierFamily, unit uint8) *canbusreg.GreeVRFTypedPoint {
+// greePower is the retained indoor power bit of the device that has the address
+// now. The register image outlives a replacement, so a bit that only the earlier
+// device reported gives no power state.
+func (i *instance) greePower(evidence canbusreg.Evidence, anchor string, family canbusreg.GreeVRFIdentifierFamily, unit uint8) *canbusreg.GreeVRFTypedPoint {
 	h := greeHoldOf(i)
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -617,7 +709,7 @@ func (i *instance) greePower(evidence canbusreg.Evidence, family canbusreg.GreeV
 		return nil
 	}
 	for _, point := range image.TypedPoints() {
-		if point.Present && point.Row.Kind == canbusreg.GreeVRFDictionaryBit && point.Row.Coordinate == 0 {
+		if point.Present && point.Row.Kind == canbusreg.GreeVRFDictionaryBit && point.Row.Coordinate == 0 && !h.seen[greeTouchKey(anchor, point)].former {
 			copy := point
 			return &copy
 		}

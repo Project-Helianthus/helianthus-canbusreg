@@ -98,6 +98,7 @@ type greeRaised struct {
 //
 // due is kept for every profile, not only for Gree: the published candidates
 // that ended and whose withdrawal, or a later value, no commit has taken yet.
+// So is reads: the subject of each candidate of the record being published.
 type greeHold struct {
 	mu       sync.Mutex
 	images   map[string]*canbusreg.GreeVRFRegisterImage
@@ -117,6 +118,7 @@ type greeHold struct {
 	window   time.Duration
 	at       time.Duration // receive offset of the fragment being evaluated
 	due      map[semreg.CandidateID]bool
+	reads    map[semreg.CandidateID]roweval.Subject
 
 	lifetime   *greeReceiveLifetime
 	identities map[greeIdentityScope]*canbusreg.GreeVRFDeviceIdentity
@@ -982,18 +984,3 @@ func (i *instance) greeIdentityLinks(asset semreg.AssetID, facts []semreg.FactCa
 }
 
 func textResource(id semreg.ResourceID) *semreg.ResourceID { return &id }
-
-func (i *instance) publicationBatchFor(evidence canbusreg.Evidence, facts []semreg.FactCandidate) (semreg.PublicationBatch, error) {
-	batch, err := i.publicationBatch(evidence, facts)
-	if err != nil || i.config.Options.Profile != ProfileGree {
-		return batch, err
-	}
-	batch.ResourceUpserts, batch.RelationUpserts = i.greeRecords()
-	batch.IdentityLinkUpserts = i.greeIdentityLinks(batch.AssetID, facts)
-	digest, err := batch.ComputedDigest()
-	if err != nil {
-		return semreg.PublicationBatch{}, err
-	}
-	batch.BatchDigest = digest
-	return batch, nil
-}

@@ -60,6 +60,7 @@ func (i *instance) publishReceived(ctx context.Context, session semdriver.Sessio
 		return
 	}
 	unplaced := i.placeCells(evidence, evals)
+	i.holdReadSubjects(evals)
 	i.declareGrowattQuality(evals)
 	facts := orderedFacts(evals)
 	ended := append(bms.Unstated(i.template(evidence).CandidateID, evals), unplaced...)

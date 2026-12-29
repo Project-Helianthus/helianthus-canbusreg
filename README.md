@@ -231,6 +231,25 @@ first value, because the class does not say that a unit has the sensor. A value
 is stale after `cache_age`, after a withdrawal, and when the address reports
 another device identifier. A zero is a value. Reading a point sends nothing.
 
+The mapping follows these public contracts:
+
+- [point names and register coordinates](https://github.com/Project-Helianthus/helianthus-docs-canbus/blob/main/protocols/gree/gree-vrf-can-typed-point-mcp-v1.md#thermal-mapping-point-names);
+- [register meanings, value types and native units](https://github.com/Project-Helianthus/helianthus-docs-canbus/blob/main/protocols/gree/gree-vrf-can-dictionary.md#thermal-placement),
+  which are °C, percent and per mille;
+- [device classes, their identifiers and unit numbers](https://github.com/Project-Helianthus/helianthus-docs-canbus/blob/main/protocols/gree/gree-vrf-can-device-classes.md#classes);
+- [the class that supplies each register, and the kelvin and ratio
+  conversions](https://github.com/Project-Helianthus/helianthus-docs-semantic/blob/main/api/v1/mappings/gree-vrf-can-thermal-v1.md#read-rows).
+  `module_running_capacity` is the native per mille value divided by 1000. Its
+  reference capacity is unknown, so it is not a thermal power.
+
+Qualification status of these retained points: the mapping is declared from the
+specification and verified offline, with synthetic frames replayed through the
+managed driver. It has not been accepted on a physical device. The offline
+tests do not show that a given unit sends a register or that its reading is
+accurate. The
+[qualification card](https://github.com/Project-Helianthus/helianthus-docs-canbus/blob/main/protocols/gree/gree-vrf-can-qualification-card-v1.md#qualification-status-and-handoff)
+records physical qualification of the Gree CAN profile as `false`.
+
 These have no retained point and stay available as native members:
 
 - addressed data, whose unit is the destination of the frame and not its source;

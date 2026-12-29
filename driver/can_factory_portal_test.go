@@ -306,3 +306,81 @@ func TestPortalDescribesOnlyDeclaredGreeOutdoorSubjects(t *testing.T) {
 			"thermal.measurement.refrigerant_high_side_pressure", "thermal.measurement.refrigerant_low_side_pressure"},
 	})
 }
+
+// TestPortalDescribesASystemOnlyWithItsMasterUnit replays the same outdoor
+// frames from the master and from another module: the page has a system group
+// exactly where the replay gives the system a fact.
+func TestPortalDescribesASystemOnlyWithItsMasterUnit(t *testing.T) {
+	const master, sibling = "master", "sibling"
+	options := func(unit int) string {
+		return fmt.Sprintf(`{"profile":"gree-vrf-can","cache_age":30000000000,"units":[
+			{"anchor":"module","unit":%d,"system":{"system":"plant","basis":"synthetic","priority":1}},
+			{"anchor":"terminal","unit":32,"zones":[{"zone":"studio","basis":"synthetic","priority":1}]}]}`, unit)
+	}
+	frames := func(unit uint32) []replay.Frame {
+		return []replay.Frame{
+			greeClass(unit, 0x30, 0x60), greeClass(32, 0x40, 0x60),
+			extReplayFrame(greeDataID(unit, 0x20), 0x50, 120), extReplayFrame(greeDataID(32, 0x20), 0, 123),
+		}
+	}
+	site, tracked, sources := openHost(t, time.Unix(100, 0), map[string]replay.Script{
+		"can0": scriptOf("can0", 1, frames(8)...), "can1": scriptOf("can1", 2, frames(9)...),
+	}, []semhost.InstanceConfig{hostInstance(master, "can0", options(8)), hostInstance(sibling, "can1", options(9))})
+	waitReplay(t, sources["can0"], tracked.take(master))
+	waitReplay(t, sources["can1"], tracked.take(sibling))
+	const air, outdoorAir = "thermal.measurement.air_temperature", "thermal.measurement.outdoor_air_temperature"
+	zone := []string{air, "thermal.setpoint.temperature_setpoint"}
+	describePortal(t, tracked.Factory, master, map[string][]string{
+		"can/master/thermal-system/studio": zone, "can/master/vrf-system/plant": {outdoorAir},
+	})
+	describePortal(t, tracked.Factory, sibling, map[string][]string{"can/sibling/thermal-system/studio": zone})
+	cut, err := site.Tree().SemanticInput(semdriver.Filter{}).Capture(context.Background(), semdriver.Filter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	observed := map[string]string{}
+	for _, snapshot := range cut.Snapshots {
+		for _, envelope := range snapshot.Facts {
+			for _, candidate := range envelope.Candidates {
+				if id := string(candidate.Key.FactID); id == air || id == outdoorAir {
+					observed[subjectOf(candidate)] = id
+				}
+			}
+		}
+	}
+	if want := map[string]string{
+		"can/master/thermal-system/studio": air, "can/master/vrf-system/plant": outdoorAir, "can/sibling/thermal-system/studio": air,
+	}; !maps.Equal(observed, want) {
+		t.Fatalf("acquired observations %v, want %v", observed, want)
+	}
+}
+
+func TestPortalOmitsGreeSubjectsOutsideTheUnitCoordinate(t *testing.T) {
+	const system = `"system":{"system":"plant","basis":"synthetic","priority":1}`
+	const circuit = `"refrigerant_circuit":{"circuit":"loop","basis":"synthetic","priority":1}`
+	const zones = `"zones":[{"zone":"studio","basis":"synthetic","priority":1}]`
+	const humidity = `"humidity_sensor_zone":{"zone":"studio","basis":"synthetic","priority":1}`
+	f := NewFactory()
+	for _, tc := range []struct {
+		key, relation string
+		unit          int
+	}{
+		{"system-on-another-module", system, 9},
+		{"system-on-an-indoor-unit", system, 32},
+		{"circuit-on-an-indoor-unit", circuit, 32},
+		{"zone-on-an-outdoor-unit", zones, 8},
+		{"humidity-without-a-class", humidity, 5},
+	} {
+		planPortalInstance(t, f, tc.key, "can0", fmt.Sprintf(
+			`{"profile":"gree-vrf-can","cache_age":30000000000,"units":[{"anchor":"unit","unit":%d,%s}]}`, tc.unit, tc.relation))
+		if data, err := f.PortalContribution(semdriver.InstanceKey(tc.key)); len(data) != 0 || err == nil {
+			t.Errorf("unexpected description for %s: %s, %v", tc.key, data, err)
+		}
+	}
+	planPortalInstance(t, f, "circuit-on-another-module", "can0",
+		`{"profile":"gree-vrf-can","cache_age":30000000000,"units":[{"anchor":"unit","unit":9,`+circuit+`}]}`)
+	describePortal(t, f, "circuit-on-another-module", map[string][]string{
+		"can/circuit-on-another-module/refrigerant-circuit/loop": {"thermal.measurement.refrigerant_condensing_temperature", "thermal.measurement.refrigerant_evaporating_temperature",
+			"thermal.measurement.refrigerant_high_side_pressure", "thermal.measurement.refrigerant_low_side_pressure"},
+	})
+}

@@ -176,6 +176,9 @@ func (g portalReadGroups) addGree(key semdriver.InstanceKey, units GreeUnits) {
 			}
 		}
 		for _, unit := range units {
+			if !greeUnitSupplies(unit.Unit, row) {
+				continue
+			}
 			switch {
 			case row.Field == gree.ZoneHumidity:
 				if zone := unit.humidityZone(row.Point); zone != nil && zone.Priority != nil {
@@ -198,6 +201,28 @@ func (g portalReadGroups) addGree(key semdriver.InstanceKey, units GreeUnits) {
 			}
 		}
 	}
+}
+
+// greeUnitSupplies reports whether a unit at this coordinate can supply the
+// row: its coordinate admits the class of the row, and a master row is read
+// only from the master outdoor unit.
+func greeUnitSupplies(unit uint8, row gree.ReadBinding) bool {
+	for _, class := range []canbusreg.GreeVRFDeviceClass{
+		canbusreg.GreeVRFOutdoorUnit, canbusreg.GreeVRFIndoorUnit, canbusreg.GreeVRFHotWaterUnit, canbusreg.GreeVRFWaterTank,
+	} {
+		identity := canbusreg.GreeVRFDeviceIdentity{Class: class, Unit: unit}
+		// A coordinate outside the range of the class has no display number.
+		if row.Class != 0 && row.Class != class || identity.DisplayNumber() == 0 {
+			continue
+		}
+		if !row.Master {
+			return true
+		}
+		if master, ok := identity.OutdoorRegisterUnit(true); ok && unit == master {
+			return true
+		}
+	}
+	return false
 }
 
 func (g portalReadGroups) addPack(resource string, key semdriver.InstanceKey, bindings []roweval.BindingRow) {

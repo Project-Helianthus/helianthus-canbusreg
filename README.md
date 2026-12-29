@@ -206,3 +206,35 @@ sources of equal priority the latest receipt wins. A member without `priority`
 publishes nothing for its subject, and a subject that is not declared stays
 absent; the native points are kept either way. The fault and the operation of an
 outdoor module need no declaration.
+
+### Retained points of a Gree unit
+
+A unit declares its named numeric registers as retained native points under the
+contract `canreg.retained_point`, the same contract as the Growatt batteries. The
+node kind is `native.device.` and the device class, and the node names the
+configured equipment as its subject. The channel is the documented number of the
+unit within its class: 1 to 4 for coordinates `8` to `11`, and 1 to 80 for
+coordinates `32` to `111`.
+
+| Point | Register | Device class | Unit |
+| --- | --- | --- | --- |
+| `indoor_air_temperature` | `20:00` | `indoor_unit` | `unit.kelvin` |
+| `temperature_setpoint` | `73:00` | `indoor_unit` | `unit.kelvin` |
+| `relative_humidity` | `20:09` | any known class | `unit.ratio` |
+| `wired_remote_humidity` | `20:18` | any known class | `unit.ratio` |
+| `module_running_capacity` | `31:85` | `outdoor_unit` | `unit.ratio` |
+
+The points need a complete device identifier with a known class from the data
+family. A register of one class is then declared at once and holds no
+observation until it arrives. The two humidity points are declared with their
+first value, because the class does not say that a unit has the sensor. A value
+is stale after `cache_age`, after a withdrawal, and when the address reports
+another device identifier. A zero is a value. Reading a point sends nothing.
+
+These have no retained point and stay available as native members:
+
+- addressed data, whose unit is the destination of the frame and not its source;
+- numeric registers without a point name on the protocol pages, among them the
+  pressures `31:91` and `31:93` and the temperatures `20:50` to `20:52`, `20:69`
+  and `20:6a`;
+- modes, faults and other states, which are not quantities.

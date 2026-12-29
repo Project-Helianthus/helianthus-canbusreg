@@ -271,6 +271,8 @@ func (i *instance) retainGree(evidence canbusreg.Evidence) {
 	for _, note := range notes {
 		_ = i.noteTypedPoint(note)
 	}
+	// A refused declaration is tried again with the next frame of the unit.
+	_ = bookFor(i).declareGreePoints(key)
 	i.rebindGree()
 }
 

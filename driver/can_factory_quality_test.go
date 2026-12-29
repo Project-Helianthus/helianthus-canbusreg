@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -709,7 +710,10 @@ func TestDisagreeingUnitsOfOneZoneGiveNoConsumerValue(t *testing.T) {
 // TestGreeValueThatNoLongerHoldsIsWithdrawn: a later record of the same point
 // that gives no value, or an identity without a class, takes the earlier value
 // at once and not at the end of its age. The other values stay, and a later
-// observation is published again.
+// observation is published again. A class holds only in its own unit range, so the
+// profile word of an outdoor unit at an indoor address, or the other way round, gives
+// no class: the resource keeps its identifier and kind, a late record of the earlier
+// unit brings nothing back, and the host still takes the next value of the peer.
 func TestGreeValueThatNoLongerHoldsIsWithdrawn(t *testing.T) {
 	const (
 		options = `{"profile":"gree-vrf-can","cache_age":2000000000,"units":[` +
@@ -732,6 +736,10 @@ func TestGreeValueThatNoLongerHoldsIsWithdrawn(t *testing.T) {
 		after         []string
 		again         []replay.Frame
 		withdrawnName string
+		// late are records after the last one that leave the same values. The
+		// final one is a new value of peer.
+		late []replay.Frame
+		peer string
 	}{
 		{
 			name: "zero running capacity", first: []replay.Frame{module, other, extReplayFrame(greeDataID(8, 0x31), 0x85, 100, 0), extReplayFrame(greeDataID(9, 0x31), 0x85, 100, 0)},
@@ -759,17 +767,48 @@ func TestGreeValueThatNoLongerHoldsIsWithdrawn(t *testing.T) {
 			before: []string{room, setpoint, operation}, last: greeClass(32, 0x93, 0x60), after: []string{operation},
 			again: []replay.Frame{greeClass(32, 0x41, 0x60), air, target}, withdrawnName: room,
 		},
+		{
+			name: "outdoor word at an indoor address", first: []replay.Frame{indoor, module, air, extReplayFrame(greeDataID(8, 0x31), 0x85, 100, 0)},
+			before: []string{room, operation}, last: greeClass(32, 0x30, 0x60), after: []string{operation},
+			late: []replay.Frame{air, extReplayFrame(greeDataID(8, 0x31), 0x85, 50, 0)}, peer: operation,
+			again: []replay.Frame{greeClass(32, 0x41, 0x60), air}, withdrawnName: room,
+		},
+		{
+			name: "indoor word at an outdoor address", first: []replay.Frame{indoor, module, air, extReplayFrame(greeDataID(8, 0x31), 0x85, 100, 0)},
+			before: []string{room, operation}, last: greeClass(8, 0x40, 0x60), after: []string{room},
+			late: []replay.Frame{extReplayFrame(greeDataID(8, 0x31), 0x85, 100, 0), extReplayFrame(greeDataID(32, 0x20), 0, 130)}, peer: room,
+			again: []replay.Frame{module, extReplayFrame(greeDataID(8, 0x31), 0x85, 50, 0)}, withdrawnName: operation,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			site := openQualitySite(t, hostInstance("one", "can0", options))
 			input := site.input(t, "can0")
 			site.feed(t, input, tc.first...)
-			requireEligible(t, site.graph(t), tc.before...)
+			before := site.graph(t)
+			requireEligible(t, before, tc.before...)
 			site.feed(t, input, tc.last)
 			graph := site.graph(t)
 			requireEligible(t, graph, tc.after...)
 			if one, ok := graph[tc.withdrawnName]; ok {
 				t.Errorf("%s stays in the graph as %+v", tc.withdrawnName, one)
+			}
+			if tc.peer != "" {
+				held := graph[tc.peer].fact
+				if !reflect.DeepEqual(held, before[tc.peer].fact) {
+					t.Errorf("the peer has %+v, want the unchanged %+v", held, before[tc.peer].fact)
+				}
+				site.feed(t, input, tc.late...)
+				graph = site.graph(t)
+				requireEligible(t, graph, tc.after...)
+				if one, ok := graph[tc.withdrawnName]; ok {
+					t.Errorf("a late record brings %s back as %+v", tc.withdrawnName, one)
+				}
+				if reflect.DeepEqual(graph[tc.peer].fact.Evidence, held.Evidence) {
+					t.Error("the host does not take the next value of the peer")
+				}
+				if !reflect.DeepEqual(graph[tc.peer].member.Resources, before[tc.peer].member.Resources) {
+					t.Errorf("resources %+v, want the unchanged %+v", graph[tc.peer].member.Resources, before[tc.peer].member.Resources)
+				}
 			}
 			site.feed(t, input, tc.again...)
 			requireEligible(t, site.graph(t), tc.before...)

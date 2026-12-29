@@ -73,6 +73,38 @@ func TestFactoryPublishesCertifiedOperationForPositiveCapacity(t *testing.T) {
 	})
 }
 
+func TestFactoryFaultPairsAgeWithTheirEarlierObservation(t *testing.T) {
+	const options = `{"profile":"gree-vrf-can","cache_age":2000000000,"units":[` +
+		`{"anchor":"module","unit":8,"system":{"system":"main","basis":"commissioning","priority":1}}]}`
+	for _, point := range []struct {
+		field         semreg.DefinitionID
+		overall, flag byte
+	}{
+		{"thermal.status.heat_generator_fault", 0x83, 0x8b},
+		{"thermal.status.fault", 0x4a, 0x52},
+	} {
+		for flag, state := range []string{"clear", "present"} {
+			t.Run(string(point.field)+"/"+state, func(t *testing.T) {
+				site, batches := openFactory(t, options, []replay.Frame{
+					frame(1, 8, 0x10, 4, 0x30, 0x60),
+					frame(1000, 8, 0x1e, point.flag, byte(flag)),
+					frame(2000, 8, 0x1e, point.overall, 0),
+				})
+				waitForBatch(t, batches, point.field)
+				cut := captureCut(t, site)
+				facts := cutFacts(cut, point.field)
+				if len(facts) != 1 || facts[0].Value == nil || facts[0].Value.Symbol == nil || facts[0].Value.Symbol.Token != string(point.field)+"."+state {
+					t.Fatalf("got %+v, want one %s fault state", facts, state)
+				}
+				fact := facts[0]
+				if fact.Times.ReceiptMonotonic.Nanoseconds != "2000000000" || fact.FreshnessPolicy.FreshForNS != "1000000000" || fact.FreshnessPolicy.RetainForNS != "1000000001" {
+					t.Fatalf("receipt %+v and freshness %+v must age from the flag without changing the overall bit's receipt", fact.Times, fact.FreshnessPolicy)
+				}
+			})
+		}
+	}
+}
+
 func TestFactoryUsesOnlyTheDeclaredZoneForEachHumidityPoint(t *testing.T) {
 	const field = "thermal.measurement.humidity"
 	const sensor = `,"humidity_sensor_zone":{"zone":"sensor-room","basis":"sensor-mount","priority":3}`

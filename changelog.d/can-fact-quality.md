@@ -30,10 +30,13 @@
   record of the fault bit. Until then each set flag of either family counts: a clear
   or aged flag of one family does not end the fault of the other, which keeps its
   own time.
+- When a Gree VRF fault state depends on both the overall bit and the non-halt
+  flag, it ages from the earlier receipt. A fresh set overall bit establishes
+  a fault on its own. A fresh clear overall bit needs a fresh flag.
 - The operating mode of an indoor unit waits for the power state of the device
   that has the address now, not that of an earlier one.
 - The operating status of a Growatt pack is withdrawn at soft start, which has
   no operating status.
 - A withdrawal that the host refuses, of a Gree VRF or a Growatt fact, stays due
   until the host takes it or a new value of the same fact.
-- Direction marks, validity and the freshness window do not change.
+- Direction marks, validity and the configured cache age are preserved.

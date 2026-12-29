@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
+	"time"
 
 	canbusreg "github.com/Project-Helianthus/helianthus-canbusreg"
 	"github.com/Project-Helianthus/helianthus-canbusreg/driver/rows/gree"
@@ -150,16 +151,16 @@ func compareGreeReceipt(a, b greeTouch) int {
 	return cmp.Or(cmp.Compare(a.evidence.Monotonic, b.evidence.Monotonic), cmp.Compare(a.evidence.Sequence, b.evidence.Sequence))
 }
 
-// agedAt reports whether a value with the receipt of the item is no longer fresh
-// when the later observation arrives.
-func (h *greeHold) agedAt(item, later greeTouch) bool {
-	return later.evidence.Monotonic-item.evidence.Monotonic >= h.window
+// agedAt reports whether the item's receipt has reached the cache age at a
+// receive offset.
+func (h *greeHold) agedAt(item greeTouch, at time.Duration) bool {
+	return at-item.evidence.Monotonic >= h.window
 }
 
 // liveFlags are the set non-halt flags that each give a fault of their own beside
 // the last observation of the overall fault bit: received after it, in a family
-// with a fault bit, and still fresh at the given observation. The newest is first.
-func (h *greeHold) liveFlags(latest, at greeTouch) []greeTouch {
+// with a fault bit, and still fresh at the given receipt. The newest is first.
+func (h *greeHold) liveFlags(latest greeTouch, at time.Duration) []greeTouch {
 	var live []greeTouch
 	coordinate := latest.point.Row.Coordinate
 	for _, family := range []canbusreg.GreeVRFIdentifierFamily{canbusreg.GreeVRFData, canbusreg.GreeVRFAddressedData} {
@@ -177,12 +178,12 @@ func (h *greeHold) liveFlags(latest, at greeTouch) []greeTouch {
 // flag. That is the last observation of the bit while it holds. After a fault
 // raised since, or once that observation is no longer fresh, it is the bit in the
 // family of the newest flag that is still live, and that flag is noted in raised.
-func (h *greeHold) standingFault(name string, latest, cleared greeTouch) greeTouch {
+func (h *greeHold) standingFault(name string, latest greeTouch) greeTouch {
 	raised := h.raised[name]
-	if compareGreeReceipt(latest, raised.newest) >= 0 && !h.agedAt(latest, cleared) {
+	if compareGreeReceipt(latest, raised.newest) >= 0 && !h.agedAt(latest, h.at) {
 		return latest
 	}
-	live := h.liveFlags(latest, cleared)
+	live := h.liveFlags(latest, h.at)
 	if len(live) == 0 {
 		h.raised[name] = greeRaised{newest: raised.newest}
 		return latest

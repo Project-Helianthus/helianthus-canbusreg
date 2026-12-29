@@ -55,6 +55,7 @@ type greeTouch struct {
 	// the power frame is part of the mode's evidence.
 	cause    canbusreg.Evidence
 	hasCause bool
+	freshFor time.Duration // shorter window when a fault depends on an earlier flag
 	// beside are the frames of other flags that give the same fault. outlives is
 	// set for a fault whose receipt is older than that of a fault that has ended.
 	beside   []canbusreg.Evidence
@@ -114,6 +115,7 @@ type greeHold struct {
 	raised   map[string]greeRaised
 	stated   map[greePlace]string
 	window   time.Duration
+	at       time.Duration // receive offset of the fragment being evaluated
 	due      map[semreg.CandidateID]bool
 
 	lifetime   *greeReceiveLifetime
@@ -219,6 +221,7 @@ func (i *instance) retainGree(evidence canbusreg.Evidence) {
 		h.mu.Unlock()
 		return
 	}
+	h.at = evidence.Monotonic
 	fresh := h.noteFragment(anchor, evidence, image, bits)
 	switch id.Type {
 	case 0x1f:
@@ -572,6 +575,10 @@ func (i *instance) evaluateGreePoint(out map[string]roweval.Evaluation, item gre
 func (i *instance) admitGree(out map[string]roweval.Evaluation, item greeTouch, point canbusreg.GreeVRFTypedPoint, in gree.ReadInput, binding semreg.NativeBindingID, resource semreg.ResourceID, subject, zone string) {
 	in.Roles = greeRoles(string(i.key), subject)
 	tpl := i.greeTemplate(item.evidence, binding, greeCandidateID(string(i.key), in.Equipment.Anchor.Slot, subject, zone, point))
+	if item.freshFor > 0 {
+		tpl.FreshnessPolicy.FreshForNS = semreg.Uint64(fmt.Sprint(item.freshFor.Nanoseconds()))
+		tpl.FreshnessPolicy.RetainForNS = semreg.Uint64(fmt.Sprint(item.freshFor.Nanoseconds() + 1))
+	}
 	if item.outlives {
 		tpl.CandidateID += "/standing"
 	}

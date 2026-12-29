@@ -1070,6 +1070,21 @@ func TestGreeStandingFaultOfEitherFamily(t *testing.T) {
 		name  string
 		steps []step
 	}{
+		{"a fresh overall bit cannot revive an expired set flag", []step{
+			{first, bit, soon, "", 0, nil}, {first, set, 3 * second, present, 1, []int{0, 1}},
+			{first, bit, 3 * second, "", 0, nil}, {first, unset, soon, clear, 2, []int{2, 3}},
+		}},
+		{"a clear flag cannot revive an expired set overall bit", []step{
+			{first, []byte{0x83, 0x80}, soon, present, 0, []int{0}}, {first, unset, 3 * second, "", 0, nil},
+		}},
+		{"a clear flag stops contributing at the cache boundary", []step{
+			{first, unset, soon, "", 0, nil}, {first, bit, 2 * second, "", 0, nil},
+			{first, []byte{0x83, 0x80}, soon, present, 2, []int{2}},
+		}},
+		{"the other family can raise a fault after the last bit loses its flag", []step{
+			{first, bit, soon, "", 0, nil}, {other, bit, soon, "", 0, nil}, {other, set, soon, present, 1, []int{1, 2}},
+			{other, bit, second, present, 3, []int{2, 3}}, {first, set, second, present, 4, []int{0, 4}},
+		}},
 		{"repeated set of the first, clear of the second", []step{
 			{first, bit, soon, "", 0, nil}, {other, bit, soon, "", 0, nil},
 			{first, set, soon, present, 2, []int{0, 2}}, {other, set, soon, present, 3, []int{1, 2, 3}},

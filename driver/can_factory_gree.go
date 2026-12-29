@@ -348,12 +348,15 @@ func latestFaultTouch(seen map[string]greeTouch, anchor string, coordinate uint1
 	return latest, found
 }
 
-// givesFault reports whether an overall fault bit gives a fault: the bit is set,
-// or the non-halt flag of its own family is.
-func givesFault(seen map[string]greeTouch, overall greeTouch) bool {
+// givesFault reports whether a fresh overall bit gives a fault, either on its
+// own or with a fresh set non-halt flag of its family.
+func (h *greeHold) givesFault(overall greeTouch) bool {
+	if h.agedAt(overall, h.at) {
+		return false
+	}
 	point := overall.point
-	flag, ok := faultTouch(seen, overall.anchor, point.Key.Family, point.Row.Coordinate+1)
-	return point.Value.Bits[0] || ok && flag.point.Value.Bits[0]
+	flag, ok := faultTouch(h.seen, overall.anchor, point.Key.Family, point.Row.Coordinate+1)
+	return point.Value.Bits[0] || ok && !h.agedAt(flag, h.at) && flag.point.Value.Bits[0]
 }
 
 // greeFaultKey names one overall fault of one anchor in greeHold.raised.
@@ -390,12 +393,12 @@ func (h *greeHold) includeRetainedFaults(fresh []greeTouch) []greeTouch {
 			switch {
 			case !ok:
 			case !point.Value.Bits[0]:
-				retained = h.standingFault(name, latest, item)
-			case compareGreeReceipt(latest, before) >= 0 && givesFault(h.seen, latest) && !h.agedAt(latest, item):
+				retained = h.standingFault(name, latest)
+			case compareGreeReceipt(latest, before) >= 0 && h.givesFault(latest):
 				retained = latest
 			}
 			if ok && point.Value.Bits[0] && retained.point.Key.Family == point.Key.Family && compareGreeReceipt(before, item) < 0 &&
-				(compareGreeReceipt(retained, latest) < 0 || compareGreeReceipt(retained, before) < 0 || h.agedAt(retained, item)) {
+				(compareGreeReceipt(retained, latest) < 0 || compareGreeReceipt(retained, before) < 0 || h.agedAt(retained, h.at)) {
 				h.raised[name] = greeRaised{newest: item, holds: item.key}
 			}
 			if ok && !slices.ContainsFunc(fresh, func(other greeTouch) bool { return other.key == retained.key }) {
@@ -431,26 +434,34 @@ func (i *instance) greeNonHaltFault(item *greeTouch) (*canbusreg.GreeVRFTypedPoi
 	latest, _ := latestFaultTouch(h.seen, item.anchor, point.Row.Coordinate)
 	raised := h.raised[greeFaultKey(item.anchor, point.Row.Coordinate)]
 	ended := compareGreeReceipt(*item, raised.newest) < 0
-	if !ok {
-		return nil, !ended
+	aged := h.agedAt(*item, h.at)
+	if !ok || h.agedAt(other, h.at) {
+		return nil, !ended && !aged
 	}
-	if other.point.Value.Bits[0] && (ended || compareGreeReceipt(*item, latest) < 0) && compareGreeReceipt(*item, other) < 0 {
+	if other.point.Value.Bits[0] && (ended || aged || compareGreeReceipt(*item, latest) < 0) && compareGreeReceipt(*item, other) < 0 {
 		if raised.holds != other.key {
 			return nil, false
 		}
 		item.hasCause, item.cause, item.evidence = true, item.evidence, other.evidence
 		item.outlives = compareGreeReceipt(other, raised.newest) < 0
-		for _, flag := range h.liveFlags(latest, other) {
+		// Replay keeps the corroborating frames that were live at this fault's receipt.
+		for _, flag := range h.liveFlags(latest, other.evidence.Monotonic) {
 			if flag.key != other.key {
 				item.beside = append(item.beside, flag.evidence)
 			}
 		}
 		return &other.point, true
 	}
+	if ended || aged {
+		return nil, false
+	}
 	if (!point.Value.Bits[0] || latest.key != item.key) && other.evidence.RawRecord != item.evidence.RawRecord {
 		item.hasCause, item.cause = true, other.evidence
 	}
-	return &other.point, !ended
+	if gap := item.evidence.Monotonic - other.evidence.Monotonic; !point.Value.Bits[0] && gap > 0 {
+		item.freshFor = h.window - gap
+	}
+	return &other.point, true
 }
 
 // reportSub holds one setting call's readback backlog and a wake-up signal.

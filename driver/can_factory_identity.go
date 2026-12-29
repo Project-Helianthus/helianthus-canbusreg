@@ -49,14 +49,22 @@ func (k IdentityKey) Ref() (semdriver.NodeRef, error) {
 	if err := k.Bridge.Validate(); err != nil {
 		return semdriver.NodeRef{}, err
 	}
+	id, err := k.resourceID()
+	if err != nil {
+		return semdriver.NodeRef{}, err
+	}
+	ref := semdriver.NodeRef{Bridge: k.Bridge, ID: id}
+	return ref, ref.Validate()
+}
+
+func (k IdentityKey) resourceID() (semreg.ResourceID, error) {
 	parts := append([]string{string(k.Instance), string(k.Kind)}, k.Anchor...)
 	for _, p := range parts {
 		if !identityPart.MatchString(p) {
-			return semdriver.NodeRef{}, fmt.Errorf("identity part %q is not a valid token", p)
+			return "", fmt.Errorf("identity part %q is not a valid token", p)
 		}
 	}
-	ref := semdriver.NodeRef{Bridge: k.Bridge, ID: semreg.ResourceID("can/" + strings.Join(parts, "/"))}
-	return ref, ref.Validate()
+	return semreg.ResourceID("can/" + strings.Join(parts, "/")), nil
 }
 
 func hex2(v uint8) string { return fmt.Sprintf("%02X", v) }

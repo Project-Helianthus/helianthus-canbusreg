@@ -696,7 +696,7 @@ func qualifyPackDimension(rows map[string]roweval.Evaluation, source string) {
 	if source == "" {
 		return
 	}
-	label := "pack." + source
+	label := linkPackLabel(source)
 	for id, ev := range rows {
 		if ev.Candidate == nil {
 			continue
@@ -721,6 +721,8 @@ func qualifyPackDimension(rows map[string]roweval.Evaluation, source string) {
 		rows[id] = ev
 	}
 }
+
+func linkPackLabel(source string) string { return "pack." + source }
 
 func mergeCandidates(rows, extra map[string]roweval.Evaluation) map[string]roweval.Evaluation {
 	if len(extra) == 0 {

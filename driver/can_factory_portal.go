@@ -1,0 +1,294 @@
+package driver
+
+import (
+	"encoding/json"
+	"fmt"
+	"slices"
+	"strconv"
+	"unicode/utf8"
+
+	canbusreg "github.com/Project-Helianthus/helianthus-canbusreg"
+	"github.com/Project-Helianthus/helianthus-canbusreg/driver/rows/bms"
+	"github.com/Project-Helianthus/helianthus-canbusreg/driver/rows/gree"
+	"github.com/Project-Helianthus/helianthus-canbusreg/driver/rows/link"
+	"github.com/Project-Helianthus/helianthus-canbusreg/driver/rows/pcs"
+	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
+	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
+	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/roweval"
+)
+
+// PortalContribution describes the semantic read groups of one planned instance.
+// The host supplies the page lifecycle and resolves each field from its current
+// SemReg snapshot, including the availability of observations.
+func (f *Factory) PortalContribution(key semdriver.InstanceKey) ([]byte, error) {
+	f.mu.Lock()
+	cfg, planned := f.planned[key]
+	f.mu.Unlock()
+	if !planned {
+		return nil, fmt.Errorf("no CAN presentation for instance %q", key)
+	}
+	groups := make(portalReadGroups)
+	if cfg.Options.Profile == ProfileGree {
+		groups.addGree(key, cfg.Options.Units)
+	} else if err := groups.addStorage(key, cfg); err != nil {
+		return nil, err
+	}
+	if len(groups) == 0 {
+		return nil, fmt.Errorf("instance %q has no applicable CAN presentation fields", key)
+	}
+	return groups.marshal(key, cfg.Options.Profile)
+}
+
+type portalLabel struct {
+	Key     string `json:"key"`
+	Default string `json:"default"`
+}
+
+type portalGroup struct {
+	ID       string      `json:"id"`
+	Label    portalLabel `json:"label"`
+	Resource string      `json:"resource_context"`
+	Order    int         `json:"order"`
+}
+
+type portalField struct {
+	ID         string               `json:"id"`
+	Group      string               `json:"group"`
+	Label      portalLabel          `json:"label"`
+	Ref        semreg.DefinitionRef `json:"ref"`
+	Service    semreg.DefinitionRef `json:"service_ref"`
+	Capability semreg.DefinitionRef `json:"capability_ref"`
+	Unit       semreg.DefinitionRef `json:"unit_ref"`
+	Order      int                  `json:"order"`
+}
+
+type portalReadGroup struct {
+	label  string
+	fields map[semreg.DefinitionID]portalField
+}
+
+type portalReadGroups map[string]portalReadGroup
+
+// These are display labels for the quantity bindings exposed by this page.
+var portalReadLabels = map[semreg.DefinitionID]string{
+	"thermal.measurement.air_temperature":                     "Air temperature",
+	"thermal.setpoint.temperature_setpoint":                   "Temperature setpoint",
+	"thermal.measurement.humidity":                            "Relative humidity",
+	"thermal.measurement.outdoor_air_temperature":             "Outdoor air temperature",
+	"thermal.measurement.refrigerant_high_side_pressure":      "High-side refrigerant pressure",
+	"thermal.measurement.refrigerant_low_side_pressure":       "Low-side refrigerant pressure",
+	"thermal.measurement.refrigerant_condensing_temperature":  "Refrigerant condensing temperature",
+	"thermal.measurement.refrigerant_evaporating_temperature": "Refrigerant evaporating temperature",
+	"storage.pack.voltage":                                    "Pack voltage",
+	"storage.pack.current":                                    "Pack current",
+	"storage.pack.power":                                      "Pack power",
+	"storage.temperature.pack":                                "Pack temperature",
+	"storage.state.soc":                                       "State of charge",
+	"storage.state.soh":                                       "State of health",
+	"storage.state.cycle_count":                               "Cycle count",
+	"storage.limit.charge_current":                            "Charge current limit",
+	"storage.limit.discharge_current":                         "Discharge current limit",
+	"storage.capacity.full_charge":                            "Full charge capacity",
+	"storage.capacity.remaining":                              "Remaining capacity",
+}
+
+func (g portalReadGroups) add(resource, label string, field, service, capability semreg.DefinitionRef, unit semreg.DefinitionID) {
+	name := portalReadLabels[field.ID]
+	if name == "" {
+		return
+	}
+	group, ok := g[resource]
+	if !ok {
+		group = portalReadGroup{label: label, fields: make(map[semreg.DefinitionID]portalField)}
+		g[resource] = group
+	}
+	group.fields[field.ID] = portalField{
+		Label: portalLabel{Key: string(field.ID), Default: name},
+		Ref:   portalDefinition(field.Pack, field.ID), Service: portalDefinition(service.Pack, service.ID),
+		Capability: portalDefinition(capability.Pack, capability.ID), Unit: portalDefinition(field.Pack, unit),
+	}
+}
+
+func portalDefinition(pack semreg.PackRef, id semreg.DefinitionID) semreg.DefinitionRef {
+	return semreg.DefinitionRef{Pack: pack, ID: id, Version: pack.Version}
+}
+
+func (g portalReadGroups) marshal(key semdriver.InstanceKey, profile Profile) ([]byte, error) {
+	groups := make([]portalGroup, 0, len(g))
+	fields := make([]portalField, 0)
+	resources := make([]string, 0, len(g))
+	for resource := range g {
+		resources = append(resources, resource)
+	}
+	slices.Sort(resources)
+	for _, resource := range resources {
+		group := g[resource]
+		id := "group-" + strconv.Itoa(len(groups)+1)
+		if !utf8.ValidString(resource) || utf8.RuneCountInString(resource) > 128 {
+			return nil, fmt.Errorf("instance %q has a resource context outside the Portal identifier contract", key)
+		}
+		groups = append(groups, portalGroup{ID: id, Label: portalLabel{Key: resource, Default: group.label}, Resource: resource, Order: len(groups)})
+		refs := make([]semreg.DefinitionID, 0, len(group.fields))
+		for ref := range group.fields {
+			refs = append(refs, ref)
+		}
+		slices.Sort(refs)
+		for _, ref := range refs {
+			field := group.fields[ref]
+			field.ID, field.Group, field.Order = id+"."+string(ref), id, len(fields)
+			fields = append(fields, field)
+		}
+	}
+	if len(groups) > 64 || len(fields) > 512 {
+		return nil, fmt.Errorf("instance %q exceeds the Portal collection limits", key)
+	}
+	data, err := json.Marshal(map[string]any{
+		"contract":    "helianthus.gateway.portal-contribution/v1",
+		"manifest_id": "canbusreg." + string(profile), "manifest_version": "1.0.0",
+		"contributor": map[string]any{
+			"driver_id":       key,
+			"native_contract": map[string]string{"owner": string(Kind), "contract": "native.can", "version": "1.0.0"},
+		},
+		"requires": map[string]any{
+			"semantic_kernel": "helianthus.semantic.kernel/v1", "packs": []semreg.PackRef{fields[0].Ref.Pack},
+		},
+		"groups": groups, "fields": fields,
+		"views": []struct{}{}, "actions": []struct{}{}, "diagnostics": []struct{}{},
+	})
+	if len(data) > 256*1024 {
+		return nil, fmt.Errorf("instance %q exceeds the Portal manifest size limit", key)
+	}
+	return data, err
+}
+
+func (g portalReadGroups) addGree(key semdriver.InstanceKey, units GreeUnits) {
+	pack := semreg.PackRef{ID: "helianthus.pack.thermal", Version: "1.0.0"}
+	for _, row := range gree.ReadRows() {
+		if portalReadLabels[row.Field] == "" {
+			continue
+		}
+		field := portalDefinition(pack, row.Field)
+		service := portalDefinition(pack, semreg.DefinitionID("thermal.service."+row.Subject))
+		capability := portalDefinition(pack, semreg.DefinitionID("thermal.capability.read."+row.Subject))
+		add := func(identity IdentityKey, label string) {
+			if id, err := identity.resourceID(); err == nil {
+				g.add(string(id), label, field, service, capability, row.Unit)
+			}
+		}
+		for _, unit := range units {
+			switch {
+			case row.Field == gree.ZoneHumidity:
+				if zone := unit.humidityZone(row.Point); zone != nil && zone.Priority != nil {
+					add(ZoneKey("", key, zone.Zone), zone.Zone)
+				}
+			case row.Subject == "zone":
+				for _, zone := range unit.Zones {
+					if zone.Priority != nil {
+						add(ZoneKey("", key, zone.Zone), zone.Zone)
+					}
+				}
+			case row.Subject == "system":
+				if system := unit.System; system != nil && system.Priority != nil {
+					add(SystemKey("", key, system.System), system.System)
+				}
+			case row.Subject == "refrigerant_circuit":
+				if circuit := unit.RefrigerantCircuit; circuit != nil && circuit.Priority != nil {
+					add(CircuitKey("", key, circuit.Circuit), circuit.Circuit)
+				}
+			}
+		}
+	}
+}
+
+func (g portalReadGroups) addPack(resource string, key semdriver.InstanceKey, bindings []roweval.BindingRow) {
+	for _, b := range bindings {
+		if b.SubjectRole == "pack" && b.Read != nil {
+			g.add(resource, "Battery pack ("+string(key)+")", b.Read.Fact, b.Service, b.Capability, b.Read.Unit)
+		}
+	}
+}
+
+func (g portalReadGroups) addStorage(key semdriver.InstanceKey, cfg InstanceConfig) error {
+	var bindings []roweval.BindingRow
+	switch cfg.Options.Profile {
+	case ProfileV104:
+		bindings = bms.V104PublicationBindings()
+	case ProfileV108:
+		bindings = bms.V108PublicationBindings()
+	case ProfileCommon:
+		i := instance{config: cfg}
+		bindings = bms.CommonTable(i.commonScope()).Bindings
+	case ProfileMonitor:
+		for _, id := range []uint32{0x04010000, 0x04040000, 0x04050000} {
+			bindings = append(bindings, bms.MonitorTable(id).Bindings...)
+		}
+	case ProfilePCS, ProfileLINK:
+		return g.addProjectStorage(key, cfg)
+	}
+	g.addPack(packSubject(key), key, bindings)
+	return nil
+}
+
+func (g portalReadGroups) addProjectStorage(key semdriver.InstanceKey, cfg InstanceConfig) error {
+	id, err := cfg.receiverIdentity()
+	if err != nil {
+		return err
+	}
+	if cfg.Options.Profile == ProfilePCS {
+		sel, err := NewPCSSelection(id, *cfg.Options.PCS)
+		if err != nil {
+			return err
+		}
+		g.addPack(projectPackID(string(key), "pack"), key, portalPCSBindings(sel, cfg.Context[0]))
+		return nil
+	}
+	selections, err := NewLINKSelections(id, cfg.Options.Sources)
+	if err != nil {
+		return err
+	}
+	for n, entry := range selections.Entries {
+		bindings := portalLINKBindings(entry, cfg.Context[n])
+		g.addPack(projectPackID(string(key), linkPackLabel(hex2(entry.Source))), key, bindings)
+	}
+	return nil
+}
+
+func portalPCSBindings(sel canbusreg.Selection, ctx associationContext) []roweval.BindingRow {
+	c := sel.SelectionSpecValue()
+	in := pcsInput(sel, canbusreg.Evidence{}, ctx)
+	switch c.Flavor {
+	case "pcs-standard":
+		q := pcs.Qualifiers(sel, in)
+		if c.Direction == "bms-to-pcs" && ctx.PublisherResolved && q.Values["measured"] == "true" {
+			return portalMatchedBindings(pcs.BoundTable().Bindings, q)
+		}
+	case "pcs-extended19":
+		q := pcs.ExtendedQualifiers(sel, in.LINKInput, 0x1902)
+		if c.Direction == "bms-to-pcs" && c.RouteSet && c.Destination == 0xf2 && c.Source != 0 && q.Values["extended-local-units"] == "true" {
+			return portalMatchedBindings(pcs.BoundExtendedTable().Bindings, q)
+		}
+	}
+	return nil
+}
+
+func portalLINKBindings(entry LINKEntry, ctx associationContext) []roweval.BindingRow {
+	s := entry.Selection
+	c := s.SelectionSpecValue()
+	if entry.Coordinator || s.SelectionGroup() == "" || c.Direction != "module-to-coordinator" || c.Scope != "local" || c.Destination != 0xf4 || c.Source == 0xf4 {
+		return nil
+	}
+	in := linkContext(c, canbusreg.Evidence{})
+	q := link.FineQualifiers(s, in, ctx.summaryGates())
+	return append(portalMatchedBindings(link.BoundTable().Bindings, q), portalMatchedBindings(link.BoundFineTable().Bindings, q)...)
+}
+
+func portalMatchedBindings(bindings []roweval.BindingRow, q roweval.Qualifiers) []roweval.BindingRow {
+	return slices.DeleteFunc(bindings, func(b roweval.BindingRow) bool {
+		for key, want := range b.When.Equal {
+			if got, ok := q.Values[key]; !ok || got != want {
+				return true
+			}
+		}
+		return false
+	})
+}

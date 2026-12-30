@@ -212,9 +212,11 @@ outdoor module need no declaration.
 A unit declares its named numeric registers as retained native points under the
 contract `canreg.retained_point`, the same contract as the Growatt batteries. The
 node kind is `native.device.` and the device class, and the node names the
-configured equipment as its subject. The channel is the documented number of the
-unit within its class: 1 to 4 for coordinates `8` to `11`, and 1 to 80 for
-coordinates `32` to `111`.
+configured equipment as its subject. An instance key that is not an identity
+token (a letter or a digit, then letters, digits, `.`, `_`, `:`, `@` or `-`) gives
+the equipment no identity; its points are then declared without a subject. The
+channel is the documented number of the unit within its class: 1 to 4 for
+coordinates `8` to `11`, and 1 to 80 for coordinates `32` to `111`.
 
 | Point | Register | Device class | Unit |
 | --- | --- | --- | --- |

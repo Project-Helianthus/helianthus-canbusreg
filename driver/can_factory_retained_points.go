@@ -211,7 +211,8 @@ type retainedPoint struct {
 	received   time.Duration
 	current    bool
 	registered bool
-	// subject is the equipment that the point is about, where the options name it.
+	// subject is the equipment that the point is about, where the options name it
+	// and the instance key can be part of its identity.
 	subject *semdriver.NodeRef
 	// held reads the value, its receipt and whether it is current from the
 	// register image of a Gree VRF unit. A battery point keeps its own.

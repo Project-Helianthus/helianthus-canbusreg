@@ -356,6 +356,34 @@ func TestGreePointsKeepTheirUnitApart(t *testing.T) {
 	}
 }
 
+// TestGreePointsOfAnInstanceKeyOutsideTheIdentityToken: a host accepts every
+// non-empty instance key, but an equipment identity takes only tokens. Such an
+// instance has all its points, each without a subject.
+func TestGreePointsOfAnInstanceKeyOutsideTheIdentityToken(t *testing.T) {
+	for _, key := range []string{"_vrf", "vrf roof"} {
+		t.Run(key, func(t *testing.T) {
+			if _, err := GreeEquipmentKey(testBridge, semdriver.InstanceKey(key), "module-a").Ref(); err == nil {
+				t.Fatalf("the key %q gives an equipment identity", key)
+			}
+			site := openGreePoints(t, hostInstance(key, "can0", greePointsOptions))
+			site.feed(t, site.input(t, "can0"),
+				greeData(8, 0x10, greeOutdoorWord...), greeData(8, 0x31, 0x85, 0x64, 0),
+				greeData(9, 0x10, greeOutdoorWord...), greeData(9, 0x31, 0x85, 0xC8, 0),
+				greeData(32, 0x10, greeIndoorWord...), greeData(32, 0x20, 0, 123))
+			points := site.require(t, with(absentIndoor(key, "1"), map[string]string{
+				key + "/outdoor_unit/1/module_running_capacity": "0.1 unit.ratio fresh 1000",
+				key + "/outdoor_unit/2/module_running_capacity": "0.2 unit.ratio fresh 1000",
+				key + "/indoor_unit/1/indoor_air_temperature":   "296.15 unit.kelvin fresh 1000",
+			}))
+			for where, point := range points {
+				if point.subject != "" {
+					t.Errorf("%s is about %q, want no subject", where, point.subject)
+				}
+			}
+		})
+	}
+}
+
 // TestGreePointStatesAreDistinct: a zero is a value; a register that has not
 // arrived is absent; a value that has reached cache_age is stale.
 func TestGreePointStatesAreDistinct(t *testing.T) {

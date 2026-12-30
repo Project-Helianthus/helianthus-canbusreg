@@ -115,11 +115,13 @@ func (b *nsBook) declareGreePoints(key canbusreg.GreeVRFRegisterKey) error {
 	if registry == nil || !configured {
 		return nil
 	}
-	subject, err := GreeEquipmentKey(registry.Root().Bridge, b.inst.key, anchor).Ref()
-	if err != nil {
-		return err
+	// The host accepts instance keys that no equipment identity can carry. The
+	// class and the number still identify the point, so it only has no subject.
+	var subject *semdriver.NodeRef
+	if ref, err := GreeEquipmentKey(registry.Root().Bridge, b.inst.key, anchor).Ref(); err == nil {
+		subject = &ref
 	}
-	points := greeHoldOf(b.inst).greeUnitPoints(anchor, key, &subject)
+	points := greeHoldOf(b.inst).greeUnitPoints(anchor, key, subject)
 	var undeclared []retainedKey
 	b.mu.Lock()
 	for name, point := range points {

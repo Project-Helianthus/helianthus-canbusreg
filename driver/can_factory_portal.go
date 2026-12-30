@@ -62,6 +62,18 @@ type portalField struct {
 	Order      int                  `json:"order"`
 }
 
+type portalView struct {
+	ID            string      `json:"id"`
+	Group         string      `json:"group"`
+	Label         portalLabel `json:"label"`
+	Renderer      string      `json:"renderer"`
+	Slot          string      `json:"slot"`
+	Lens          string      `json:"lens"`
+	FieldIDs      []string    `json:"field_ids"`
+	DiagnosticIDs []string    `json:"diagnostic_ids"`
+	Order         int         `json:"order"`
+}
+
 type portalReadGroup struct {
 	label  string
 	fields map[semreg.DefinitionID]portalField
@@ -114,7 +126,12 @@ func portalDefinition(pack semreg.PackRef, id semreg.DefinitionID) semreg.Defini
 }
 
 func (g portalReadGroups) marshal(key semdriver.InstanceKey, profile Profile) ([]byte, error) {
+	lens := "lens.electrical"
+	if profile == ProfileGree {
+		lens = "lens.thermal"
+	}
 	groups := make([]portalGroup, 0, len(g))
+	views := make([]portalView, 0, len(g))
 	fields := make([]portalField, 0)
 	resources := make([]string, 0, len(g))
 	for resource := range g {
@@ -127,24 +144,32 @@ func (g portalReadGroups) marshal(key semdriver.InstanceKey, profile Profile) ([
 		if !utf8.ValidString(resource) || utf8.RuneCountInString(resource) > 128 {
 			return nil, fmt.Errorf("instance %q has a resource context outside the Portal identifier contract", key)
 		}
-		groups = append(groups, portalGroup{ID: id, Label: portalLabel{Key: resource, Default: group.label}, Resource: resource, Order: len(groups)})
+		label := portalLabel{Key: resource, Default: group.label}
+		groups = append(groups, portalGroup{ID: id, Label: label, Resource: resource, Order: len(groups)})
 		refs := make([]semreg.DefinitionID, 0, len(group.fields))
 		for ref := range group.fields {
 			refs = append(refs, ref)
 		}
 		slices.Sort(refs)
+		fieldIDs := make([]string, 0, len(refs))
 		for _, ref := range refs {
 			field := group.fields[ref]
 			field.ID, field.Group, field.Order = id+"."+string(ref), id, len(fields)
 			fields = append(fields, field)
+			fieldIDs = append(fieldIDs, field.ID)
 		}
+		views = append(views, portalView{
+			ID: id + ".readings", Group: id, Label: label, Renderer: "field_table", Slot: "lens", Lens: lens,
+			FieldIDs: fieldIDs, DiagnosticIDs: []string{}, Order: len(views),
+		})
 	}
+	// Each group contributes one view, so both share the contract's limit of 64.
 	if len(groups) > 64 || len(fields) > 512 {
 		return nil, fmt.Errorf("instance %q exceeds the Portal collection limits", key)
 	}
 	data, err := json.Marshal(map[string]any{
 		"contract":    "helianthus.gateway.portal-contribution/v1",
-		"manifest_id": "canbusreg." + string(profile), "manifest_version": "1.0.0",
+		"manifest_id": "canbusreg." + string(profile), "manifest_version": "1.0.1",
 		"contributor": map[string]any{
 			"driver_id":       key,
 			"native_contract": map[string]string{"owner": string(Kind), "contract": "native.can", "version": "1.0.0"},
@@ -152,8 +177,8 @@ func (g portalReadGroups) marshal(key semdriver.InstanceKey, profile Profile) ([
 		"requires": map[string]any{
 			"semantic_kernel": "helianthus.semantic.kernel/v1", "packs": []semreg.PackRef{fields[0].Ref.Pack},
 		},
-		"groups": groups, "fields": fields,
-		"views": []struct{}{}, "actions": []struct{}{}, "diagnostics": []struct{}{},
+		"groups": groups, "fields": fields, "views": views,
+		"actions": []struct{}{}, "diagnostics": []struct{}{},
 	})
 	if len(data) > 256*1024 {
 		return nil, fmt.Errorf("instance %q exceeds the Portal manifest size limit", key)

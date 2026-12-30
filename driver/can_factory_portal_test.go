@@ -23,6 +23,7 @@ type portalDescriber interface {
 
 type portalTestField struct {
 	ID, Group string
+	Order     int
 	Ref       semreg.DefinitionRef
 	Service   semreg.DefinitionRef `json:"service_ref"`
 	Cap       semreg.DefinitionRef `json:"capability_ref"`
@@ -30,14 +31,16 @@ type portalTestField struct {
 }
 
 type portalTestPage struct {
-	Contract    string
-	Contributor struct {
+	Contract        string
+	ManifestVersion string `json:"manifest_version"`
+	Contributor     struct {
 		Driver string `json:"driver_id"`
 	}
 	Groups []struct {
 		ID       string
 		Resource string `json:"resource_context"`
-		Label    struct{ Default string }
+		Label    portalTestLabel
+		Order    int
 	}
 	Fields                      []portalTestField
 	Actions, Diagnostics, Views []json.RawMessage
@@ -62,13 +65,16 @@ func describePortal(t *testing.T, f portalDescriber, key string, want map[string
 	if err := json.Unmarshal(raw, &page); err != nil {
 		t.Fatal(err)
 	}
-	if page.Contract != "helianthus.gateway.portal-contribution/v1" || page.Contributor.Driver != key {
+	if page.Contract != "helianthus.gateway.portal-contribution/v1" || page.ManifestVersion != "1.0.1" || page.Contributor.Driver != key {
 		t.Fatalf("page header: %+v", page)
 	}
-	for _, empty := range [][]json.RawMessage{page.Views, page.Actions, page.Diagnostics} {
+	for _, empty := range [][]json.RawMessage{page.Actions, page.Diagnostics} {
 		if empty == nil || len(empty) != 0 {
 			t.Fatalf("expected an explicit empty collection: %s", raw)
 		}
+	}
+	if len(page.Views) == 0 {
+		t.Fatalf("Portal selects no views for %s although the page supplies %d fields", key, len(page.Fields))
 	}
 	resources, labels := map[string]string{}, map[string]string{}
 	for _, group := range page.Groups {
@@ -83,18 +89,23 @@ func describePortal(t *testing.T, f portalDescriber, key string, want map[string
 		t.Fatal(err)
 	}
 	fields := map[string][]string{}
-	for _, field := range page.Fields {
+	for i, field := range page.Fields {
 		canonical, ok := catalog.CanonicalUnit(field.Ref)
 		if !ok || field.Unit != canonical || !catalog.FieldMatches(field.Ref, field.Service, field.Cap) ||
 			!catalog.ServiceOwnsCapability(field.Service, field.Cap) {
 			t.Fatalf("invalid catalog references: %+v", field)
 		}
-		resource := resources[field.Group]
+		resource, ok := resources[field.Group]
+		if !ok || field.ID != field.Group+"."+string(field.Ref.ID) || field.Order != i {
+			t.Fatalf("field identity, group or order: %+v", field)
+		}
 		fields[resource] = append(fields[resource], string(field.Ref.ID))
 	}
 	if !reflect.DeepEqual(fields, want) {
 		t.Fatalf("fields %v, want %v", fields, want)
 	}
+	assertPortalViews(t, page, want)
+	assertPortalDeterministic(t, f, key, raw)
 	t.Logf("portal-manifest %s", raw)
 	return labels
 }
@@ -192,7 +203,7 @@ func TestPortalMatchesTheResourcesOfTwoAcquiredGreeInstances(t *testing.T) {
 	}
 	site, tracked, sources := openHost(t, time.Unix(100, 0), map[string]replay.Script{
 		"can0": scriptOf("can0", 1, greeClass(32, 0x40, 0x60), extReplayFrame(greeDataID(32, 0x20), 0, 123)),
-		"can1": scriptOf("can1", 2, greeClass(33, 0x40, 0x60), extReplayFrame(greeDataID(33, 0x20), 0, 126)),
+		"can1": scriptOf("can1", 2, greeClass(33, 0x40, 0x60), extReplayFrame(greeDataID(33, 0x20), 0, 119)),
 	}, inputs)
 	waitReplay(t, sources["can0"], tracked.take(left))
 	waitReplay(t, sources["can1"], tracked.take(right))
@@ -216,7 +227,7 @@ func TestPortalMatchesTheResourcesOfTwoAcquiredGreeInstances(t *testing.T) {
 			}
 		}
 	}
-	if !maps.Equal(observations, map[string]string{studio: "296.15 unit.kelvin", atrium: "299.15 unit.kelvin"}) {
+	if !maps.Equal(observations, map[string]string{studio: "296.15 unit.kelvin", atrium: "292.15 unit.kelvin"}) {
 		t.Fatalf("acquired observations: %v", observations)
 	}
 }

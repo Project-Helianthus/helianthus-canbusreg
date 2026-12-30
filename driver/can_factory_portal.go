@@ -18,8 +18,8 @@ import (
 )
 
 // PortalContribution describes the semantic read groups of one planned instance.
-// The host supplies the page lifecycle and resolves each field from its current
-// SemReg snapshot, including the availability of observations.
+// The host supplies the page lifecycle. The Portal reads observations from the
+// resource snapshot on overview cards and from the lens result on lens cards.
 func (f *Factory) PortalContribution(key semdriver.InstanceKey) ([]byte, error) {
 	f.mu.Lock()
 	cfg, planned := f.planned[key]
@@ -62,8 +62,21 @@ type portalField struct {
 	Order      int                  `json:"order"`
 }
 
+type portalView struct {
+	ID            string      `json:"id"`
+	Group         string      `json:"group"`
+	Label         portalLabel `json:"label"`
+	Renderer      string      `json:"renderer"`
+	Slot          string      `json:"slot"`
+	Lens          string      `json:"lens,omitempty"`
+	FieldIDs      []string    `json:"field_ids"`
+	DiagnosticIDs []string    `json:"diagnostic_ids"`
+	Order         int         `json:"order"`
+}
+
 type portalReadGroup struct {
 	label  string
+	lens   string
 	fields map[semreg.DefinitionID]portalField
 }
 
@@ -92,14 +105,14 @@ var portalReadLabels = map[semreg.DefinitionID]string{
 	"storage.capacity.remaining":                              "Remaining capacity",
 }
 
-func (g portalReadGroups) add(resource, label string, field, service, capability semreg.DefinitionRef, unit semreg.DefinitionID) {
+func (g portalReadGroups) add(resource, label, lens string, field, service, capability semreg.DefinitionRef, unit semreg.DefinitionID) {
 	name := portalReadLabels[field.ID]
 	if name == "" {
 		return
 	}
 	group, ok := g[resource]
 	if !ok {
-		group = portalReadGroup{label: label, fields: make(map[semreg.DefinitionID]portalField)}
+		group = portalReadGroup{label: label, lens: lens, fields: make(map[semreg.DefinitionID]portalField)}
 		g[resource] = group
 	}
 	group.fields[field.ID] = portalField{
@@ -114,12 +127,21 @@ func portalDefinition(pack semreg.PackRef, id semreg.DefinitionID) semreg.Defini
 }
 
 func (g portalReadGroups) marshal(key semdriver.InstanceKey, profile Profile) ([]byte, error) {
+	const maxViews = 64
 	groups := make([]portalGroup, 0, len(g))
+	views := make([]portalView, 0, len(g))
 	fields := make([]portalField, 0)
 	resources := make([]string, 0, len(g))
-	for resource := range g {
+	viewCount := len(g)
+	for resource, group := range g {
 		resources = append(resources, resource)
+		if _, hasTemperature := group.fields["storage.temperature.pack"]; hasTemperature && len(group.fields) > 1 {
+			viewCount++
+		}
 	}
+	// When mixed pack groups would exceed the view limit, their overview
+	// tables also carry temperature so every group and field still fits.
+	separatePackTemperature := viewCount <= maxViews
 	slices.Sort(resources)
 	for _, resource := range resources {
 		group := g[resource]
@@ -127,24 +149,47 @@ func (g portalReadGroups) marshal(key semdriver.InstanceKey, profile Profile) ([
 		if !utf8.ValidString(resource) || utf8.RuneCountInString(resource) > 128 {
 			return nil, fmt.Errorf("instance %q has a resource context outside the Portal identifier contract", key)
 		}
-		groups = append(groups, portalGroup{ID: id, Label: portalLabel{Key: resource, Default: group.label}, Resource: resource, Order: len(groups)})
+		label := portalLabel{Key: resource, Default: group.label}
+		groups = append(groups, portalGroup{ID: id, Label: label, Resource: resource, Order: len(groups)})
 		refs := make([]semreg.DefinitionID, 0, len(group.fields))
 		for ref := range group.fields {
 			refs = append(refs, ref)
 		}
 		slices.Sort(refs)
+		lensView := portalView{
+			ID: id + ".readings", Group: id, Label: label, Renderer: "field_table",
+			Slot: "lens", Lens: group.lens, DiagnosticIDs: []string{},
+		}
+		overviewView := lensView
+		overviewView.ID, overviewView.Slot, overviewView.Lens = id+".overview", "native_diagnostics", ""
+		packTemperatureInOverview := !separatePackTemperature && len(refs) > 1
 		for _, ref := range refs {
 			field := group.fields[ref]
 			field.ID, field.Group, field.Order = id+"."+string(ref), id, len(fields)
 			fields = append(fields, field)
+			if group.lens == "lens.equipment_composition" && (ref != "storage.temperature.pack" || packTemperatureInOverview) {
+				overviewView.FieldIDs = append(overviewView.FieldIDs, field.ID)
+			} else {
+				lensView.FieldIDs = append(lensView.FieldIDs, field.ID)
+			}
+		}
+		for _, view := range []portalView{lensView, overviewView} {
+			if len(view.FieldIDs) != 0 {
+				view.Order = len(views)
+				views = append(views, view)
+			}
 		}
 	}
-	if len(groups) > 64 || len(fields) > 512 {
+	if len(groups) > 64 || len(views) > maxViews || len(fields) > 512 {
 		return nil, fmt.Errorf("instance %q exceeds the Portal collection limits", key)
+	}
+	manifestVersion := "1.0.1"
+	if profile != ProfileGree {
+		manifestVersion = "1.0.2"
 	}
 	data, err := json.Marshal(map[string]any{
 		"contract":    "helianthus.gateway.portal-contribution/v1",
-		"manifest_id": "canbusreg." + string(profile), "manifest_version": "1.0.0",
+		"manifest_id": "canbusreg." + string(profile), "manifest_version": manifestVersion,
 		"contributor": map[string]any{
 			"driver_id":       key,
 			"native_contract": map[string]string{"owner": string(Kind), "contract": "native.can", "version": "1.0.0"},
@@ -152,8 +197,8 @@ func (g portalReadGroups) marshal(key semdriver.InstanceKey, profile Profile) ([
 		"requires": map[string]any{
 			"semantic_kernel": "helianthus.semantic.kernel/v1", "packs": []semreg.PackRef{fields[0].Ref.Pack},
 		},
-		"groups": groups, "fields": fields,
-		"views": []struct{}{}, "actions": []struct{}{}, "diagnostics": []struct{}{},
+		"groups": groups, "fields": fields, "views": views,
+		"actions": []struct{}{}, "diagnostics": []struct{}{},
 	})
 	if len(data) > 256*1024 {
 		return nil, fmt.Errorf("instance %q exceeds the Portal manifest size limit", key)
@@ -170,9 +215,13 @@ func (g portalReadGroups) addGree(key semdriver.InstanceKey, units GreeUnits) {
 		field := portalDefinition(pack, row.Field)
 		service := portalDefinition(pack, semreg.DefinitionID("thermal.service."+row.Subject))
 		capability := portalDefinition(pack, semreg.DefinitionID("thermal.capability.read."+row.Subject))
+		lens := "lens.thermal"
+		if row.Subject == "refrigerant_circuit" {
+			lens = "lens.hydraulic"
+		}
 		add := func(identity IdentityKey, label string) {
 			if id, err := identity.resourceID(); err == nil {
-				g.add(string(id), label, field, service, capability, row.Unit)
+				g.add(string(id), label, lens, field, service, capability, row.Unit)
 			}
 		}
 		for _, unit := range units {
@@ -228,7 +277,9 @@ func greeUnitSupplies(unit uint8, row gree.ReadBinding) bool {
 func (g portalReadGroups) addPack(resource string, key semdriver.InstanceKey, bindings []roweval.BindingRow) {
 	for _, b := range bindings {
 		if b.SubjectRole == "pack" && b.Read != nil {
-			g.add(resource, "Battery pack ("+string(key)+")", b.Read.Fact, b.Service, b.Capability, b.Read.Unit)
+			// Equipment composition reaches packs and carries their diagnostic
+			// temperature. The overview reads energy fields from the snapshot.
+			g.add(resource, "Battery pack ("+string(key)+")", "lens.equipment_composition", b.Read.Fact, b.Service, b.Capability, b.Read.Unit)
 		}
 	}
 }

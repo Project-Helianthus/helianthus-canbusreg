@@ -21,9 +21,10 @@ import (
 	"github.com/Project-Helianthus/helianthus-canbusreg/driver/rows/pcs"
 )
 
-// A retained point is one documented numeric value of a battery, held from the
-// last received frame that carries it. Reading it sends nothing. A host builds
-// its protocol label from the text of the contract before "reg.retained_point".
+// A retained point is one documented numeric value of a battery or of a Gree VRF
+// unit, held from the last received frame that carries it. Reading it sends
+// nothing. A host builds its protocol label from the text of the contract before
+// "reg.retained_point".
 const (
 	retainedPointContract    semdriver.SchemaRef  = "canreg.retained_point"
 	retainedPointNumber      semdriver.SchemaRef  = retainedPointContract + ".number"
@@ -200,7 +201,9 @@ type pointRow struct {
 	validRow string
 }
 
-type retainedKey struct{ name, channel string }
+// retainedKey names one point. device is the class of a Gree VRF unit and empty
+// for a battery pack.
+type retainedKey struct{ device, name, channel string }
 
 type retainedPoint struct {
 	row        pointRow
@@ -208,6 +211,12 @@ type retainedPoint struct {
 	received   time.Duration
 	current    bool
 	registered bool
+	// subject is the equipment that the point is about, where the options name it
+	// and the instance key can be part of its identity.
+	subject *semdriver.NodeRef
+	// held reads the value, its receipt and whether it is current from the
+	// register image of a Gree VRF unit. A battery point keeps its own.
+	held func() ([]byte, time.Duration, bool)
 }
 
 // retainedSet is the retained points of one instance. nsBook.mu guards it.
@@ -238,7 +247,7 @@ func (b *nsBook) bindRetainedPoints() error {
 	b.retained = retainedSet{registry: registry, rows: rows, points: map[retainedKey]*retainedPoint{}}
 	var keys []retainedKey
 	for _, row := range rows {
-		key := retainedKey{row.name, row.channel}
+		key := retainedKey{name: row.name, channel: row.channel}
 		if row.slotRow != "" || b.retained.points[key] != nil {
 			continue
 		}
@@ -256,6 +265,9 @@ func (b *nsBook) bindRetainedPoints() error {
 		if err := b.registerPoint(key); err != nil {
 			return err
 		}
+	}
+	if b.inst.config.Options.Profile == ProfileGree {
+		return b.declareIdentifiedGreePoints()
 	}
 	return nil
 }
@@ -407,7 +419,7 @@ func linkPointRows(out map[string]pointRow, cfg InstanceConfig) error {
 			if channel == "" && source != first {
 				continue
 			}
-			key := retainedKey{name, channel}
+			key := retainedKey{name: name, channel: channel}
 			if holder, held := taken[key]; held && holder != source {
 				continue
 			}
@@ -443,7 +455,7 @@ func (b *nsBook) retain(e canbusreg.Evidence, evaluations map[string]roweval.Eva
 		if accepted {
 			value, accepted = row.form.encode(rowFrom(one.Native, e.Monotonic))
 		}
-		key := retainedKey{row.name, row.channel}
+		key := retainedKey{name: row.name, channel: row.channel}
 		point := b.retained.points[key]
 		if point == nil {
 			if !accepted {
@@ -530,12 +542,16 @@ func (b *nsBook) registerPoint(key retainedKey) error {
 		b.mu.Unlock()
 		return nil
 	}
-	row := point.row
+	row, subject := point.row, point.subject
 	b.mu.Unlock()
 	root := registry.Root()
+	local := key.name + "/" + key.channel
+	if key.device != "" {
+		local = key.device + "/" + local
+	}
 	node, err := registry.Node(semdriver.NodeSpec{
-		Parent: &root, Kind: retainedPointNodeKind, Contract: retainedPointContract,
-		Local: semdriver.NodeID(fmt.Sprintf("point.%x", sha256.Sum256([]byte(key.name+"/"+key.channel)))),
+		Parent: &root, Kind: key.nodeKind(), Contract: retainedPointContract, Subject: subject,
+		Local: semdriver.NodeID(fmt.Sprintf("point.%x", sha256.Sum256([]byte(local)))),
 	})
 	if err != nil {
 		return err
@@ -564,12 +580,18 @@ func (b *nsBook) observePoint(key retainedKey) (semdriver.NativeObservation, err
 	}
 	b.mu.Lock()
 	point := b.retained.points[key]
-	if point == nil || point.value == nil {
+	if point == nil {
 		b.mu.Unlock()
 		return semdriver.NativeObservation{Absent: true}, nil
 	}
-	value, received, current := append([]byte(nil), point.value...), point.received, point.current
+	value, received, current, held := append([]byte(nil), point.value...), point.received, point.current, point.held
 	b.mu.Unlock()
+	if held != nil {
+		value, received, current = held()
+	}
+	if len(value) == 0 {
+		return semdriver.NativeObservation{Absent: true}, nil
+	}
 	var now time.Duration
 	if b.inst.clock.Now != nil {
 		now = b.inst.clock.Now()

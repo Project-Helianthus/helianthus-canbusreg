@@ -206,3 +206,56 @@ sources of equal priority the latest receipt wins. A member without `priority`
 publishes nothing for its subject, and a subject that is not declared stays
 absent; the native points are kept either way. The fault and the operation of an
 outdoor module need no declaration.
+
+### Retained points of a Gree unit
+
+A unit declares its named numeric registers as retained native points under the
+contract `canreg.retained_point`, the same contract as the Growatt batteries. The
+node kind is `native.device.` and the device class, and the node names the
+configured equipment as its subject. An instance key that is not an identity
+token (a letter or a digit, then letters, digits, `.`, `_`, `:`, `@` or `-`) gives
+the equipment no identity; its points are then declared without a subject. The
+channel is the documented number of the unit within its class: 1 to 4 for
+coordinates `8` to `11`, and 1 to 80 for coordinates `32` to `111`.
+
+| Point | Register | Device class | Unit |
+| --- | --- | --- | --- |
+| `indoor_air_temperature` | `20:00` | `indoor_unit` | `unit.kelvin` |
+| `temperature_setpoint` | `73:00` | `indoor_unit` | `unit.kelvin` |
+| `relative_humidity` | `20:09` | any known class | `unit.ratio` |
+| `wired_remote_humidity` | `20:18` | any known class | `unit.ratio` |
+| `module_running_capacity` | `31:85` | `outdoor_unit` | `unit.ratio` |
+
+The points need a complete device identifier with a known class from the data
+family. A register of one class is then declared at once and holds no
+observation until it arrives. The two humidity points are declared with their
+first value, because the class does not say that a unit has the sensor. A value
+is stale after `cache_age`, after a withdrawal, and when the address reports
+another device identifier. A zero is a value. Reading a point sends nothing.
+
+The mapping follows these public contracts:
+
+- [point names and register coordinates](https://github.com/Project-Helianthus/helianthus-docs-canbus/blob/main/protocols/gree/gree-vrf-can-typed-point-mcp-v1.md#thermal-mapping-point-names);
+- [register meanings, value types and native units](https://github.com/Project-Helianthus/helianthus-docs-canbus/blob/main/protocols/gree/gree-vrf-can-dictionary.md#thermal-placement),
+  which are °C, percent and per mille;
+- [device classes, their identifiers and unit numbers](https://github.com/Project-Helianthus/helianthus-docs-canbus/blob/main/protocols/gree/gree-vrf-can-device-classes.md#classes);
+- [the class that supplies each register, and the kelvin and ratio
+  conversions](https://github.com/Project-Helianthus/helianthus-docs-semantic/blob/main/api/v1/mappings/gree-vrf-can-thermal-v1.md#read-rows).
+  `module_running_capacity` is the native per mille value divided by 1000. Its
+  reference capacity is unknown, so it is not a thermal power.
+
+Qualification status of these retained points: the mapping is declared from the
+specification and verified offline, with synthetic frames replayed through the
+managed driver. It has not been accepted on a physical device. The offline
+tests do not show that a given unit sends a register or that its reading is
+accurate. The
+[qualification card](https://github.com/Project-Helianthus/helianthus-docs-canbus/blob/main/protocols/gree/gree-vrf-can-qualification-card-v1.md#qualification-status-and-handoff)
+records physical qualification of the Gree CAN profile as `false`.
+
+These have no retained point and stay available as native members:
+
+- addressed data, whose unit is the destination of the frame and not its source;
+- numeric registers without a point name on the protocol pages, among them the
+  pressures `31:91` and `31:93` and the temperatures `20:50` to `20:52`, `20:69`
+  and `20:6a`;
+- modes, faults and other states, which are not quantities.

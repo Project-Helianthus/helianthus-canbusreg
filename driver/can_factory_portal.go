@@ -68,7 +68,7 @@ type portalView struct {
 	Label         portalLabel `json:"label"`
 	Renderer      string      `json:"renderer"`
 	Slot          string      `json:"slot"`
-	Lens          string      `json:"lens"`
+	Lens          string      `json:"lens,omitempty"`
 	FieldIDs      []string    `json:"field_ids"`
 	DiagnosticIDs []string    `json:"diagnostic_ids"`
 	Order         int         `json:"order"`
@@ -76,6 +76,7 @@ type portalView struct {
 
 type portalReadGroup struct {
 	label  string
+	lens   string
 	fields map[semreg.DefinitionID]portalField
 }
 
@@ -104,14 +105,14 @@ var portalReadLabels = map[semreg.DefinitionID]string{
 	"storage.capacity.remaining":                              "Remaining capacity",
 }
 
-func (g portalReadGroups) add(resource, label string, field, service, capability semreg.DefinitionRef, unit semreg.DefinitionID) {
+func (g portalReadGroups) add(resource, label, lens string, field, service, capability semreg.DefinitionRef, unit semreg.DefinitionID) {
 	name := portalReadLabels[field.ID]
 	if name == "" {
 		return
 	}
 	group, ok := g[resource]
 	if !ok {
-		group = portalReadGroup{label: label, fields: make(map[semreg.DefinitionID]portalField)}
+		group = portalReadGroup{label: label, lens: lens, fields: make(map[semreg.DefinitionID]portalField)}
 		g[resource] = group
 	}
 	group.fields[field.ID] = portalField{
@@ -126,10 +127,6 @@ func portalDefinition(pack semreg.PackRef, id semreg.DefinitionID) semreg.Defini
 }
 
 func (g portalReadGroups) marshal(key semdriver.InstanceKey, profile Profile) ([]byte, error) {
-	lens := "lens.electrical"
-	if profile == ProfileGree {
-		lens = "lens.thermal"
-	}
 	groups := make([]portalGroup, 0, len(g))
 	views := make([]portalView, 0, len(g))
 	fields := make([]portalField, 0)
@@ -159,7 +156,7 @@ func (g portalReadGroups) marshal(key semdriver.InstanceKey, profile Profile) ([
 			fieldIDs = append(fieldIDs, field.ID)
 		}
 		views = append(views, portalView{
-			ID: id + ".readings", Group: id, Label: label, Renderer: "field_table", Slot: "lens", Lens: lens,
+			ID: id + ".readings", Group: id, Label: label, Renderer: "field_table", Slot: "lens", Lens: group.lens,
 			FieldIDs: fieldIDs, DiagnosticIDs: []string{}, Order: len(views),
 		})
 	}
@@ -195,9 +192,13 @@ func (g portalReadGroups) addGree(key semdriver.InstanceKey, units GreeUnits) {
 		field := portalDefinition(pack, row.Field)
 		service := portalDefinition(pack, semreg.DefinitionID("thermal.service."+row.Subject))
 		capability := portalDefinition(pack, semreg.DefinitionID("thermal.capability.read."+row.Subject))
+		lens := "lens.thermal"
+		if row.Subject == "refrigerant_circuit" {
+			lens = "lens.hydraulic"
+		}
 		add := func(identity IdentityKey, label string) {
 			if id, err := identity.resourceID(); err == nil {
-				g.add(string(id), label, field, service, capability, row.Unit)
+				g.add(string(id), label, lens, field, service, capability, row.Unit)
 			}
 		}
 		for _, unit := range units {
@@ -253,7 +254,9 @@ func greeUnitSupplies(unit uint8, row gree.ReadBinding) bool {
 func (g portalReadGroups) addPack(resource string, key semdriver.InstanceKey, bindings []roweval.BindingRow) {
 	for _, b := range bindings {
 		if b.SubjectRole == "pack" && b.Read != nil {
-			g.add(resource, "Battery pack ("+string(key)+")", b.Read.Fact, b.Service, b.Capability, b.Read.Unit)
+			// A site-rooted energy walk can miss the pack. Let the view
+			// inherit the lens of the host's report for this resource.
+			g.add(resource, "Battery pack ("+string(key)+")", "", b.Read.Fact, b.Service, b.Capability, b.Read.Unit)
 		}
 	}
 }

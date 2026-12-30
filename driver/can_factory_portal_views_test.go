@@ -36,19 +36,24 @@ func TestPortalSelectsFieldsForPublishedResources(t *testing.T) {
 	cases := []struct {
 		key, options, suffix string
 		frames               []replay.Frame
-		lens                 semreg.DefinitionID
+		viewLens, factLens   semreg.DefinitionID
 		facts                []semreg.DefinitionID
 	}{
-		{"bare", profileMeasurement, "battery", []replay.Frame{measurementFrame()}, "lens.energy_flow", []semreg.DefinitionID{"storage.pack.voltage"}},
-		{"owned", ownedOptions, "battery", []replay.Frame{measurementFrame()}, "lens.energy_flow", []semreg.DefinitionID{"storage.pack.voltage"}},
+		{"bare", profileMeasurement, "battery", []replay.Frame{measurementFrame()},
+			"lens.equipment_composition", "lens.energy_flow", []semreg.DefinitionID{"storage.pack.voltage"}},
+		{"owned", ownedOptions, "battery", []replay.Frame{measurementFrame()},
+			"lens.equipment_composition", "lens.energy_flow", []semreg.DefinitionID{"storage.pack.voltage"}},
 		{"pcs", indexedOptions(t, 3, Options{Profile: ProfilePCS, PCS: &pcs}), "pack",
-			[]replay.Frame{measurementFrame()}, "lens.energy_flow", []semreg.DefinitionID{"storage.pack.voltage"}},
+			[]replay.Frame{measurementFrame()}, "lens.equipment_composition", "lens.energy_flow", []semreg.DefinitionID{"storage.pack.voltage"}},
 		{"link", indexedOptions(t, 4, Options{Profile: ProfileLINK, Sources: localModules()}), "pack.01",
-			[]replay.Frame{extReplayFrame(0x1807F401, 0x10, 0, 2, 3, 0x55, 3, 0x55, 7)}, "lens.energy_flow", []semreg.DefinitionID{"storage.state.soc"}},
+			[]replay.Frame{extReplayFrame(0x1807F401, 0x10, 0, 2, 3, 0x55, 3, 0x55, 7)},
+			"lens.equipment_composition", "lens.energy_flow", []semreg.DefinitionID{"storage.state.soc"}},
+		{"v108", profileEvents, "battery", []replay.Frame{stdReplayFrame(0x313, 0x13, 0x88, 0xff, 0x83, 0x00, 0xfb, 80, 95)},
+			"lens.equipment_composition", "lens.equipment_composition", []semreg.DefinitionID{"storage.temperature.pack"}},
 		{"gree", circuitOptions, "refrigerant-circuit/loop", []replay.Frame{
 			greeClass(8, 0x30, 0x60), extReplayFrame(greeDataID(8, 0x20), 0x51, 148, 104),
 			extReplayFrame(greeDataID(8, 0x31), 0x91, 0xa3, 0x09), extReplayFrame(greeDataID(8, 0x31), 0x93, 0x59, 0x01),
-		}, "lens.hydraulic", []semreg.DefinitionID{
+		}, "lens.hydraulic", "lens.hydraulic", []semreg.DefinitionID{
 			"thermal.measurement.refrigerant_condensing_temperature", "thermal.measurement.refrigerant_evaporating_temperature",
 			"thermal.measurement.refrigerant_high_side_pressure", "thermal.measurement.refrigerant_low_side_pressure",
 		}},
@@ -73,25 +78,20 @@ func TestPortalSelectsFieldsForPublishedResources(t *testing.T) {
 		t.Run(tc.key, func(t *testing.T) {
 			resource := semreg.ResourceID("can/" + tc.key + "/" + tc.suffix)
 			view, fields := portalViewForResource(t, tracked.Factory, tc.key, resource)
-			if view.Lens != "" {
-				lens := semreg.DefinitionID(view.Lens)
-				roots := graph.EntryPoint{Kind: graph.EntryLensRoots, Lens: lens}
-				result := readPortalTestLens(t, input, cut.Ref, lens, roots, graph.DirectionOutgoing)
-				if !slices.ContainsFunc(result.Resources, func(row graph.LensResource) bool { return row.Resource.ResourceID == resource }) {
-					t.Fatalf("Portal would reject %s as outside_lens: %s does not hold it from its roots", resource, lens)
-				}
+			if view.Slot != "lens" || view.Lens != string(tc.viewLens) {
+				t.Fatalf("view for %s must name %s in the lens slot: %+v", resource, tc.viewLens, view)
 			}
-			// Storage uses the report lens from the pack entry. The hydraulic
-			// overview can reach a refrigerant circuit directly from its roots.
-			entry := graph.EntryPoint{Kind: graph.EntryResource, Resource: resource}
-			direction := graph.DirectionBoth
-			if tc.key == "gree" {
-				entry = graph.EntryPoint{Kind: graph.EntryLensRoots, Lens: tc.lens}
-				direction = graph.DirectionOutgoing
+			lens := semreg.DefinitionID(view.Lens)
+			roots := graph.EntryPoint{Kind: graph.EntryLensRoots, Lens: lens}
+			result := readPortalTestLens(t, input, cut.Ref, lens, roots, graph.DirectionOutgoing)
+			if !slices.ContainsFunc(result.Resources, func(row graph.LensResource) bool { return row.Resource.ResourceID == resource }) {
+				t.Fatalf("Portal would reject %s as outside_lens: %s does not hold it from its roots", resource, lens)
 			}
-			result := readPortalTestLens(t, input, cut.Ref, tc.lens, entry, direction)
-			if view.Slot != "lens" || (view.Lens != "" && view.Lens != string(result.Lens)) {
-				t.Fatalf("Portal would not select view %+v in %s", view, result.Lens)
+			if tc.factLens != lens {
+				// The contribution card resolves its fields from the resource's
+				// snapshot. Energy readings are also visible from the pack entry.
+				entry := graph.EntryPoint{Kind: graph.EntryResource, Resource: resource}
+				result = readPortalTestLens(t, input, cut.Ref, tc.factLens, entry, graph.DirectionBoth)
 			}
 			for _, id := range tc.facts {
 				if !slices.Contains(fields, id) || !slices.ContainsFunc(result.Facts, func(fact graph.LensFact) bool {
@@ -180,6 +180,8 @@ func assertPortalViews(t *testing.T, page portalTestPage, want map[string][]stri
 			lens = "lens.hydraulic"
 		case strings.Contains(resource, "/thermal-system/"), strings.Contains(resource, "/vrf-system/"):
 			lens = "lens.thermal"
+		default:
+			lens = "lens.equipment_composition"
 		}
 		fieldIDs := make([]string, 0, len(want[resource]))
 		for _, field := range want[resource] {

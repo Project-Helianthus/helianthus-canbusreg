@@ -68,7 +68,7 @@ type portalView struct {
 	Label         portalLabel `json:"label"`
 	Renderer      string      `json:"renderer"`
 	Slot          string      `json:"slot"`
-	Lens          string      `json:"lens,omitempty"`
+	Lens          string      `json:"lens"`
 	FieldIDs      []string    `json:"field_ids"`
 	DiagnosticIDs []string    `json:"diagnostic_ids"`
 	Order         int         `json:"order"`
@@ -254,9 +254,9 @@ func greeUnitSupplies(unit uint8, row gree.ReadBinding) bool {
 func (g portalReadGroups) addPack(resource string, key semdriver.InstanceKey, bindings []roweval.BindingRow) {
 	for _, b := range bindings {
 		if b.SubjectRole == "pack" && b.Read != nil {
-			// A site-rooted energy walk can miss the pack. Let the view
-			// inherit the lens of the host's report for this resource.
-			g.add(resource, "Battery pack ("+string(key)+")", "", b.Read.Fact, b.Service, b.Capability, b.Read.Unit)
+			// Equipment composition admits packs as roots, even without an
+			// energy relation. The contribution card reads all pack fields.
+			g.add(resource, "Battery pack ("+string(key)+")", "lens.equipment_composition", b.Read.Fact, b.Service, b.Capability, b.Read.Unit)
 		}
 	}
 }

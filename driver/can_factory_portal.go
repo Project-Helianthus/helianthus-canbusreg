@@ -18,8 +18,8 @@ import (
 )
 
 // PortalContribution describes the semantic read groups of one planned instance.
-// The host supplies the page lifecycle and resolves each field from its current
-// SemReg snapshot, including the availability of observations.
+// The host supplies the page lifecycle. The Portal reads observations from the
+// resource snapshot on overview cards and from the lens result on lens cards.
 func (f *Factory) PortalContribution(key semdriver.InstanceKey) ([]byte, error) {
 	f.mu.Lock()
 	cfg, planned := f.planned[key]
@@ -68,7 +68,7 @@ type portalView struct {
 	Label         portalLabel `json:"label"`
 	Renderer      string      `json:"renderer"`
 	Slot          string      `json:"slot"`
-	Lens          string      `json:"lens"`
+	Lens          string      `json:"lens,omitempty"`
 	FieldIDs      []string    `json:"field_ids"`
 	DiagnosticIDs []string    `json:"diagnostic_ids"`
 	Order         int         `json:"order"`
@@ -127,13 +127,21 @@ func portalDefinition(pack semreg.PackRef, id semreg.DefinitionID) semreg.Defini
 }
 
 func (g portalReadGroups) marshal(key semdriver.InstanceKey, profile Profile) ([]byte, error) {
+	const maxViews = 64
 	groups := make([]portalGroup, 0, len(g))
 	views := make([]portalView, 0, len(g))
 	fields := make([]portalField, 0)
 	resources := make([]string, 0, len(g))
-	for resource := range g {
+	viewCount := len(g)
+	for resource, group := range g {
 		resources = append(resources, resource)
+		if _, hasTemperature := group.fields["storage.temperature.pack"]; hasTemperature && len(group.fields) > 1 {
+			viewCount++
+		}
 	}
+	// When mixed pack groups would exceed the view limit, their overview
+	// tables also carry temperature so every group and field still fits.
+	separatePackTemperature := viewCount <= maxViews
 	slices.Sort(resources)
 	for _, resource := range resources {
 		group := g[resource]
@@ -148,25 +156,40 @@ func (g portalReadGroups) marshal(key semdriver.InstanceKey, profile Profile) ([
 			refs = append(refs, ref)
 		}
 		slices.Sort(refs)
-		fieldIDs := make([]string, 0, len(refs))
+		lensView := portalView{
+			ID: id + ".readings", Group: id, Label: label, Renderer: "field_table",
+			Slot: "lens", Lens: group.lens, DiagnosticIDs: []string{},
+		}
+		overviewView := lensView
+		overviewView.ID, overviewView.Slot, overviewView.Lens = id+".overview", "native_diagnostics", ""
+		packTemperatureInOverview := !separatePackTemperature && len(refs) > 1
 		for _, ref := range refs {
 			field := group.fields[ref]
 			field.ID, field.Group, field.Order = id+"."+string(ref), id, len(fields)
 			fields = append(fields, field)
-			fieldIDs = append(fieldIDs, field.ID)
+			if group.lens == "lens.equipment_composition" && (ref != "storage.temperature.pack" || packTemperatureInOverview) {
+				overviewView.FieldIDs = append(overviewView.FieldIDs, field.ID)
+			} else {
+				lensView.FieldIDs = append(lensView.FieldIDs, field.ID)
+			}
 		}
-		views = append(views, portalView{
-			ID: id + ".readings", Group: id, Label: label, Renderer: "field_table", Slot: "lens", Lens: group.lens,
-			FieldIDs: fieldIDs, DiagnosticIDs: []string{}, Order: len(views),
-		})
+		for _, view := range []portalView{lensView, overviewView} {
+			if len(view.FieldIDs) != 0 {
+				view.Order = len(views)
+				views = append(views, view)
+			}
+		}
 	}
-	// Each group contributes one view, so both share the contract's limit of 64.
-	if len(groups) > 64 || len(fields) > 512 {
+	if len(groups) > 64 || len(views) > maxViews || len(fields) > 512 {
 		return nil, fmt.Errorf("instance %q exceeds the Portal collection limits", key)
+	}
+	manifestVersion := "1.0.1"
+	if profile != ProfileGree {
+		manifestVersion = "1.0.2"
 	}
 	data, err := json.Marshal(map[string]any{
 		"contract":    "helianthus.gateway.portal-contribution/v1",
-		"manifest_id": "canbusreg." + string(profile), "manifest_version": "1.0.1",
+		"manifest_id": "canbusreg." + string(profile), "manifest_version": manifestVersion,
 		"contributor": map[string]any{
 			"driver_id":       key,
 			"native_contract": map[string]string{"owner": string(Kind), "contract": "native.can", "version": "1.0.0"},
@@ -254,8 +277,8 @@ func greeUnitSupplies(unit uint8, row gree.ReadBinding) bool {
 func (g portalReadGroups) addPack(resource string, key semdriver.InstanceKey, bindings []roweval.BindingRow) {
 	for _, b := range bindings {
 		if b.SubjectRole == "pack" && b.Read != nil {
-			// Equipment composition admits packs as roots, even without an
-			// energy relation. The contribution card reads all pack fields.
+			// Equipment composition reaches packs and carries their diagnostic
+			// temperature. The overview reads energy fields from the snapshot.
 			g.add(resource, "Battery pack ("+string(key)+")", "lens.equipment_composition", b.Read.Fact, b.Service, b.Capability, b.Read.Unit)
 		}
 	}

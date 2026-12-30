@@ -36,24 +36,24 @@ func TestPortalSelectsFieldsForPublishedResources(t *testing.T) {
 	cases := []struct {
 		key, options, suffix string
 		frames               []replay.Frame
-		viewLens, factLens   semreg.DefinitionID
-		facts                []semreg.DefinitionID
+		memberLens           semreg.DefinitionID
+		overview, inLens     []semreg.DefinitionID
 	}{
 		{"bare", profileMeasurement, "battery", []replay.Frame{measurementFrame()},
-			"lens.equipment_composition", "lens.energy_flow", []semreg.DefinitionID{"storage.pack.voltage"}},
+			"lens.equipment_composition", []semreg.DefinitionID{"storage.pack.current", "storage.pack.power", "storage.pack.voltage", "storage.state.soc"}, nil},
 		{"owned", ownedOptions, "battery", []replay.Frame{measurementFrame()},
-			"lens.equipment_composition", "lens.energy_flow", []semreg.DefinitionID{"storage.pack.voltage"}},
+			"lens.equipment_composition", []semreg.DefinitionID{"storage.pack.current", "storage.pack.power", "storage.pack.voltage", "storage.state.soc"}, nil},
 		{"pcs", indexedOptions(t, 3, Options{Profile: ProfilePCS, PCS: &pcs}), "pack",
-			[]replay.Frame{measurementFrame()}, "lens.equipment_composition", "lens.energy_flow", []semreg.DefinitionID{"storage.pack.voltage"}},
+			[]replay.Frame{measurementFrame()}, "lens.equipment_composition", []semreg.DefinitionID{"storage.pack.voltage"}, nil},
 		{"link", indexedOptions(t, 4, Options{Profile: ProfileLINK, Sources: localModules()}), "pack.01",
 			[]replay.Frame{extReplayFrame(0x1807F401, 0x10, 0, 2, 3, 0x55, 3, 0x55, 7)},
-			"lens.equipment_composition", "lens.energy_flow", []semreg.DefinitionID{"storage.state.soc"}},
+			"lens.equipment_composition", []semreg.DefinitionID{"storage.state.soc"}, nil},
 		{"v108", profileEvents, "battery", []replay.Frame{stdReplayFrame(0x313, 0x13, 0x88, 0xff, 0x83, 0x00, 0xfb, 80, 95)},
-			"lens.equipment_composition", "lens.equipment_composition", []semreg.DefinitionID{"storage.temperature.pack"}},
+			"lens.equipment_composition", []semreg.DefinitionID{"storage.pack.voltage"}, []semreg.DefinitionID{"storage.temperature.pack"}},
 		{"gree", circuitOptions, "refrigerant-circuit/loop", []replay.Frame{
 			greeClass(8, 0x30, 0x60), extReplayFrame(greeDataID(8, 0x20), 0x51, 148, 104),
 			extReplayFrame(greeDataID(8, 0x31), 0x91, 0xa3, 0x09), extReplayFrame(greeDataID(8, 0x31), 0x93, 0x59, 0x01),
-		}, "lens.hydraulic", "lens.hydraulic", []semreg.DefinitionID{
+		}, "lens.hydraulic", nil, []semreg.DefinitionID{
 			"thermal.measurement.refrigerant_condensing_temperature", "thermal.measurement.refrigerant_evaporating_temperature",
 			"thermal.measurement.refrigerant_high_side_pressure", "thermal.measurement.refrigerant_low_side_pressure",
 		}},
@@ -77,34 +77,50 @@ func TestPortalSelectsFieldsForPublishedResources(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.key, func(t *testing.T) {
 			resource := semreg.ResourceID("can/" + tc.key + "/" + tc.suffix)
-			view, fields := portalViewForResource(t, tracked.Factory, tc.key, resource)
-			if view.Slot != "lens" || view.Lens != string(tc.viewLens) {
-				t.Fatalf("view for %s must name %s in the lens slot: %+v", resource, tc.viewLens, view)
-			}
-			lens := semreg.DefinitionID(view.Lens)
+			lens := tc.memberLens
 			roots := graph.EntryPoint{Kind: graph.EntryLensRoots, Lens: lens}
-			result := readPortalTestLens(t, input, cut.Ref, lens, roots, graph.DirectionOutgoing)
-			if !slices.ContainsFunc(result.Resources, func(row graph.LensResource) bool { return row.Resource.ResourceID == resource }) {
-				t.Fatalf("Portal would reject %s as outside_lens: %s does not hold it from its roots", resource, lens)
+			members := readPortalTestLens(t, input, cut.Ref, lens, roots, graph.DirectionOutgoing)
+			if !slices.ContainsFunc(members.Resources, func(row graph.LensResource) bool { return row.Resource.ResourceID == resource }) {
+				t.Fatalf("%s does not hold %s from its roots", lens, resource)
 			}
-			if tc.factLens != lens {
-				// The contribution card resolves its fields from the resource's
-				// snapshot. Energy readings are also visible from the pack entry.
-				entry := graph.EntryPoint{Kind: graph.EntryResource, Resource: resource}
-				result = readPortalTestLens(t, input, cut.Ref, tc.factLens, entry, graph.DirectionBoth)
+			held := make(map[semreg.DefinitionID]bool)
+			for _, snapshot := range cut.Snapshots {
+				for _, fact := range snapshot.Facts {
+					for _, candidate := range fact.Candidates {
+						if subjectOf(candidate) == string(resource) && candidate.Value != nil {
+							held[candidate.Key.FactID] = true
+						}
+					}
+				}
 			}
-			for _, id := range tc.facts {
-				if !slices.Contains(fields, id) || !slices.ContainsFunc(result.Facts, func(fact graph.LensFact) bool {
+			overviewFields, lensFields := portalFieldsForResource(t, tracked.Factory, tc.key, resource, lens)
+			// The Portal reads both directions from the lens roots for a lens card.
+			result := readPortalTestLens(t, input, cut.Ref, lens, roots, graph.DirectionBoth)
+			hasLensFact := func(id semreg.DefinitionID) bool {
+				return slices.ContainsFunc(result.Facts, func(fact graph.LensFact) bool {
 					return fact.Subject == resource && fact.Definition.ID == id
-				}) {
+				})
+			}
+			for _, id := range tc.inLens {
+				if !slices.Contains(lensFields, id) || !hasLensFact(id) {
 					t.Errorf("no selected field and lens fact for %s on %s in %s", id, resource, result.Lens)
+				}
+			}
+			for _, id := range lensFields {
+				if held[id] && !hasLensFact(id) {
+					t.Errorf("lens card for %s renders held field %s as unknown in %s", resource, id, lens)
+				}
+			}
+			for _, id := range tc.overview {
+				if !slices.Contains(overviewFields, id) || !held[id] {
+					t.Errorf("no selected field and snapshot value for %s on %s in the overview", id, resource)
 				}
 			}
 		})
 	}
 }
 
-func portalViewForResource(t *testing.T, f portalDescriber, key string, resource semreg.ResourceID) (portalTestView, []semreg.DefinitionID) {
+func portalFieldsForResource(t *testing.T, f portalDescriber, key string, resource semreg.ResourceID, lens semreg.DefinitionID) (overview, inLens []semreg.DefinitionID) {
 	t.Helper()
 	raw, err := f.PortalContribution(semdriver.InstanceKey(key))
 	if err != nil {
@@ -123,19 +139,26 @@ func portalViewForResource(t *testing.T, f portalDescriber, key string, resource
 			if err := json.Unmarshal(raw, &view); err != nil {
 				t.Fatal(err)
 			}
-			if view.Group == group.ID {
-				var fields []semreg.DefinitionID
-				for _, field := range page.Fields {
-					if field.Group == group.ID && slices.Contains(view.FieldIDs, field.ID) {
-						fields = append(fields, field.Ref.ID)
-					}
+			if view.Group != group.ID {
+				continue
+			}
+			for _, field := range page.Fields {
+				if field.Group != group.ID || !slices.Contains(view.FieldIDs, field.ID) {
+					continue
 				}
-				return view, fields
+				overview = append(overview, field.Ref.ID)
+				if view.Slot == "lens" && view.Lens == string(lens) {
+					inLens = append(inLens, field.Ref.ID)
+				}
 			}
 		}
+		if len(overview) == 0 {
+			t.Fatalf("no view selects fields for %s", resource)
+		}
+		return overview, inLens
 	}
-	t.Fatalf("no view for %s", resource)
-	return portalTestView{}, nil
+	t.Fatalf("no group for %s", resource)
+	return nil, nil
 }
 
 func readPortalTestLens(t *testing.T, input semdriver.SemanticInput, cut graph.CutRef, lens semreg.DefinitionID, entry graph.EntryPoint, direction graph.TraversalDirection) graph.LensResult {
@@ -160,9 +183,7 @@ func readPortalTestLens(t *testing.T, input semdriver.SemanticInput, cut graph.C
 
 func assertPortalViews(t *testing.T, page portalTestPage, want map[string][]string) {
 	t.Helper()
-	if len(page.Views) != len(want) {
-		t.Fatalf("got %d views for %d expected resources", len(page.Views), len(want))
-	}
+	var expected []portalTestView
 	resources := make([]string, 0, len(want))
 	for resource := range want {
 		resources = append(resources, resource)
@@ -183,22 +204,40 @@ func assertPortalViews(t *testing.T, page portalTestPage, want map[string][]stri
 		default:
 			lens = "lens.equipment_composition"
 		}
-		fieldIDs := make([]string, 0, len(want[resource]))
+		var lensFields, overviewFields []string
 		for _, field := range want[resource] {
-			fieldIDs = append(fieldIDs, groupID+"."+field)
+			id := groupID + "." + field
+			if strings.HasPrefix(field, "storage.") && field != "storage.temperature.pack" {
+				overviewFields = append(overviewFields, id)
+			} else {
+				lensFields = append(lensFields, id)
+			}
 		}
-		expected := portalTestView{
-			ID: groupID + ".readings", Group: groupID, Label: group.Label, Renderer: "field_table", Slot: "lens", Lens: lens,
-			FieldIDs: fieldIDs, DiagnosticIDs: []string{}, Order: order,
+		if len(lensFields) != 0 {
+			expected = append(expected, portalTestView{
+				ID: groupID + ".readings", Group: groupID, Label: group.Label, Renderer: "field_table", Slot: "lens", Lens: lens,
+				FieldIDs: lensFields, DiagnosticIDs: []string{}, Order: len(expected),
+			})
 		}
+		if len(overviewFields) != 0 {
+			expected = append(expected, portalTestView{
+				ID: groupID + ".overview", Group: groupID, Label: group.Label, Renderer: "field_table", Slot: "native_diagnostics",
+				FieldIDs: overviewFields, DiagnosticIDs: []string{}, Order: len(expected),
+			})
+		}
+	}
+	if len(page.Views) != len(expected) {
+		t.Fatalf("got %d views, want %d", len(page.Views), len(expected))
+	}
+	for i, wantView := range expected {
 		var view portalTestView
-		dec := json.NewDecoder(bytes.NewReader(page.Views[order]))
+		dec := json.NewDecoder(bytes.NewReader(page.Views[i]))
 		dec.DisallowUnknownFields()
 		if err := dec.Decode(&view); err != nil {
 			t.Fatal(err)
 		}
-		if !reflect.DeepEqual(view, expected) {
-			t.Fatalf("view for %s: got %+v, want %+v", resource, view, expected)
+		if !reflect.DeepEqual(view, wantView) {
+			t.Fatalf("view %d: got %+v, want %+v", i, view, wantView)
 		}
 	}
 }
@@ -276,5 +315,37 @@ func assertPortalMarshalRefused(t *testing.T, groups portalReadGroups, reason st
 	t.Helper()
 	if data, err := groups.marshal("limits", ProfileGree); len(data) != 0 || err == nil || !strings.Contains(err.Error(), reason) {
 		t.Fatalf("expected %q refusal: got %d bytes, %v", reason, len(data), err)
+	}
+}
+
+func TestPortalKeepsAllStorageFieldsWhenLensTablesWouldExceedTheViewLimit(t *testing.T) {
+	const lens = "lens.equipment_composition"
+	pack := semreg.PackRef{ID: "helianthus.pack.storage", Version: "1.1.0"}
+	service := portalDefinition(pack, "storage.service.pack")
+	capability := portalDefinition(pack, "storage.capability.read.pack")
+	groups := make(portalReadGroups)
+	for n := range 33 {
+		resource := fmt.Sprintf("can/limits/pack.%02d", n)
+		groups.add(resource, "Battery pack", lens, portalDefinition(pack, "storage.pack.voltage"), service, capability, "unit.volt")
+		groups.add(resource, "Battery pack", lens, portalDefinition(pack, "storage.temperature.pack"), service, capability, "unit.kelvin")
+	}
+	raw, err := groups.marshal("limits", ProfileLINK)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var page portalTestPage
+	if err := json.Unmarshal(raw, &page); err != nil || len(page.Groups) != 33 || len(page.Views) != 33 || len(page.Fields) != 66 {
+		t.Fatalf("mixed pack groups lost fields or views: %d groups, %d views, %d fields, %v", len(page.Groups), len(page.Views), len(page.Fields), err)
+	}
+	for i, raw := range page.Views {
+		var view portalTestView
+		if err := json.Unmarshal(raw, &view); err != nil {
+			t.Fatal(err)
+		}
+		group := page.Groups[i].ID
+		want := []string{group + ".storage.pack.voltage", group + ".storage.temperature.pack"}
+		if view.Group != group || view.Slot != "native_diagnostics" || view.Lens != "" || !slices.Equal(view.FieldIDs, want) {
+			t.Fatalf("overview for %s: %+v", group, view)
+		}
 	}
 }

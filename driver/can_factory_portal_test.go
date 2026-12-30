@@ -65,7 +65,14 @@ func describePortal(t *testing.T, f portalDescriber, key string, want map[string
 	if err := json.Unmarshal(raw, &page); err != nil {
 		t.Fatal(err)
 	}
-	if page.Contract != "helianthus.gateway.portal-contribution/v1" || page.ManifestVersion != "1.0.1" || page.Contributor.Driver != key {
+	version := "1.0.1"
+	for _, fields := range want {
+		if len(fields) != 0 && strings.HasPrefix(fields[0], "storage.") {
+			version = "1.0.2"
+			break
+		}
+	}
+	if page.Contract != "helianthus.gateway.portal-contribution/v1" || page.ManifestVersion != version || page.Contributor.Driver != key {
 		t.Fatalf("page header: %+v", page)
 	}
 	for _, empty := range [][]json.RawMessage{page.Actions, page.Diagnostics} {
